@@ -5,6 +5,9 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Zebra's host runner: info, generate and bench on any std OS"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "zebra"
 path = "src/main.rs"
