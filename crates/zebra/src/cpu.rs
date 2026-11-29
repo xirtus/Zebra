@@ -41,6 +41,13 @@ pub fn exact() -> bool {
     EXACT.load(Ordering::Relaxed) != 0
 }
 
+static NO_AVX512: AtomicU32 = AtomicU32::new(0);
+
+/// Hides AVX-512 so the AVX2 paths run (for A/B runs: `zebra bench`).
+pub fn no_avx512(on: bool) {
+    NO_AVX512.store(on as u32, Ordering::Relaxed);
+}
+
 pub fn features() -> Features {
     if FORCE_SCALAR.load(Ordering::Relaxed) != 0 {
         return Features::default();
@@ -49,6 +56,9 @@ pub fn features() -> Features {
     if c == 0 {
         c = detect() | 0x8000_0000;
         CACHE.store(c, Ordering::Relaxed);
+    }
+    if NO_AVX512.load(Ordering::Relaxed) != 0 {
+        c &= !(4 | 8);
     }
     Features { avx2_fma: c & 1 != 0, f16c: c & 2 != 0, avx512: c & 4 != 0, avx512_vnni: c & 8 != 0, neon: c & 16 != 0, dotprod: c & 32 != 0 }
 }
@@ -103,6 +113,10 @@ fn detect() -> u32 {
 fn detect() -> u32 {
     0
 }
+
+#[cfg(target_arch = "x86_64")]
+#[path = "cpu_avx512.rs"]
+pub mod avx512;
 
 #[cfg(target_arch = "x86_64")]
 pub mod avx2 {
@@ -337,6 +351,23 @@ pub mod avx2 {
             i += 1;
         }
         s
+    }
+
+    /// `o += w * v` (attention's weighted sum of values).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
+        let n = o.len().min(v.len());
+        let wv = _mm256_set1_ps(w);
+        let mut i = 0;
+        while i + 8 <= n {
+            let p = o.as_mut_ptr().add(i);
+            _mm256_storeu_ps(p, _mm256_fmadd_ps(wv, _mm256_loadu_ps(v.as_ptr().add(i)), _mm256_loadu_ps(p)));
+            i += 8;
+        }
+        while i < n {
+            o[i] += w * v[i];
+            i += 1;
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]

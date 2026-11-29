@@ -54,6 +54,23 @@ unsafe impl Sync for SendPtr {}
 /// Rows per task: big enough to amortise the hand-off, small enough to balance.
 const CHUNK: usize = 16;
 
+/// Asks for row `r` ahead of use: decode streams every weight once from RAM, so
+/// the loads should be in flight while the previous rows are being multiplied.
+#[inline(always)]
+fn prefetch_row(w: &Mat<'_>, r: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if r < w.rows {
+        let rb = w.row_bytes();
+        let p = w.data.as_ptr().wrapping_add(r * rb);
+        let mut o = 0;
+        while o < rb {
+            // SAFETY: a prefetch is only a hint; the address is inside `w.data`.
+            unsafe { core::arch::x86_64::_mm_prefetch(p.wrapping_add(o) as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+            o += 64;
+        }
+    }
+}
+
 /// `out = W x`. `a` must hold `x` (`Act::set`); it is prepared here for `W`'s type.
 pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     assert_eq!(a.f.len(), w.cols, "matvec: activation length");
@@ -66,6 +83,7 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
         for r in t * CHUNK..end {
+            prefetch_row(w, r + 2);
             let v = quant::vec_dot(w.ty, w.row(r), a);
             // SAFETY: each task writes only its own rows, inside `out`.
             unsafe { *p.0.add(r) = v };
@@ -96,10 +114,20 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
         for r in t * CHUNK..end {
+            prefetch_row(w, r + 1);
             let row = w.row(r);
-            for (k, a) in acts.iter().enumerate() {
+            let mut k = 0;
+            while k + 4 <= acts.len() {
+                let v = quant::vec_dot4(w.ty, row, [&acts[k], &acts[k + 1], &acts[k + 2], &acts[k + 3]]);
+                for (j, v) in v.into_iter().enumerate() {
+                    // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
+                    unsafe { *p.0.add((k + j) * stride + r) = v };
+                }
+                k += 4;
+            }
+            for (k, a) in acts.iter().enumerate().skip(k) {
                 let v = quant::vec_dot(w.ty, row, a);
-                // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
+                // SAFETY: as above.
                 unsafe { *p.0.add(k * stride + r) = v };
             }
         }
@@ -108,6 +136,31 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
         (0..tasks).for_each(f)
     } else {
         pool.for_each(tasks, &f)
+    }
+}
+
+/// `a · b` in f32 (attention scores).
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        let n = a.len().min(b.len());
+        // SAFETY: AVX2+FMA checked; the byte view covers exactly `n` floats of `a`.
+        return unsafe { crate::cpu::avx2::f32_dot(core::slice::from_raw_parts(a.as_ptr() as *const u8, n * 4), &b[..n]) };
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `o += w * v`.
+#[inline]
+pub fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        // SAFETY: AVX2+FMA checked.
+        return unsafe { crate::cpu::avx2::axpy(o, w, v) };
+    }
+    for (o, v) in o.iter_mut().zip(v) {
+        *o += w * v;
     }
 }
 
