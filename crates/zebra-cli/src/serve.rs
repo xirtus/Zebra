@@ -106,6 +106,10 @@ fn params(b: &Json) -> Params {
     if let Some(v) = f("seed") {
         p.seed = v as u64;
     }
+    // Zebra extension: most guessed tokens per check pass (0 = no speculative decoding).
+    if let Some(v) = f("draft") {
+        p.draft = (v as usize).min(32);
+    }
     if let Some(v) = f("max_completion_tokens").or_else(|| f("max_tokens")) {
         p.max_tokens = v as usize;
     }

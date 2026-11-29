@@ -372,16 +372,28 @@ impl Model<'_> {
             return &s.logits;
         }
         for chunk in tokens.chunks(BATCH) {
-            self.prefill_chunk(pool, s, chunk);
+            self.prefill_chunk(pool, s, chunk, None);
         }
         &s.logits
     }
 
-    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
+    /// Runs `tokens` like `prefill` but returns the logits after every one of them
+    /// (`tokens.len() * vocab`, row `i` predicting the token after `tokens[i]`): the
+    /// check pass of speculative decoding. The caller rolls back by lowering `s.pos`.
+    pub fn verify(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Vec<f32> {
+        let mut all = vec![0f32; tokens.len() * self.cfg.vocab];
+        self.prefill_chunk(pool, s, tokens, Some(&mut all));
+        all
+    }
+
+    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>) {
         let c = &self.cfg;
         let n = tokens.len();
         if n == 1 {
             self.forward(pool, s, tokens[0]);
+            if let Some(all) = all {
+                all.copy_from_slice(&s.logits);
+            }
             return;
         }
         assert!(s.pos + n <= s.ctx, "context full");
@@ -499,10 +511,19 @@ impl Model<'_> {
                 }
             }
         }
-        let last = &x[(n - 1) * d..n * d];
-        ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
-        s.a_dim.set(&s.xb);
-        ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
+        if let Some(all) = all {
+            for t in 0..n {
+                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
+            }
+            set(&mut acts, &xb, d);
+            ops::matmat(pool, &self.output, &mut acts, all, c.vocab);
+            s.logits.copy_from_slice(&all[(n - 1) * c.vocab..]);
+        } else {
+            let last = &x[(n - 1) * d..n * d];
+            ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
+            s.a_dim.set(&s.xb);
+            ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
+        }
         s.pos += n;
     }
 
