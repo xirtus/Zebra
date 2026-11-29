@@ -101,7 +101,7 @@ fn run_model_mode(name: &str, exact: bool) {
     let g = Gguf::parse(&bytes).unwrap();
     let m = Model::load(&g).unwrap();
     let vocab = m.cfg.vocab;
-    for (pool_name, pool) in [("serial", &Serial as &dyn zebra::ops::Pool), ("threads", &zebra::host::Threads(4))] {
+    for (pool_name, pool) in [("serial", &Serial as &dyn zebra::ops::Pool), ("threads", &zebra::host::Threads::new(4))] {
         let mut s = State::new(&m, 16);
         for (p, &tok) in TOKENS.iter().enumerate() {
             let got = m.forward(pool, &mut s, tok).to_vec();

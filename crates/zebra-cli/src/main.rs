@@ -13,7 +13,7 @@ use std::time::Instant;
 use zebra::gguf::Gguf;
 use zebra::host::Threads;
 use zebra::model::{Model, State};
-use zebra::ops::{self, Mat};
+use zebra::ops::{self, Mat, Pool};
 use zebra::quant::{Act, GgmlType};
 use zebra::sampler::Sampler;
 use zebra::tokenizer::Tokenizer;
@@ -34,7 +34,7 @@ struct Opts {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: Threads::available().0, temp: 0.0, seed: 42, ctx: 2048, scalar: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 2048, scalar: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -101,9 +101,9 @@ fn run(path: &str, o: Opts) {
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     let m = Model::load(&g).unwrap_or_else(|e| fail(e));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
-    let pool = Threads(o.threads.max(1));
+    let pool = Threads::new(o.threads);
     let mut s = State::new(&m, o.ctx.min(m.cfg.ctx_train.max(16)));
-    eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.0, zebra::cpu::features(), t0.elapsed().as_secs_f32());
+    eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let t1 = Instant::now();
     let mut logits = Vec::new();
@@ -154,9 +154,9 @@ fn run(path: &str, o: Opts) {
 
 fn bench(o: Opts) {
     let (cols, rows) = (4096usize, 4096usize);
-    let pool = Threads(o.threads.max(1));
+    let pool = Threads::new(o.threads);
     let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
-    println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.0, zebra::cpu::features());
+    println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.threads(), zebra::cpu::features());
     for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::F16, GgmlType::F32] {
         // Deterministic bytes; scale fields set small and finite.
         let rb = ty.row_bytes(cols);

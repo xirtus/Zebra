@@ -24,5 +24,14 @@ Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks ar
 bytes, read here as 36 little-endian `uint`s. The integer `dotEXT` (Q8_K activations)
 version of the matvec comes after Bobbin has int8 dot product (V5).
 
-Build to SPIR-V with any GLSL front end (`glslangValidator -V --target-env vulkan1.3 x.comp`).
-Zebra's own Rust host checks each kernel against the CPU reference in `crates/zebra`.
+Each `.spv` next to its `.comp` is the committed build (glslang 15.1.0 from Ubuntu
+24.04, `-V --target-env vulkan1.3`, no optimizer). `scripts/build_kernels.sh` rebuilds
+them; CI runs it with `--check` and fails on any difference.
+
+`fixtures/` holds expected outputs from the CPU reference (`crates/zebra/src/quant.rs`,
+itself checked against gguf-py), kept current by `crates/zebra/tests/kernel_fixtures.rs`:
+
+| fixture | contents |
+|---|---|
+| `dequant_q4k.in.bin` | two Q4_K blocks, 288 bytes (push constant `n` = 512) |
+| `dequant_q4k.out.bin` | their 512 f32 values, little-endian |

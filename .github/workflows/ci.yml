@@ -5,7 +5,7 @@ on:
   pull_request:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,7 +21,8 @@ jobs:
         run: |
           rustup toolchain install nightly --component rust-src --profile minimal
           cargo +nightly build -p zebra --release --target ci/x86_64-sexos-app.json -Zbuild-std=core,alloc -Zjson-target-spec
-      - name: GPU kernels compile to SPIR-V (Vulkan 1.3)
+      - name: GPU kernels: committed SPIR-V matches the GLSL (glslang 15.1.0)
         run: |
           sudo apt-get install -y -q glslang-tools
-          for f in kernels/vulkan/*.comp; do glslangValidator -V --target-env vulkan1.3 "$f" -o "/tmp/$(basename "$f" .comp).spv"; done
+          glslangValidator --version | head -1
+          scripts/build_kernels.sh --check
