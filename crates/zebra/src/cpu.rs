@@ -16,6 +16,8 @@ pub struct Features {
     pub avx512_vnni: bool,
     /// AArch64 Advanced SIMD (always there on AArch64).
     pub neon: bool,
+    /// AArch64 SDOT (Armv8.2 dot product: Apple M1+, Cortex-A76+, Graviton 2+).
+    pub dotprod: bool,
 }
 
 static CACHE: AtomicU32 = AtomicU32::new(0);
@@ -48,7 +50,7 @@ pub fn features() -> Features {
         c = detect() | 0x8000_0000;
         CACHE.store(c, Ordering::Relaxed);
     }
-    Features { avx2_fma: c & 1 != 0, f16c: c & 2 != 0, avx512: c & 4 != 0, avx512_vnni: c & 8 != 0, neon: c & 16 != 0 }
+    Features { avx2_fma: c & 1 != 0, f16c: c & 2 != 0, avx512: c & 4 != 0, avx512_vnni: c & 8 != 0, neon: c & 16 != 0, dotprod: c & 32 != 0 }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -90,7 +92,11 @@ fn detect() -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 fn detect() -> u32 {
-    16
+    #[cfg(feature = "std")]
+    let dot = std::arch::is_aarch64_feature_detected!("dotprod");
+    #[cfg(not(feature = "std"))]
+    let dot = cfg!(any(target_feature = "dotprod", target_os = "macos"));
+    16 | if dot { 32 } else { 0 }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -366,11 +372,16 @@ pub mod neon {
     }
 
     pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> Option<f32> {
-        // SAFETY: NEON is part of the AArch64 baseline; loads stay inside the slices.
+        let dot = super::features().dotprod;
+        // SAFETY: NEON is part of the AArch64 baseline; SDOT paths run only when the
+        // CPU has it; loads stay inside the slices.
         unsafe {
             Some(match ty {
                 GgmlType::Q8_0 => q8_0(row, a),
                 GgmlType::Q4_0 => q4_0(row, a),
+                GgmlType::Q4_K if dot => q4_k_dot(row, a, false),
+                GgmlType::Q5_K if dot => q4_k_dot(row, a, true),
+                GgmlType::Q6_K if dot => q6_k_dot(row, a),
                 GgmlType::Q4_K => q4_k(row, a, false),
                 GgmlType::Q5_K => q4_k(row, a, true),
                 GgmlType::Q6_K => q6_k(row, a),
@@ -421,8 +432,17 @@ pub mod neon {
         acc
     }
 
+    /// SDOT: sixteen i8 x i8 products added into four i32 lanes of `acc`.
+    #[inline(always)]
+    unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let mut acc = acc;
+        core::arch::asm!("sdot {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b, options(pure, nomem, nostack));
+        acc
+    }
+
     /// Q4_K, and Q5_K when `five` (its extra high bit per quant from `qh`).
-    unsafe fn q4_k(row: &[u8], a: &Act, five: bool) -> f32 {
+    #[inline(always)]
+    unsafe fn q4_k_body<const DOT: bool>(row: &[u8], a: &Act, five: bool) -> f32 {
         let q = &a.q8_k;
         let bb = if five { 176 } else { 144 };
         let m4 = vdupq_n_u8(0xf);
@@ -433,7 +453,8 @@ pub mod neon {
             let qs = b.as_ptr().add(if five { 48 } else { 16 });
             let y = q.qs.as_ptr().add(i * QK_K);
             let bs = &q.sums[i * 16..i * 16 + 16];
-            let (mut sumi, mut summ) = (0i32, 0i32);
+            let mut acc = vdupq_n_s32(0);
+            let mut summ = 0i32;
             for j in 0..4 {
                 let (s1, m1) = scale_min_k4(2 * j, sc);
                 let (s2, m2) = scale_min_k4(2 * j + 1, sc);
@@ -451,17 +472,34 @@ pub mod neon {
                         lo = vorrq_u8(lo, vshlq_n_u8(vandq_u8(vshlq_u8(qh, s0), one), 4));
                         hi = vorrq_u8(hi, vshlq_n_u8(vandq_u8(vshlq_u8(qh, s1), one), 4));
                     }
-                    d1 = vaddq_s32(d1, dot16(vreinterpretq_s8_u8(lo), ld(y.add(64 * j + 16 * half))));
-                    d2 = vaddq_s32(d2, dot16(vreinterpretq_s8_u8(hi), ld(y.add(64 * j + 32 + 16 * half))));
+                    let (ylo, yhi) = (ld(y.add(64 * j + 16 * half)), ld(y.add(64 * j + 32 + 16 * half)));
+                    if DOT {
+                        d1 = sdot(d1, vreinterpretq_s8_u8(lo), ylo);
+                        d2 = sdot(d2, vreinterpretq_s8_u8(hi), yhi);
+                    } else {
+                        d1 = vaddq_s32(d1, dot16(vreinterpretq_s8_u8(lo), ylo));
+                        d2 = vaddq_s32(d2, dot16(vreinterpretq_s8_u8(hi), yhi));
+                    }
                 }
-                sumi += s1 as i32 * vaddvq_s32(d1) + s2 as i32 * vaddvq_s32(d2);
+                acc = vmlaq_n_s32(acc, d1, s1 as i32);
+                acc = vmlaq_n_s32(acc, d2, s2 as i32);
             }
-            total += q.d[i] * (h(b, 0) * sumi as f32 - h(b, 2) * summ as f32);
+            total += q.d[i] * (h(b, 0) * vaddvq_s32(acc) as f32 - h(b, 2) * summ as f32);
         }
         total
     }
 
-    unsafe fn q6_k(row: &[u8], a: &Act) -> f32 {
+    unsafe fn q4_k(row: &[u8], a: &Act, five: bool) -> f32 {
+        q4_k_body::<false>(row, a, five)
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn q4_k_dot(row: &[u8], a: &Act, five: bool) -> f32 {
+        q4_k_body::<true>(row, a, five)
+    }
+
+    #[inline(always)]
+    unsafe fn q6_k_body<const DOT: bool>(row: &[u8], a: &Act) -> f32 {
         let q = &a.q8_k;
         let m4 = vdupq_n_u8(0xf);
         let m3 = vdupq_n_u8(3);
@@ -474,7 +512,7 @@ pub mod neon {
             for k in 0..16 {
                 bias += sc[k] as i8 as i32 * bs[k];
             }
-            let mut sumi = 0i32;
+            let mut acc = vdupq_n_s32(0);
             for n in 0..2 {
                 for half in 0..2 {
                     let l1 = vld1q_u8(b.as_ptr().add(64 * n + 16 * half));
@@ -490,14 +528,27 @@ pub mod neon {
                     for k in 0..4 {
                         // Elements 128n + 32k + 16half .. +16 share one scale.
                         let e = 128 * n + 32 * k + 16 * half;
-                        let d = dot16(vreinterpretq_s8_u8(qv[k]), ld(y.add(e)));
-                        sumi += sc[e / 16] as i8 as i32 * vaddvq_s32(d);
+                        let d = if DOT {
+                            sdot(vdupq_n_s32(0), vreinterpretq_s8_u8(qv[k]), ld(y.add(e)))
+                        } else {
+                            dot16(vreinterpretq_s8_u8(qv[k]), ld(y.add(e)))
+                        };
+                        acc = vmlaq_n_s32(acc, d, sc[e / 16] as i8 as i32);
                     }
                 }
             }
-            total += q.d[i] * h(b, 208) * (sumi - 32 * bias) as f32;
+            total += q.d[i] * h(b, 208) * (vaddvq_s32(acc) - 32 * bias) as f32;
         }
         total
+    }
+
+    unsafe fn q6_k(row: &[u8], a: &Act) -> f32 {
+        q6_k_body::<false>(row, a)
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn q6_k_dot(row: &[u8], a: &Act) -> f32 {
+        q6_k_body::<true>(row, a)
     }
 
     unsafe fn f32_dot(row: &[u8], x: &[f32]) -> f32 {

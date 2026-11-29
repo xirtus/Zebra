@@ -498,10 +498,8 @@ pub fn vec_dot_ref(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
             }
             acc
         }
-        F16 | BF16 => {
-            let cv = if ty == F16 { f16_to_f32 } else { bf16_to_f32 };
-            row.chunks_exact(2).zip(&a.f).map(|(c, x)| cv(u16::from_le_bytes([c[0], c[1]])) * x).sum()
-        }
+        F16 => row.chunks_exact(2).zip(&a.f).map(|(c, x)| crate::f16::f16_to_f32_fast(u16::from_le_bytes([c[0], c[1]])) * x).sum(),
+        BF16 => row.chunks_exact(2).zip(&a.f).map(|(c, x)| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) * x).sum(),
         _ => dot_dequant(ty, row, &a.f),
     }
 }

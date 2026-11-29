@@ -62,6 +62,17 @@ pub fn f32_to_f16(f: f32) -> u16 {
     sign | r as u16
 }
 
+/// Branch-free half to f32 (vectorises): exact for every finite half, normal or
+/// subnormal; infinities and NaNs come out as large finite values, which weight
+/// files never hold.
+#[inline(always)]
+pub fn f16_to_f32_fast(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    // Shift exponent+mantissa into place and rebias by multiplying by 2^112.
+    let mag = f32::from_bits(((h as u32) & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+    f32::from_bits(mag.to_bits() | sign)
+}
+
 #[inline]
 pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
@@ -78,6 +89,15 @@ mod tests {
                 continue;
             }
             assert_eq!(f32_to_f16(f), h, "h={h:#x} f={f}");
+        }
+    }
+    #[test]
+    fn fast_matches_exact_for_finite() {
+        for h in 0..=u16::MAX {
+            if (h >> 10) & 0x1f == 0x1f {
+                continue;
+            }
+            assert_eq!(f16_to_f32_fast(h).to_bits(), f16_to_f32(h).to_bits(), "h={h:#x}");
         }
     }
     #[test]
