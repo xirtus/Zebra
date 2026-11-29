@@ -21,7 +21,7 @@ jobs:
         run: |
           rustup toolchain install nightly --component rust-src --profile minimal
           cargo +nightly build -p zebra --release --target ci/x86_64-sexos-app.json -Zbuild-std=core,alloc -Zjson-target-spec
-      - name: GPU kernels: committed SPIR-V matches the GLSL (glslang 15.1.0)
+      - name: "GPU kernels: committed SPIR-V matches the GLSL (glslang 15.1.0)"
         run: |
           sudo apt-get install -y -q glslang-tools
           glslangValidator --version | head -1
