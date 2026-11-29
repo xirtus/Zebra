@@ -26,8 +26,38 @@ pub unsafe fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> Option<f32> {
         GgmlType::Q4_K => qk45::<1, 1, false>([row], [a])[0][0],
         GgmlType::Q5_K => qk45::<1, 1, true>([row], [a])[0][0],
         GgmlType::Q6_K => q6k::<1, 1>([row], [a])[0][0],
+        GgmlType::TQ2_0 => tq2(row, a),
         _ => return None,
     })
+}
+
+/// TQ2_0 (ternary, two bits): one 64-byte load per block; field `l` of the bytes
+/// lines up with activation elements `32l..` (first 32 bytes) and `128+32l..` (last
+/// 32), so each field is one `vpdpbusd`. The -1 offset comes off via the Q8_K sums.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+unsafe fn tq2(row: &[u8], a: &Act) -> f32 {
+    let m3 = _mm512_set1_epi8(3);
+    let q8 = &a.q8_k;
+    let mut accf = _mm512_setzero_ps();
+    let mut off = 0f32;
+    for (i, b) in row.chunks_exact(66).enumerate() {
+        let qs = _mm512_loadu_si512(b.as_ptr() as *const _);
+        let y = q8.qs.as_ptr().add(i * QK_K);
+        let mut acc = _mm512_setzero_si512();
+        let fields = [qs, _mm512_srli_epi16::<2>(qs), _mm512_srli_epi16::<4>(qs), _mm512_srli_epi16::<6>(qs)];
+        for (l, f) in fields.iter().enumerate() {
+            let w = _mm512_and_si512(*f, m3);
+            let lo = _mm256_loadu_si256(y.add(32 * l) as *const __m256i);
+            let hi = _mm256_loadu_si256(y.add(128 + 32 * l) as *const __m256i);
+            let av = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+            acc = _mm512_dpbusd_epi32(acc, w, av);
+        }
+        let dd = h(b, 64) * q8.d[i];
+        accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(dd), accf);
+        let ysum = _mm512_reduce_add_epi32(_mm512_loadu_si512(q8.sums.as_ptr().add(i * 16) as *const _));
+        off += dd * ysum as f32;
+    }
+    _mm512_reduce_add_ps(accf) - off
 }
 
 /// Two f16 values (`d`, `dmin`) at `p`, converted with F16C.

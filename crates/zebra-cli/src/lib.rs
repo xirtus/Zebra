@@ -43,8 +43,24 @@ struct Opts {
     pack: bool,
 }
 
+/// Worker threads when `-t` is not given. Every matrix product waits for its slowest
+/// thread, so on hybrid chips (Apple M-series) only the performance cores are used:
+/// adding efficiency cores made generation slower, not faster.
+fn default_threads() -> usize {
+    let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output() {
+        if let Some(p) = std::str::from_utf8(&out.stdout).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+            if p > 0 {
+                return p.min(all);
+            }
+        }
+    }
+    all
+}
+
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -180,7 +196,7 @@ fn bench(o: Opts) {
     let pool = Threads::new(o.threads);
     let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
     println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.threads(), zebra::cpu::features());
-    for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::F16, GgmlType::F32] {
+    for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::TQ2_0, GgmlType::F16, GgmlType::F32] {
         // Deterministic bytes; scale fields set small and finite.
         let rb = ty.row_bytes(cols);
         let mut data = vec![0u8; rb * rows];
@@ -200,6 +216,7 @@ fn bench(o: Opts) {
                     blk[2..4].copy_from_slice(&half);
                 }
                 GgmlType::Q6_K => blk[208..210].copy_from_slice(&half),
+                GgmlType::TQ2_0 => blk[64..66].copy_from_slice(&half),
                 GgmlType::F16 => blk.copy_from_slice(&half),
                 GgmlType::F32 => blk.copy_from_slice(&0.001f32.to_le_bytes()),
                 _ => {}

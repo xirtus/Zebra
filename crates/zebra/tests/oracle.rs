@@ -51,7 +51,7 @@ fn dequant_matches_gguf_py() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 12);
+    assert_eq!(checked, 14);
 }
 
 /// Every SIMD dot product equals the scalar reference, and both track the f32 dot of

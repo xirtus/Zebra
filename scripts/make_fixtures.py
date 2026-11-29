@@ -30,7 +30,7 @@ SCALES = {
     T.Q4_0: [(0, 0.01)], T.Q4_1: [(0, 0.01), (2, 0.05)], T.Q5_0: [(0, 0.005)],
     T.Q5_1: [(0, 0.005), (2, 0.05)], T.Q8_0: [(0, 0.0008)], T.Q2_K: [(80, 0.002), (82, 0.002)],
     T.Q3_K: [(108, 0.0008)], T.Q4_K: [(0, 0.0002), (2, 0.0003)], T.Q5_K: [(0, 0.0001), (2, 0.0003)],
-    T.Q6_K: [(208, 0.00003)],
+    T.Q6_K: [(208, 0.00003)], T.TQ1_0: [(52, 0.01)], T.TQ2_0: [(64, 0.01)],
 }
 
 
@@ -288,7 +288,7 @@ def model(path, arch, moe):
 
 def quants(path):
     w = gguf.GGUFWriter(path, "zebra-quants")
-    for qt in [T.Q4_0, T.Q4_1, T.Q5_0, T.Q5_1, T.Q8_0, T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.F16, T.BF16]:
+    for qt in [T.Q4_0, T.Q4_1, T.Q5_0, T.Q5_1, T.Q8_0, T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.TQ1_0, T.TQ2_0, T.F16, T.BF16]:
         data, deq = weight(qt, 4, 512)
         w.add_tensor(qt.name, data, raw_dtype=qt)
         w.add_tensor(qt.name + ".expect", deq.astype(np.float32))
