@@ -333,77 +333,86 @@ fn class(c: char) -> Class {
     }
 }
 
-/// An approximation of the GPT-2 / Llama 3 / Qwen 2 pre-tokenizer regexes: contractions,
-/// an optional leading space (or one punctuation mark for Llama 3) plus a letter run,
-/// digit runs, punctuation runs, and whitespace (a run's last space joins the next word).
+/// The GPT-2, Llama 3 and Qwen 2 pre-tokenizer regexes, matched by hand (alternatives
+/// tried in the regex's order, each as greedy as the regex is):
+///
+/// GPT-2:   `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+/// Llama 3: `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// Qwen 2:  as Llama 3 with `\p{N}` (one digit at a time).
 fn pre_split(text: &str, pre: Pre) -> Vec<&str> {
     let cs: Vec<(usize, char)> = text.char_indices().collect();
-    let end = text.len();
-    let at = |i: usize| if i < cs.len() { cs[i].0 } else { end };
+    let n = cs.len();
+    let at = |i: usize| if i < n { cs[i].0 } else { text.len() };
+    let cl = |i: usize| cs.get(i).map(|x| class(x.1));
+    let is_nl = |i: usize| cs.get(i).is_some_and(|x| x.1 == '\r' || x.1 == '\n');
+    let run = |mut j: usize, k: Class| {
+        while cl(j) == Some(k) {
+            j += 1;
+        }
+        j
+    };
+    let modern = pre != Pre::Gpt2;
     let mut out = Vec::new();
     let mut i = 0;
-    while i < cs.len() {
-        let start = i;
-        let c = cs[i].1;
-        // Contractions.
-        if c == '\'' && i + 1 < cs.len() {
-            let low = |k: usize| cs.get(k).map(|x| x.1.to_ascii_lowercase());
-            let two = matches!(low(i + 1), Some('s' | 't' | 'm' | 'd'));
-            let three = matches!((low(i + 1), low(i + 2)), (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')));
-            if three {
-                out.push(&text[at(i)..at(i + 3)]);
-                i += 3;
-                continue;
-            }
-            if two {
-                out.push(&text[at(i)..at(i + 2)]);
-                i += 2;
-                continue;
-            }
-        }
-        let next = cs.get(i + 1).map(|x| class(x.1));
-        let lead = (c == ' ' && matches!(next, Some(Class::Letter | Class::Digit | Class::Other)))
-            || (pre != Pre::Gpt2 && class(c) == Class::Other && c != '\n' && c != '\r' && next == Some(Class::Letter));
-        let mut j = if lead { i + 1 } else { i };
-        let k = cs.get(j).map(|x| class(x.1));
-        match k {
-            Some(Class::Letter) => {
-                while j < cs.len() && class(cs[j].1) == Class::Letter {
-                    j += 1;
+    while i < n {
+        let end = 'm: {
+            // Contractions.
+            if cs[i].1 == '\'' {
+                let low = |k: usize| cs.get(k).map(|x| if modern { x.1.to_ascii_lowercase() } else { x.1 });
+                if matches!((low(i + 1), low(i + 2)), (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l'))) {
+                    break 'm i + 3;
+                }
+                if matches!(low(i + 1), Some('s' | 't' | 'm' | 'd')) {
+                    break 'm i + 2;
                 }
             }
-            Some(Class::Digit) if !(lead && pre != Pre::Gpt2) => {
-                let max = match pre {
-                    Pre::Gpt2 => usize::MAX,
-                    Pre::Llama3 => 3,
-                    Pre::Qwen2 => 1,
-                };
-                let s = j;
-                while j < cs.len() && class(cs[j].1) == Class::Digit && j - s < max {
-                    j += 1;
+            if modern {
+                // [^\r\n\p{L}\p{N}]?\p{L}+
+                if cl(i) == Some(Class::Letter) {
+                    break 'm run(i, Class::Letter);
+                }
+                if !is_nl(i) && cl(i) != Some(Class::Digit) && cl(i + 1) == Some(Class::Letter) {
+                    break 'm run(i + 1, Class::Letter);
+                }
+                // \p{N}{1,3} or \p{N}
+                if cl(i) == Some(Class::Digit) {
+                    let max = if pre == Pre::Qwen2 { 1 } else { 3 };
+                    let mut j = i;
+                    while cl(j) == Some(Class::Digit) && j - i < max {
+                        j += 1;
+                    }
+                    break 'm j;
+                }
+                //  ?[^\s\p{L}\p{N}]+[\r\n]*
+                let p = if cs[i].1 == ' ' && cl(i + 1) == Some(Class::Other) { i + 1 } else { i };
+                if cl(p) == Some(Class::Other) {
+                    let mut j = run(p, Class::Other);
+                    while is_nl(j) {
+                        j += 1;
+                    }
+                    break 'm j;
+                }
+            } else {
+                let p = if cs[i].1 == ' ' { i + 1 } else { i };
+                match cl(p) {
+                    Some(k @ (Class::Letter | Class::Digit | Class::Other)) if p == i || cl(p).is_some() => break 'm run(p, k),
+                    _ => {}
                 }
             }
-            Some(Class::Other) => {
-                while j < cs.len() && class(cs[j].1) == Class::Other {
-                    j += 1;
+            // Whitespace from here on.
+            let ws = run(i, Class::Space);
+            if modern {
+                // \s*[\r\n]+ : up to the last newline in the run.
+                if let Some(last) = (i..ws).rev().find(|&k| is_nl(k)) {
+                    break 'm last + 1;
                 }
             }
-            _ => {
-                // Whitespace: keep the last space for the following word.
-                j = i;
-                while j < cs.len() && class(cs[j].1) == Class::Space {
-                    j += 1;
-                }
-                if j < cs.len() && j - i > 1 && cs[j - 1].1 == ' ' {
-                    j -= 1;
-                }
-                if j == i {
-                    j = i + 1;
-                }
-            }
-        }
-        out.push(&text[at(start)..at(j)]);
-        i = j;
+            // \s+(?!\S), else \s+
+            if ws == n || ws - i == 1 { ws } else { ws - 1 }
+        };
+        let end = end.max(i + 1);
+        out.push(&text[at(i)..at(end)]);
+        i = end;
     }
     out
 }
@@ -423,5 +432,10 @@ mod tests {
         assert_eq!(pre_split("Hello world's 12345  ok!!", Pre::Gpt2), ["Hello", " world", "'s", " 12345", " ", " ok", "!!"]);
         assert_eq!(pre_split("abc 12345", Pre::Llama3), ["abc", " ", "123", "45"]);
         assert_eq!(pre_split("x 12", Pre::Qwen2), ["x", " ", "1", "2"]);
+        // Llama 3: punctuation keeps its trailing newlines; whitespace runs end at the last newline.
+        assert_eq!(pre_split("Hi!\n\nok", Pre::Llama3), ["Hi", "!\n\n", "ok"]);
+        assert_eq!(pre_split("a  \n  b", Pre::Llama3), ["a", "  \n", " ", " b"]);
+        assert_eq!(pre_split("(hello) DON'T", Pre::Llama3), ["(hello", ")", " DON", "'T"]);
+        assert_eq!(pre_split("end   ", Pre::Gpt2), ["end", "   "]);
     }
 }

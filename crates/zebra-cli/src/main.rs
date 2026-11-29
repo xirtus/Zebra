@@ -128,14 +128,31 @@ fn run(path: &str, o: Opts) {
         }
         history.push(next);
         pending.extend(tok.piece(next));
-        // Print whole UTF-8 characters only.
-        let cut = match std::str::from_utf8(&pending) {
-            Ok(_) => pending.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let _ = out.write_all(&pending[..cut]);
+        // Print whole UTF-8 characters; bytes that can never be valid become U+FFFD.
+        loop {
+            match std::str::from_utf8(&pending) {
+                Ok(_) => {
+                    let _ = out.write_all(&pending);
+                    pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    let _ = out.write_all(&pending[..good]);
+                    match e.error_len() {
+                        Some(bad) => {
+                            let _ = out.write_all("\u{fffd}".as_bytes());
+                            pending.drain(..good + bad);
+                        }
+                        None => {
+                            pending.drain(..good);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let _ = out.flush();
-        pending.drain(..cut);
         logits = m.forward(&pool, &mut s, next).to_vec();
         made += 1;
     }
