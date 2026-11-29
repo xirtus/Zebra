@@ -99,7 +99,7 @@ impl<'m, 'a> Session<'m, 'a> {
         sampler.top_k = p.top_k;
         sampler.min_p = p.min_p;
         sampler.repeat_penalty = p.repeat_penalty;
-        let mut out = Emitter { bytes: Vec::new(), sent: 0, hold: p.stop.iter().map(|s| s.len()).max().unwrap_or(0) };
+        let mut out = Emitter::new(p.stop.iter().map(|s| s.len()).max().unwrap_or(0));
         let vocab = self.model.cfg.vocab;
         let mut made = 0;
         let mut finish = Finish::Length;
@@ -256,36 +256,68 @@ enum Emit {
 }
 
 /// Turns token bytes into streamed text, cutting at stop strings and holding back
-/// anything that could still be the start of one (or half a character).
+/// anything that could still be the start of one. Bytes that can never be valid
+/// UTF-8 become U+FFFD as they arrive, so one bad byte never stalls the stream;
+/// an unfinished character waits for its next bytes.
 struct Emitter {
-    bytes: Vec<u8>,
-    /// Bytes of `bytes` already handed out.
+    text: String,
+    /// The start of a character still missing bytes.
+    partial: Vec<u8>,
+    /// Bytes of `text` already handed out.
     sent: usize,
     hold: usize,
 }
 
 impl Emitter {
+    fn new(hold: usize) -> Emitter {
+        Emitter { text: String::new(), partial: Vec::new(), sent: 0, hold }
+    }
+
+    fn decode(&mut self, piece: &[u8]) {
+        self.partial.extend_from_slice(piece);
+        let mut at = 0;
+        loop {
+            match core::str::from_utf8(&self.partial[at..]) {
+                Ok(s) => {
+                    self.text.push_str(s);
+                    at = self.partial.len();
+                    break;
+                }
+                Err(e) => {
+                    let good = at + e.valid_up_to();
+                    // SAFETY: from_utf8 vouched for these bytes.
+                    self.text.push_str(unsafe { core::str::from_utf8_unchecked(&self.partial[at..good]) });
+                    match e.error_len() {
+                        Some(bad) => {
+                            self.text.push('\u{fffd}');
+                            at = good + bad;
+                        }
+                        None => {
+                            at = good;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.partial.drain(..at);
+    }
+
     fn push(&mut self, piece: &[u8], stop: &[String], on_text: &mut impl FnMut(&str) -> bool) -> Emit {
-        self.bytes.extend_from_slice(piece);
-        let text = String::from_utf8_lossy(&self.bytes);
-        if let Some(at) = stop.iter().filter_map(|s| text.find(s.as_str())).min() {
-            let text: String = text[..at.min(text.len())].into();
+        self.decode(piece);
+        if let Some(at) = stop.iter().filter_map(|s| self.text.find(s.as_str())).min() {
+            let text: String = self.text[..at].into();
             if text.len() > self.sent {
                 on_text(&text[self.sent..]);
             }
             return Emit::Stop(text);
         }
-        let valid = match core::str::from_utf8(&self.bytes) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let mut upto = valid.saturating_sub(self.hold.saturating_sub(1));
-        while upto > self.sent && !is_char_boundary(&self.bytes, upto) {
+        let mut upto = self.text.len().saturating_sub(self.hold.saturating_sub(1));
+        while upto > self.sent && !self.text.is_char_boundary(upto) {
             upto -= 1;
         }
         if upto > self.sent {
-            let piece = core::str::from_utf8(&self.bytes[self.sent..upto]).unwrap_or("");
-            let go = on_text(piece);
+            let go = on_text(&self.text[self.sent..upto]);
             self.sent = upto;
             if !go {
                 return Emit::Cancel;
@@ -294,15 +326,57 @@ impl Emitter {
         Emit::Go
     }
 
-    fn finish(self, flush: bool, on_text: &mut impl FnMut(&str) -> bool) -> String {
-        let text: String = String::from_utf8_lossy(&self.bytes).into_owned();
-        if flush && text.len() > self.sent && text.is_char_boundary(self.sent) {
-            on_text(&text[self.sent..]);
+    fn finish(mut self, flush: bool, on_text: &mut impl FnMut(&str) -> bool) -> String {
+        if !self.partial.is_empty() {
+            let rest = core::mem::take(&mut self.partial);
+            self.text.push_str(&String::from_utf8_lossy(&rest));
         }
-        text
+        if flush && self.text.len() > self.sent {
+            on_text(&self.text[self.sent..]);
+        }
+        self.text
     }
 }
 
-fn is_char_boundary(b: &[u8], i: usize) -> bool {
-    i >= b.len() || (b[i] as i8) >= -0x40
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(pieces: &[&[u8]], stop: &[&str]) -> (Vec<String>, String) {
+        let stop: Vec<String> = stop.iter().map(|s| (*s).into()).collect();
+        let mut e = Emitter::new(stop.iter().map(|s| s.len()).max().unwrap_or(0));
+        let mut got = Vec::new();
+        let mut sink = |s: &str| {
+            got.push(s.to_string());
+            true
+        };
+        for p in pieces {
+            if let Emit::Stop(t) = e.push(p, &stop, &mut sink) {
+                return (got, t);
+            }
+        }
+        let t = e.finish(true, &mut sink);
+        (got, t)
+    }
+
+    #[test]
+    fn bad_byte_does_not_stall_the_stream() {
+        let (got, text) = stream(&[b"a", &[0xff], b"b", b"c"], &[]);
+        assert_eq!(got, ["a", "\u{fffd}", "b", "c"]);
+        assert_eq!(text, "a\u{fffd}bc");
+    }
+
+    #[test]
+    fn split_character_waits_for_its_bytes() {
+        let (got, text) = stream(&[b"h", &[0xc3], &[0xa9], b"!"], &[]);
+        assert_eq!(got, ["h", "\u{e9}", "!"]);
+        assert_eq!(text, "h\u{e9}!");
+    }
+
+    #[test]
+    fn stop_string_is_cut_and_held_back() {
+        let (got, text) = stream(&[b"hi <", b"/s", b"> more"], &["</s>"]);
+        assert_eq!(got.concat(), "hi ");
+        assert_eq!(text, "hi ");
+    }
 }
