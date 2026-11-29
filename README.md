@@ -25,4 +25,9 @@ and `/v1/models`, so existing OpenAI clients work against `http://127.0.0.1:8080
 
 Runs Llama 2/3, Mistral, Mixtral, Qwen 2/3 and Qwen3-MoE GGUFs in F32, F16, BF16,
 Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to Q6_K, with AVX2 (x86-64) and NEON (ARM64)
-kernels and a portable fallback everywhere else. Plan: [docs/PLAN.md](docs/PLAN.md).
+kernels and a portable fallback everywhere else.
+
+Generation uses speculative decoding: Zebra guesses the next few tokens from
+earlier text (prompt lookup) and checks them all in one pass over the weights.
+The reply is exactly what plain decoding would give; `--draft 0` (or `"draft": 0`
+in the API) turns it off. Plan: [docs/PLAN.md](docs/PLAN.md).

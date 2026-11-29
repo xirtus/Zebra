@@ -18,14 +18,14 @@ use std::io::Write;
 use std::time::Instant;
 use zebra::gguf::Gguf;
 use zebra::host::Threads;
-use zebra::model::{Model, State};
+use zebra::model::Model;
 use zebra::ops::{self, Mat, Pool};
 use zebra::quant::{Act, GgmlType};
-use zebra::sampler::Sampler;
+use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
     std::process::exit(2)
 }
 
@@ -39,10 +39,11 @@ struct Opts {
     scalar: bool,
     host: String,
     port: u16,
+    draft: usize,
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8 };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -55,6 +56,7 @@ fn opts(args: &[String]) -> Opts {
             "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
             "--host" => o.host = v,
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
+            "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
             "--scalar" => {
                 o.scalar = true;
                 i += 1;
@@ -115,68 +117,41 @@ fn run(path: &str, o: Opts) {
     let m = Model::load(&g).unwrap_or_else(|e| fail(e));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    let mut s = State::new(&m, o.ctx.min(m.cfg.ctx_train.max(16)));
+    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
-    let t1 = Instant::now();
-    let mut logits = m.prefill(&pool, &mut s, &ids).to_vec();
-    let prompt_s = t1.elapsed().as_secs_f32();
-    let mut sampler = if o.temp > 0.0 { Sampler::new(o.temp, o.seed) } else { Sampler::greedy() };
-    let mut history = ids.clone();
+    let mut session = Session::new(&m, &tok, ctx);
+    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft, ..Params::default() };
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
     let _ = out.write_all(tok.decode(&ids).as_bytes());
-    let mut pending: Vec<u8> = Vec::new();
-    let t2 = Instant::now();
-    let mut made = 0;
-    for _ in 0..o.n {
-        if s.pos >= s.ctx {
-            break;
-        }
-        let next = sampler.sample(&logits, &history);
-        if tok.is_stop(next) {
-            break;
-        }
-        history.push(next);
-        pending.extend(tok.piece(next));
-        // Print whole UTF-8 characters; bytes that can never be valid become U+FFFD.
-        loop {
-            match std::str::from_utf8(&pending) {
-                Ok(_) => {
-                    let _ = out.write_all(&pending);
-                    pending.clear();
-                    break;
-                }
-                Err(e) => {
-                    let good = e.valid_up_to();
-                    let _ = out.write_all(&pending[..good]);
-                    match e.error_len() {
-                        Some(bad) => {
-                            let _ = out.write_all("\u{fffd}".as_bytes());
-                            pending.drain(..good + bad);
-                        }
-                        None => {
-                            pending.drain(..good);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+    let t1 = Instant::now();
+    let mut first: Option<Instant> = None;
+    let o2 = session.complete(&pool, &o.prompt, &p, |piece| {
+        first.get_or_insert_with(Instant::now);
+        let _ = out.write_all(piece.as_bytes());
         let _ = out.flush();
-        logits = m.forward(&pool, &mut s, next).to_vec();
-        made += 1;
-    }
-    let gen_s = t2.elapsed().as_secs_f32();
+        true
+    });
+    let end = Instant::now();
+    let first = first.unwrap_or(end);
+    // The first piece arrives right after the prompt is read and one token chosen.
+    let prompt_s = (first - t1).as_secs_f32();
+    let gen_s = (end - first).as_secs_f32();
+    let made = o2.completion_tokens.saturating_sub(1);
     let _ = writeln!(out);
+    let st = session.spec_stats();
     eprintln!(
-        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s)",
+        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s) · guesses {}/{} accepted in {} checks",
         ids.len(),
         prompt_s,
         ids.len() as f32 / prompt_s.max(1e-6),
         made,
         gen_s,
-        made as f32 / gen_s.max(1e-6)
+        made as f32 / gen_s.max(1e-6),
+        st.accepted,
+        st.drafted,
+        st.checks
     );
 }
 

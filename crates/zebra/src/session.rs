@@ -23,11 +23,14 @@ pub struct Params {
     pub seed: u64,
     /// Generation ends when the text contains any of these (they are not returned).
     pub stop: Vec<String>,
+    /// Speculative decoding: the most guessed tokens checked per pass (0 turns it
+    /// off). The reply is the same either way; only the speed changes.
+    pub draft: usize,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new() }
+        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8 }
     }
 }
 
@@ -57,11 +60,12 @@ pub struct Session<'m, 'a> {
     pub state: State,
     /// The tokens whose keys and values are in `state` (positions 0..len).
     history: Vec<u32>,
+    last_spec: SpecStats,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new() }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default() }
     }
 
     pub fn ctx(&self) -> usize {
@@ -95,58 +99,284 @@ impl<'m, 'a> Session<'m, 'a> {
         sampler.top_k = p.top_k;
         sampler.min_p = p.min_p;
         sampler.repeat_penalty = p.repeat_penalty;
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut sent = 0usize; // bytes of `bytes` already handed to on_text
+        let mut out = Emitter::new(p.stop.iter().map(|s| s.len()).max().unwrap_or(0));
+        let vocab = self.model.cfg.vocab;
         let mut made = 0;
-        let hold = p.stop.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut finish = Finish::Length;
-        while made < p.max_tokens && self.state.pos < ctx {
-            let next = sampler.sample(&logits, &self.history);
+        // A token the model already chose (while checking a draft) but has not run yet.
+        let mut pending: Option<u32> = None;
+        // Draft length adapts: grows while guesses land, shrinks when they miss.
+        let mut want = p.draft.min(4);
+        let mut stats = SpecStats::default();
+        // After guesses that all missed, plain decoding for a while (doubling each
+        // time), so text the guesser cannot predict costs almost nothing extra.
+        let (mut rest, mut cool) = (0usize, 1usize);
+        'gen: while made < p.max_tokens && self.state.pos < ctx {
+            let next = match pending.take() {
+                Some(t) => t,
+                None => sampler.sample(&logits, &self.history),
+            };
             if self.tok.is_stop(next) {
                 finish = Finish::Stop;
                 break;
             }
             made += 1;
-            bytes.extend(self.tok.piece(next));
-            logits = self.model.forward(pool, &mut self.state, next).to_vec();
-            self.history.push(next);
-            // Stop strings.
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(at) = p.stop.iter().filter_map(|s| text.find(s.as_str())).min() {
-                let cut = at.min(text.len());
-                let text: String = text[..cut].into();
-                if text.len() > sent {
-                    on_text(&text[sent..]);
-                }
-                return Outcome { text, finish: Finish::Stop, prompt_tokens, cached_tokens: same, completion_tokens: made };
-            }
-            // Hand out whole characters, holding back what could still start a stop string.
-            let valid = match core::str::from_utf8(&bytes) {
-                Ok(s) => s.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            let mut upto = valid.saturating_sub(hold.saturating_sub(1));
-            while upto > sent && !is_char_boundary(&bytes, upto) {
-                upto -= 1;
-            }
-            if upto > sent {
-                let piece = core::str::from_utf8(&bytes[sent..upto]).unwrap_or("");
-                if !on_text(piece) {
+            match out.push(&self.tok.piece(next), &p.stop, &mut on_text) {
+                Emit::Go => {}
+                Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                Emit::Cancel => {
                     finish = Finish::Cancelled;
-                    sent = upto;
                     break;
                 }
-                sent = upto;
+            }
+            // Room left for guessed tokens: context, and the tokens still allowed.
+            let room = (ctx - self.state.pos - 1).min(p.max_tokens - made).min(want);
+            let draft = if room > 0 && rest == 0 { lookup(&self.history, next, room) } else { Vec::new() };
+            rest = rest.saturating_sub(1);
+            if draft.is_empty() {
+                logits = self.model.forward(pool, &mut self.state, next).to_vec();
+                self.history.push(next);
+                continue;
+            }
+            // Check `next` and every guess in one pass over the weights.
+            let base = self.state.pos;
+            let mut toks = Vec::with_capacity(draft.len() + 1);
+            toks.push(next);
+            toks.extend_from_slice(&draft);
+            let all = self.model.verify(pool, &mut self.state, &toks);
+            self.history.push(next);
+            let mut took = 0;
+            let mut stop_hit = false;
+            for (i, &guess) in draft.iter().enumerate() {
+                // Exactly what plain decoding would pick after toks[..=i].
+                let x = sampler.sample(&all[i * vocab..(i + 1) * vocab], &self.history);
+                if x != guess {
+                    pending = Some(x);
+                    break;
+                }
+                if self.tok.is_stop(x) {
+                    stop_hit = true;
+                    break;
+                }
+                self.history.push(x);
+                took += 1;
+            }
+            stats.drafted += draft.len();
+            stats.accepted += took;
+            stats.checks += 1;
+            want = if took == draft.len() { (want * 2).min(p.draft) } else { took + 1 };
+            if took == 0 {
+                rest = cool;
+                cool = (cool * 2).min(32);
+            } else {
+                cool = 1;
+            }
+            // Keep the keys and values of `next` and the accepted guesses only.
+            self.state.pos = base + 1 + took;
+            if pending.is_none() && !stop_hit {
+                logits = all[took * vocab..(took + 1) * vocab].to_vec();
+            }
+            let accepted_from = self.history.len() - took;
+            for k in 0..took {
+                let t = self.history[accepted_from + k];
+                made += 1;
+                match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
+                    Emit::Go => {}
+                    Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                    Emit::Cancel => {
+                        finish = Finish::Cancelled;
+                        break 'gen;
+                    }
+                }
+            }
+            if stop_hit {
+                finish = Finish::Stop;
+                break;
             }
         }
-        let text: String = String::from_utf8_lossy(&bytes).into_owned();
-        if finish != Finish::Cancelled && text.len() > sent && text.is_char_boundary(sent) {
-            on_text(&text[sent..]);
-        }
-        Outcome { text, finish, prompt_tokens, cached_tokens: same, completion_tokens: made }
+        let text = out.finish(finish != Finish::Cancelled, &mut on_text);
+        self.done(text, finish, prompt_tokens, same, made, stats)
+    }
+
+    fn done(&mut self, text: String, finish: Finish, prompt_tokens: usize, cached: usize, made: usize, stats: SpecStats) -> Outcome {
+        self.last_spec = stats;
+        Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
+    }
+
+    /// How speculative decoding went in the last `complete` call.
+    pub fn spec_stats(&self) -> SpecStats {
+        self.last_spec
     }
 }
 
-fn is_char_boundary(b: &[u8], i: usize) -> bool {
-    i >= b.len() || (b[i] as i8) >= -0x40
+/// Speculative decoding counters for one reply.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecStats {
+    /// Check passes run.
+    pub checks: usize,
+    /// Guessed tokens offered, and how many of them the model agreed with.
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
+/// Prompt lookup: finds the latest earlier place where the text ended the way it
+/// ends now (`history` + `next`) and guesses that what followed then follows again.
+/// Free to compute, and right surprisingly often: code, edits, quoting, lists.
+fn lookup(history: &[u32], next: u32, max: usize) -> Vec<u32> {
+    const NGRAM_MAX: usize = 4;
+    const NGRAM_MIN: usize = 2;
+    let len = history.len() + 1;
+    let at = |i: usize| if i == history.len() { next } else { history[i] };
+    for g in (NGRAM_MIN..=NGRAM_MAX.min(len.saturating_sub(1))).rev() {
+        let tail = len - g;
+        // Latest match first; the match must end before the current tail starts.
+        let mut start = tail;
+        while start > 0 {
+            start -= 1;
+            if (0..g).all(|j| at(start + j) == at(tail + j)) {
+                // What followed then; past the end, the repeat carries on by itself
+                // (a match close to the end means a short loop: keep looping).
+                let from = start + g;
+                let mut draft = Vec::with_capacity(max);
+                for k in 0..max {
+                    let i = from + k;
+                    draft.push(if i < len { at(i) } else { draft[i - len] });
+                }
+                return draft;
+            }
+        }
+    }
+    Vec::new()
+}
+
+enum Emit {
+    Go,
+    Stop(String),
+    Cancel,
+}
+
+/// Turns token bytes into streamed text, cutting at stop strings and holding back
+/// anything that could still be the start of one. Bytes that can never be valid
+/// UTF-8 become U+FFFD as they arrive, so one bad byte never stalls the stream;
+/// an unfinished character waits for its next bytes.
+struct Emitter {
+    text: String,
+    /// The start of a character still missing bytes.
+    partial: Vec<u8>,
+    /// Bytes of `text` already handed out.
+    sent: usize,
+    hold: usize,
+}
+
+impl Emitter {
+    fn new(hold: usize) -> Emitter {
+        Emitter { text: String::new(), partial: Vec::new(), sent: 0, hold }
+    }
+
+    fn decode(&mut self, piece: &[u8]) {
+        self.partial.extend_from_slice(piece);
+        let mut at = 0;
+        loop {
+            match core::str::from_utf8(&self.partial[at..]) {
+                Ok(s) => {
+                    self.text.push_str(s);
+                    at = self.partial.len();
+                    break;
+                }
+                Err(e) => {
+                    let good = at + e.valid_up_to();
+                    // SAFETY: from_utf8 vouched for these bytes.
+                    self.text.push_str(unsafe { core::str::from_utf8_unchecked(&self.partial[at..good]) });
+                    match e.error_len() {
+                        Some(bad) => {
+                            self.text.push('\u{fffd}');
+                            at = good + bad;
+                        }
+                        None => {
+                            at = good;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.partial.drain(..at);
+    }
+
+    fn push(&mut self, piece: &[u8], stop: &[String], on_text: &mut impl FnMut(&str) -> bool) -> Emit {
+        self.decode(piece);
+        if let Some(at) = stop.iter().filter_map(|s| self.text.find(s.as_str())).min() {
+            let text: String = self.text[..at].into();
+            if text.len() > self.sent {
+                on_text(&text[self.sent..]);
+            }
+            return Emit::Stop(text);
+        }
+        let mut upto = self.text.len().saturating_sub(self.hold.saturating_sub(1));
+        while upto > self.sent && !self.text.is_char_boundary(upto) {
+            upto -= 1;
+        }
+        if upto > self.sent {
+            let go = on_text(&self.text[self.sent..upto]);
+            self.sent = upto;
+            if !go {
+                return Emit::Cancel;
+            }
+        }
+        Emit::Go
+    }
+
+    fn finish(mut self, flush: bool, on_text: &mut impl FnMut(&str) -> bool) -> String {
+        if !self.partial.is_empty() {
+            let rest = core::mem::take(&mut self.partial);
+            self.text.push_str(&String::from_utf8_lossy(&rest));
+        }
+        if flush && self.text.len() > self.sent {
+            on_text(&self.text[self.sent..]);
+        }
+        self.text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(pieces: &[&[u8]], stop: &[&str]) -> (Vec<String>, String) {
+        let stop: Vec<String> = stop.iter().map(|s| (*s).into()).collect();
+        let mut e = Emitter::new(stop.iter().map(|s| s.len()).max().unwrap_or(0));
+        let mut got = Vec::new();
+        let mut sink = |s: &str| {
+            got.push(s.to_string());
+            true
+        };
+        for p in pieces {
+            if let Emit::Stop(t) = e.push(p, &stop, &mut sink) {
+                return (got, t);
+            }
+        }
+        let t = e.finish(true, &mut sink);
+        (got, t)
+    }
+
+    #[test]
+    fn bad_byte_does_not_stall_the_stream() {
+        let (got, text) = stream(&[b"a", &[0xff], b"b", b"c"], &[]);
+        assert_eq!(got, ["a", "\u{fffd}", "b", "c"]);
+        assert_eq!(text, "a\u{fffd}bc");
+    }
+
+    #[test]
+    fn split_character_waits_for_its_bytes() {
+        let (got, text) = stream(&[b"h", &[0xc3], &[0xa9], b"!"], &[]);
+        assert_eq!(got, ["h", "\u{e9}", "!"]);
+        assert_eq!(text, "h\u{e9}!");
+    }
+
+    #[test]
+    fn stop_string_is_cut_and_held_back() {
+        let (got, text) = stream(&[b"hi <", b"/s", b"> more"], &["</s>"]);
+        assert_eq!(got.concat(), "hi ");
+        assert_eq!(text, "hi ");
+    }
 }
