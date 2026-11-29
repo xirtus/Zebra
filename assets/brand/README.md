@@ -8,3 +8,5 @@
 | `zebra-mono.svg` | The bare mark in `currentColor`, for any one colour. |
 
 Colours: ink `#141414`, tile white `#f4f1ea`, dark tile `#1c1c1f`.
+
+The mark is traced from our own AI-generated artwork (made for Zebra) and owned by the project.
