@@ -30,4 +30,9 @@ kernels and a portable fallback everywhere else.
 Generation uses speculative decoding: Zebra guesses the next few tokens from
 earlier text (prompt lookup) and checks them all in one pass over the weights.
 The reply is exactly what plain decoding would give; `--draft 0` (or `"draft": 0`
-in the API) turns it off. Plan: [docs/PLAN.md](docs/PLAN.md).
+in the API) turns it off.
+
+On CPUs with AVX-512 VNNI, Q4_K and Q6_K matrices are also kept in a packed
+layout (sixteen rows interleaved for `vpdpbusd`) for reading prompts and checking
+guesses; this costs a second copy of those weights in memory, and `--no-pack`
+turns it off. Plan: [docs/PLAN.md](docs/PLAN.md).

@@ -310,6 +310,18 @@ pub fn quantize_q8_k(x: &[f32], out: &mut Q8) {
     out.d.clear();
     out.qs.clear();
     out.sums.clear();
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx512 && !crate::cpu::exact() {
+        let nb = x.len() / QK_K;
+        out.qs.resize(nb * QK_K, 0);
+        out.sums.resize(nb * 16, 0);
+        for (i, blk) in x.chunks_exact(QK_K).enumerate() {
+            // SAFETY: AVX-512 checked; each slice is one whole block.
+            let d = unsafe { crate::cpu::avx512::quantize_q8_k_block(blk, &mut out.qs[i * QK_K..(i + 1) * QK_K], &mut out.sums[i * 16..(i + 1) * 16]) };
+            out.d.push(d);
+        }
+        return;
+    }
     for blk in x.chunks_exact(QK_K) {
         let (mut amax, mut max) = (0f32, 0f32);
         for &v in blk {

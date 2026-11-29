@@ -24,12 +24,20 @@ impl Pool for Serial {
 }
 
 /// A 2-D weight matrix in its file bytes: `rows` rows of `cols` elements each.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Mat<'a> {
     pub ty: GgmlType,
     pub cols: usize,
     pub rows: usize,
     pub data: &'a [u8],
+    /// The same weights rearranged for batched reading, when that pays on this CPU.
+    pub pack: Option<alloc::sync::Arc<crate::pack::Packed>>,
+}
+
+impl core::fmt::Debug for Mat<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Mat({:?} {}x{}{})", self.ty, self.rows, self.cols, if self.pack.is_some() { " packed" } else { "" })
+    }
 }
 
 impl<'a> Mat<'a> {
@@ -125,6 +133,10 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     }
     assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
     let acts: &[Act] = acts;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(pk) = &w.pack {
+        return matmat_packed(pool, pk, acts, outs, stride);
+    }
     let p = SendPtr(outs.as_mut_ptr());
     let tasks = w.rows.div_ceil(CHUNK);
     let f = |t: usize| {
@@ -164,6 +176,36 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     }
 }
 
+/// `matmat` on packed weights: sixteen rows by up to eight tokens per kernel call.
+#[cfg(target_arch = "x86_64")]
+fn matmat_packed(pool: &dyn Pool, pk: &crate::pack::Packed, acts: &[Act], outs: &mut [f32], stride: usize) {
+    let (panels, nb) = (pk.panels(), pk.blocks());
+    let p = SendPtr(outs.as_mut_ptr());
+    const PER_TASK: usize = 2;
+    let f = |t: usize| {
+        let p = p;
+        for pi in t * PER_TASK..((t + 1) * PER_TASK).min(panels) {
+            let panel = pk.panel(pi);
+            let valid = (pk.rows - pi * 16).min(16);
+            let mut t0 = 0;
+            while t0 < acts.len() {
+                let n = (acts.len() - t0).min(8);
+                let mut res = [[0f32; 16]; 8];
+                crate::pack::run(pk.ty, panel, nb, &acts[t0..t0 + n], &mut res);
+                for (j, row) in res.iter().enumerate().take(n) {
+                    for (r, &v) in row.iter().enumerate().take(valid) {
+                        // SAFETY: task `t` writes only its panels' rows of each output.
+                        unsafe { *p.0.add((t0 + j) * stride + pi * 16 + r) = v };
+                    }
+                }
+                t0 += n;
+            }
+        }
+    };
+    let tasks = panels.div_ceil(PER_TASK);
+    if pool.threads() == 1 { (0..tasks).for_each(f) } else { pool.for_each(tasks, &f) }
+}
+
 /// `a · b` in f32 (attention scores).
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -174,6 +216,36 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         return unsafe { crate::cpu::avx2::f32_dot(core::slice::from_raw_parts(a.as_ptr() as *const u8, n * 4), &b[..n]) };
     }
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Causal attention for `nq` consecutive queries of one head at positions
+/// `pos0..pos0+nq` (prompt reading): query `i` at `q[i*qs..]`, output at `o[i*os..]`,
+/// keys/values as in [`attend`]. `sc` is scratch for the one-query path.
+pub fn attend_many(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: &mut [f32], os: usize) {
+    assert!(nq >= 1 && q.len() >= (nq - 1) * qs + hd && o.len() >= (nq - 1) * os + hd);
+    let nk = pos0 + nq;
+    assert!(k.len() >= (nk - 1) * stride + hd && v.len() >= (nk - 1) * stride + hd);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx512 && (hd == 64 || hd == 128) {
+        let mut i = 0;
+        while i < nq {
+            let n = (nq - i).min(16);
+            // SAFETY: AVX-512 checked; the asserts bound every query, key, value and output index.
+            unsafe {
+                let (qp, op) = (q.as_ptr().add(i * qs), o.as_mut_ptr().add(i * os));
+                if hd == 64 {
+                    crate::cpu::avx512::attend_tile::<64>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
+                } else {
+                    crate::cpu::avx512::attend_tile::<128>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
+                }
+            }
+            i += n;
+        }
+        return;
+    }
+    for i in 0..nq {
+        attend(&q[i * qs..i * qs + hd], k, v, stride, pos0 + i + 1, scale, sc, &mut o[i * os..i * os + hd]);
+    }
 }
 
 /// One attention head: `sc[j] = scale·q·k_j` for `n` keys (key j at `k[j*stride..]`),
