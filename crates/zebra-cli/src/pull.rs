@@ -35,7 +35,11 @@ pub fn pull(url: &str, out: &str) -> Result<u64, String> {
     if status != 200 { return Err(format!("HTTP {status}")); }
     if chunked { return Err("chunked replies are not supported; serve the file with a length".into()); }
     // Delete first: a fresh file, never a partial overwrite of an older one.
-    let _ = std::fs::remove_file(out);
+    match std::fs::remove_file(out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{out}: cannot remove the older file: {e}")),
+    }
     let mut f = std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?;
     let t = Instant::now();
     let (mut got, mut next) = (0u64, 0u64);
