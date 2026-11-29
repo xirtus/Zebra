@@ -116,6 +116,38 @@ fn run_model_mode(name: &str, exact: bool) {
     }
 }
 
+/// A prompt run through `prefill` in one go leaves the same logits and KV cache as
+/// token-by-token `forward`, so decoding continues identically.
+fn prefill_matches_forward(name: &str) {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    zebra::cpu::set_exact(false);
+    let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let pool = zebra::host::Threads::new(3);
+    let mut a = State::new(&m, 16);
+    for &t in &TOKENS[..7] {
+        m.forward(&pool, &mut a, t);
+    }
+    let mut b = State::new(&m, 16);
+    let pre = m.prefill(&pool, &mut b, &TOKENS[..7]).to_vec();
+    let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+    assert!(diff(&a.logits, &pre) < 1e-4, "{name}: prefill logits differ by {}", diff(&a.logits, &pre));
+    let la = m.forward(&pool, &mut a, TOKENS[7]).to_vec();
+    let lb = m.forward(&pool, &mut b, TOKENS[7]).to_vec();
+    assert!(diff(&la, &lb) < 1e-4, "{name}: decode after prefill differs by {}", diff(&la, &lb));
+}
+
+#[test]
+fn prefill_llama() {
+    prefill_matches_forward("tiny-llama");
+}
+
+#[test]
+fn prefill_moe() {
+    prefill_matches_forward("tiny-moe");
+}
+
 #[test]
 fn tiny_llama_matches_numpy() {
     run_model("tiny-llama");

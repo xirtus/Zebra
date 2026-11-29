@@ -80,6 +80,37 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     }
 }
 
+/// `outs[t] = W xs[t]` for a batch of activations (prompt prefill). Each weight row is
+/// read once and used for every token while it is still in cache. `outs` is
+/// `acts.len()` rows of `stride` floats.
+pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], stride: usize) {
+    for a in acts.iter_mut() {
+        assert_eq!(a.f.len(), w.cols, "matmat: activation length");
+        a.prepare(w.ty.act());
+    }
+    assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
+    let acts: &[Act] = acts;
+    let p = SendPtr(outs.as_mut_ptr());
+    let tasks = w.rows.div_ceil(CHUNK);
+    let f = |t: usize| {
+        let p = p;
+        let end = ((t + 1) * CHUNK).min(w.rows);
+        for r in t * CHUNK..end {
+            let row = w.row(r);
+            for (k, a) in acts.iter().enumerate() {
+                let v = quant::vec_dot(w.ty, row, a);
+                // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
+                unsafe { *p.0.add(k * stride + r) = v };
+            }
+        }
+    };
+    if pool.threads() == 1 {
+        (0..tasks).for_each(f)
+    } else {
+        pool.for_each(tasks, &f)
+    }
+}
+
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / libm_sqrt(ss + eps);

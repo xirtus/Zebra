@@ -106,10 +106,7 @@ fn run(path: &str, o: Opts) {
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let t1 = Instant::now();
-    let mut logits = Vec::new();
-    for &id in &ids {
-        logits = m.forward(&pool, &mut s, id).to_vec();
-    }
+    let mut logits = m.prefill(&pool, &mut s, &ids).to_vec();
     let prompt_s = t1.elapsed().as_secs_f32();
     let mut sampler = if o.temp > 0.0 { Sampler::new(o.temp, o.seed) } else { Sampler::greedy() };
     let mut history = ids.clone();

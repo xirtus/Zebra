@@ -360,30 +360,8 @@ impl Model<'_> {
                         s.x[i] += s.xb[i];
                     }
                 }
-                Ffn::Moe { router, gate, up, down } => {
-                    ops::matvec(pool, router, &mut s.a_dim, &mut s.router);
-                    ops::softmax(&mut s.router);
-                    let mut picked: Vec<(usize, f32)> = Vec::with_capacity(c.experts_used);
-                    for _ in 0..c.experts_used {
-                        let (mut best, mut bw) = (0, f32::NEG_INFINITY);
-                        for (e, &w) in s.router.iter().enumerate() {
-                            if w > bw && !picked.iter().any(|p| p.0 == e) {
-                                best = e;
-                                bw = w;
-                            }
-                        }
-                        picked.push((best, bw));
-                    }
-                    let total: f32 = picked.iter().map(|p| p.1).sum();
-                    s.moe_acc.fill(0.0);
-                    for &(e, w) in &picked {
-                        s.expert_hits[li * c.experts + e] += 1;
-                        let w = if c.expert_norm { w / total } else { w };
-                        self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff);
-                        for i in 0..c.dim {
-                            s.moe_acc[i] += w * s.xb[i];
-                        }
-                    }
+                Ffn::Moe { .. } => {
+                    self.moe_ffn(pool, s, li, l);
                     for i in 0..c.dim {
                         s.x[i] += s.moe_acc[i];
                     }
@@ -395,6 +373,182 @@ impl Model<'_> {
         ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
         s.pos += 1;
         &s.logits
+    }
+
+    /// Runs a whole prompt chunk at once (positions `s.pos..s.pos + tokens.len()`),
+    /// reading each weight once per chunk instead of once per token. Leaves the last
+    /// token's logits in `s.logits`; same results as calling `forward` per token.
+    pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
+        const BATCH: usize = 32;
+        if tokens.is_empty() {
+            return &s.logits;
+        }
+        for chunk in tokens.chunks(BATCH) {
+            self.prefill_chunk(pool, s, chunk);
+        }
+        &s.logits
+    }
+
+    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 1 {
+            self.forward(pool, s, tokens[0]);
+            return;
+        }
+        assert!(s.pos + n <= s.ctx, "context full");
+        let (d, hd) = (c.dim, c.head_dim);
+        let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
+        let group = c.heads / c.kv_heads;
+        let p0 = s.pos;
+        let mut x = vec![0f32; n * d];
+        for (t, &tok) in tokens.iter().enumerate() {
+            self.embed.row_f32(tok as usize, &mut x[t * d..(t + 1) * d]);
+        }
+        let mut xb = vec![0f32; n * d];
+        let mut q = vec![0f32; n * qd];
+        let mut k = vec![0f32; n * kvd];
+        let mut v = vec![0f32; n * kvd];
+        let mut att = vec![0f32; n * qd];
+        let ff = c.ff;
+        let mut hb = vec![0f32; n * ff];
+        let mut hb2 = vec![0f32; n * ff];
+        let mut acts: Vec<Act> = (0..n).map(|_| Act::new(d)).collect();
+        let mut acts_q: Vec<Act> = (0..n).map(|_| Act::new(qd)).collect();
+        let mut acts_ff: Vec<Act> = (0..n).map(|_| Act::new(ff)).collect();
+        let set = |acts: &mut [Act], src: &[f32], w: usize| {
+            for (t, a) in acts.iter_mut().enumerate() {
+                a.set(&src[t * w..(t + 1) * w]);
+            }
+        };
+        let mut scores = vec![0f32; c.heads * (p0 + n)];
+        for (li, l) in self.layers.iter().enumerate() {
+            for t in 0..n {
+                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.attn_norm, c.eps);
+            }
+            set(&mut acts, &xb, d);
+            ops::matmat(pool, &l.wq, &mut acts, &mut q, qd);
+            ops::matmat(pool, &l.wk, &mut acts, &mut k, kvd);
+            ops::matmat(pool, &l.wv, &mut acts, &mut v, kvd);
+            let base = li * s.ctx * kvd;
+            for t in 0..n {
+                let (qt, kt, vt) = (&mut q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd], &mut v[t * kvd..(t + 1) * kvd]);
+                add_bias(qt, &l.bq);
+                add_bias(kt, &l.bk);
+                add_bias(vt, &l.bv);
+                if let Some(w) = &l.q_norm {
+                    qt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                }
+                if let Some(w) = &l.k_norm {
+                    kt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                }
+                ops::rope(qt, c.heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                let at = base + (p0 + t) * kvd;
+                s.kc[at..at + kvd].copy_from_slice(kt);
+                s.vc[at..at + kvd].copy_from_slice(vt);
+            }
+            {
+                let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &q);
+                let width = p0 + n;
+                let sp = P(scores.as_mut_ptr());
+                let op = P(att.as_mut_ptr());
+                let scale = 1.0 / ops::libm_sqrt(hd as f32);
+                let head = |h: usize| {
+                    let (sp, op) = (sp, op);
+                    // SAFETY: head `h` owns scores[h*width..] and att[t*qd + h*hd..] for every t.
+                    let sc = unsafe { core::slice::from_raw_parts_mut(sp.0.add(h * width), width) };
+                    let ko = (h / group) * hd;
+                    for t in 0..n {
+                        let pos = p0 + t;
+                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                        for j in 0..=pos {
+                            let kk = &kc[j * kvd + ko..j * kvd + ko + hd];
+                            sc[j] = qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        }
+                        ops::softmax(&mut sc[..=pos]);
+                        let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(t * qd + h * hd), hd) };
+                        o.fill(0.0);
+                        for j in 0..=pos {
+                            let vv = &vc[j * kvd + ko..j * kvd + ko + hd];
+                            let w = sc[j];
+                            for i in 0..hd {
+                                o[i] += w * vv[i];
+                            }
+                        }
+                    }
+                };
+                if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
+            }
+            set(&mut acts_q, &att, qd);
+            ops::matmat(pool, &l.wo, &mut acts_q, &mut xb, d);
+            for i in 0..n * d {
+                x[i] += xb[i];
+            }
+            for t in 0..n {
+                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.ffn_norm, c.eps);
+            }
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    set(&mut acts, &xb, d);
+                    ops::matmat(pool, gate, &mut acts, &mut hb, ff);
+                    ops::matmat(pool, up, &mut acts, &mut hb2, ff);
+                    for i in 0..n * ff {
+                        hb[i] = ops::silu(hb[i]) * hb2[i];
+                    }
+                    set(&mut acts_ff, &hb, ff);
+                    ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
+                    for i in 0..n * d {
+                        x[i] += xb[i];
+                    }
+                }
+                Ffn::Moe { .. } => {
+                    // Experts differ per token: run the routed FFN token by token.
+                    for t in 0..n {
+                        s.a_dim.set(&xb[t * d..(t + 1) * d]);
+                        let add = self.moe_ffn(pool, s, li, l);
+                        for i in 0..d {
+                            x[t * d + i] += add[i];
+                        }
+                    }
+                }
+            }
+        }
+        let last = &x[(n - 1) * d..n * d];
+        ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
+        s.a_dim.set(&s.xb);
+        ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
+        s.pos += n;
+    }
+
+    /// The routed experts for `s.a_dim`; returns the weighted sum (in `s.moe_acc`).
+    fn moe_ffn<'s>(&self, pool: &dyn Pool, s: &'s mut State, li: usize, l: &Layer<'_>) -> &'s [f32] {
+        let c = &self.cfg;
+        let Ffn::Moe { router, gate, up, down } = &l.ffn else { unreachable!() };
+        ops::matvec(pool, router, &mut s.a_dim, &mut s.router);
+        ops::softmax(&mut s.router);
+        let mut picked: Vec<(usize, f32)> = Vec::with_capacity(c.experts_used);
+        for _ in 0..c.experts_used {
+            let (mut best, mut bw) = (0, f32::NEG_INFINITY);
+            for (e, &w) in s.router.iter().enumerate() {
+                if w > bw && !picked.iter().any(|p| p.0 == e) {
+                    best = e;
+                    bw = w;
+                }
+            }
+            picked.push((best, bw));
+        }
+        let total: f32 = picked.iter().map(|p| p.1).sum();
+        s.moe_acc.fill(0.0);
+        for &(e, w) in &picked {
+            s.expert_hits[li * c.experts + e] += 1;
+            let w = if c.expert_norm { w / total } else { w };
+            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff);
+            for i in 0..c.dim {
+                s.moe_acc[i] += w * s.xb[i];
+            }
+        }
+        &s.moe_acc
     }
 
     /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`.
