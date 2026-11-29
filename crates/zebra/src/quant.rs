@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The ggml block formats, read from their on-disk bytes.
+//!
+//! The layouts follow ggml's `block_*` structs (ggml is MIT; this is our own code, checked
+//! against gguf-py's numpy dequantisers in tests). Dot products work the way ggml's do:
+//! the activation vector is quantised once per matrix-vector product (Q8_0 for the
+//! 32-element formats, Q8_K for the 256-element K formats), then each weight row is an
+//! integer dot product with one float multiply per block. Formats without an integer
+//! path (Q2_K, Q3_K, Q5_0, Q5_1, F16, BF16, F32) dequantise a block at a time against
+//! the float activation instead.
+
+use crate::cpu;
+use crate::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub const QK: usize = 32;
+pub const QK_K: usize = 256;
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GgmlType {
+    F32,
+    F16,
+    BF16,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+}
+
+impl GgmlType {
+    pub fn from_u32(v: u32) -> Option<GgmlType> {
+        use GgmlType::*;
+        Some(match v {
+            0 => F32,
+            1 => F16,
+            2 => Q4_0,
+            3 => Q4_1,
+            6 => Q5_0,
+            7 => Q5_1,
+            8 => Q8_0,
+            10 => Q2_K,
+            11 => Q3_K,
+            12 => Q4_K,
+            13 => Q5_K,
+            14 => Q6_K,
+            30 => BF16,
+            _ => return None,
+        })
+    }
+    pub fn block_elems(self) -> usize {
+        use GgmlType::*;
+        match self {
+            F32 | F16 | BF16 => 1,
+            Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => QK,
+            Q2_K | Q3_K | Q4_K | Q5_K | Q6_K => QK_K,
+        }
+    }
+    pub fn block_bytes(self) -> usize {
+        use GgmlType::*;
+        match self {
+            F32 => 4,
+            F16 | BF16 => 2,
+            Q4_0 => 18,
+            Q4_1 => 20,
+            Q5_0 => 22,
+            Q5_1 => 24,
+            Q8_0 => 34,
+            Q2_K => 84,
+            Q3_K => 110,
+            Q4_K => 144,
+            Q5_K => 176,
+            Q6_K => 210,
+        }
+    }
+    pub fn row_bytes(self, n: usize) -> usize {
+        n / self.block_elems() * self.block_bytes()
+    }
+    /// Which activation form this type's dot product wants.
+    pub fn act(self) -> ActKind {
+        use GgmlType::*;
+        match self {
+            Q4_0 | Q4_1 | Q8_0 => ActKind::Q8_0,
+            Q4_K | Q5_K | Q6_K => ActKind::Q8_K,
+            _ => ActKind::F32,
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKind {
+    F32,
+    Q8_0,
+    Q8_K,
+}
+
+#[inline]
+fn h(b: &[u8], at: usize) -> f32 {
+    f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+
+/// Q4_K and Q5_K pack eight 6-bit scales and eight 6-bit mins in 12 bytes.
+#[inline]
+pub fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0xf) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+/// Q3_K's sixteen 6-bit scales, biased by 32.
+fn q3k_scales(s: &[u8]) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    for i in 0..16 {
+        let lo = if i < 8 { s[i] & 0xf } else { s[i - 8] >> 4 };
+        let hi = (s[8 + (i % 4)] >> (2 * (i / 4))) & 3;
+        out[i] = ((lo | (hi << 4)) as i8).wrapping_sub(32);
+    }
+    out
+}
+
+/// Dequantises one block of `ty` (its `block_bytes()` bytes) into `y` (`block_elems()`).
+pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
+    use GgmlType::*;
+    match ty {
+        F32 => y[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        F16 => y[0] = h(b, 0),
+        BF16 => y[0] = bf16_to_f32(u16::from_le_bytes([b[0], b[1]])),
+        Q4_0 => {
+            let d = h(b, 0);
+            for j in 0..16 {
+                y[j] = ((b[2 + j] & 0xf) as i32 - 8) as f32 * d;
+                y[j + 16] = ((b[2 + j] >> 4) as i32 - 8) as f32 * d;
+            }
+        }
+        Q4_1 => {
+            let (d, m) = (h(b, 0), h(b, 2));
+            for j in 0..16 {
+                y[j] = (b[4 + j] & 0xf) as f32 * d + m;
+                y[j + 16] = (b[4 + j] >> 4) as f32 * d + m;
+            }
+        }
+        Q5_0 | Q5_1 => {
+            let (d, m, at) = if ty == Q5_0 { (h(b, 0), 0.0, 2) } else { (h(b, 0), h(b, 2), 4) };
+            let qh = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+            let qs = &b[at + 4..];
+            let bias = if ty == Q5_0 { 16 } else { 0 };
+            for j in 0..16 {
+                let h0 = ((qh >> j) << 4) & 0x10;
+                let h1 = (qh >> (j + 12)) & 0x10;
+                y[j] = (((qs[j] & 0xf) as u32 | h0) as i32 - bias) as f32 * d + m;
+                y[j + 16] = (((qs[j] >> 4) as u32 | h1) as i32 - bias) as f32 * d + m;
+            }
+        }
+        Q8_0 => {
+            let d = h(b, 0);
+            for j in 0..32 {
+                y[j] = b[2 + j] as i8 as f32 * d;
+            }
+        }
+        Q2_K => {
+            let (sc, qs) = (&b[0..16], &b[16..80]);
+            let (d, dmin) = (h(b, 80), h(b, 82));
+            let mut o = 0;
+            for n in 0..2 {
+                let q = &qs[32 * n..];
+                for j in 0..4 {
+                    let shift = 2 * j;
+                    for half in 0..2 {
+                        let s = sc[8 * n + 2 * j + half];
+                        let (dl, ml) = (d * (s & 0xf) as f32, dmin * (s >> 4) as f32);
+                        for l in 0..16 {
+                            y[o] = dl * ((q[16 * half + l] >> shift) & 3) as f32 - ml;
+                            o += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Q3_K => {
+            let (hm, qs) = (&b[0..32], &b[32..96]);
+            let sc = q3k_scales(&b[96..108]);
+            let d = h(b, 108);
+            let mut o = 0;
+            for n in 0..2 {
+                let q = &qs[32 * n..];
+                for j in 0..4 {
+                    let shift = 2 * j;
+                    let m = 1u8 << (4 * n + j);
+                    for half in 0..2 {
+                        let dl = d * sc[8 * n + 2 * j + half] as f32;
+                        for l in 0..16 {
+                            let i = 16 * half + l;
+                            let lo = ((q[i] >> shift) & 3) as i32;
+                            let hb = if hm[i] & m != 0 { 0 } else { 4 };
+                            y[o] = dl * (lo - hb) as f32;
+                            o += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Q4_K | Q5_K => {
+            let (d, dmin) = (h(b, 0), h(b, 2));
+            let sc = &b[4..16];
+            let (qh, ql) = if ty == Q5_K { (&b[16..48], &b[48..176]) } else { (&b[0..0], &b[16..144]) };
+            for j in 0..4 {
+                let (s1, m1) = scale_min_k4(2 * j, sc);
+                let (s2, m2) = scale_min_k4(2 * j + 1, sc);
+                let (d1, m1, d2, m2) = (d * s1 as f32, dmin * m1 as f32, d * s2 as f32, dmin * m2 as f32);
+                let q = &ql[32 * j..];
+                for l in 0..32 {
+                    let (mut lo, mut hi) = ((q[l] & 0xf) as u32, (q[l] >> 4) as u32);
+                    if ty == Q5_K {
+                        lo |= (((qh[l] >> (2 * j)) & 1) as u32) << 4;
+                        hi |= (((qh[l] >> (2 * j + 1)) & 1) as u32) << 4;
+                    }
+                    y[64 * j + l] = d1 * lo as f32 - m1;
+                    y[64 * j + 32 + l] = d2 * hi as f32 - m2;
+                }
+            }
+        }
+        Q6_K => {
+            let (ql, qh, sc) = (&b[0..128], &b[128..192], &b[192..208]);
+            let d = h(b, 208);
+            for n in 0..2 {
+                let (ql, qh, sc) = (&ql[64 * n..], &qh[32 * n..], &sc[8 * n..]);
+                let y = &mut y[128 * n..];
+                for l in 0..32 {
+                    let is = l / 16;
+                    let q1 = ((ql[l] & 0xf) | ((qh[l] & 3) << 4)) as i32 - 32;
+                    let q2 = ((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                    let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                    y[l] = d * sc[is] as i8 as f32 * q1 as f32;
+                    y[l + 32] = d * sc[is + 2] as i8 as f32 * q2 as f32;
+                    y[l + 64] = d * sc[is + 4] as i8 as f32 * q3 as f32;
+                    y[l + 96] = d * sc[is + 6] as i8 as f32 * q4 as f32;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantises a whole row (`y.len()` elements) of `ty`.
+pub fn dequant_row(ty: GgmlType, src: &[u8], y: &mut [f32]) {
+    let (be, bb) = (ty.block_elems(), ty.block_bytes());
+    match ty {
+        GgmlType::F32 => {
+            for (o, c) in y.iter_mut().zip(src.chunks_exact(4)) {
+                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        _ => {
+            for (i, out) in y.chunks_exact_mut(be).enumerate() {
+                dequant_block(ty, &src[i * bb..(i + 1) * bb], out);
+            }
+        }
+    }
+}
+
+/// An activation vector quantised for the integer dot products.
+#[derive(Default, Clone)]
+pub struct Q8 {
+    /// One scale per block (32 for Q8_0, 256 for Q8_K).
+    pub d: Vec<f32>,
+    pub qs: Vec<i8>,
+    /// Q8_0: sum of each block's 32 quants. Q8_K: sum of each 16 quants.
+    pub sums: Vec<i32>,
+}
+
+/// ggml's roundf: halves away from zero.
+#[inline]
+fn round(x: f32) -> i32 {
+    if x >= 0.0 { (x + 0.5) as i32 } else { (x - 0.5) as i32 }
+}
+
+/// Q8_0 as ggml's `quantize_row_q8_0_ref`, with the scale rounded to f16 as stored.
+pub fn quantize_q8_0(x: &[f32], out: &mut Q8) {
+    let nb = x.len() / QK;
+    out.d.clear();
+    out.qs.clear();
+    out.sums.clear();
+    for blk in x.chunks_exact(QK).take(nb) {
+        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut s = 0;
+        for v in blk {
+            let q = round(v * id) as i8;
+            s += q as i32;
+            out.qs.push(q);
+        }
+        out.d.push(f16_to_f32(f32_to_f16(d)));
+        out.sums.push(s);
+    }
+}
+
+/// Q8_K as ggml's `quantize_row_q8_K_ref`.
+pub fn quantize_q8_k(x: &[f32], out: &mut Q8) {
+    out.d.clear();
+    out.qs.clear();
+    out.sums.clear();
+    for blk in x.chunks_exact(QK_K) {
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in blk {
+            if v.abs() > amax {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            out.d.push(0.0);
+            out.qs.extend(core::iter::repeat_n(0i8, QK_K));
+            out.sums.extend(core::iter::repeat_n(0, QK_K / 16));
+            continue;
+        }
+        let iscale = -127.0 / max;
+        let start = out.qs.len();
+        for &v in blk {
+            out.qs.push(round(iscale * v).min(127) as i8);
+        }
+        for c in out.qs[start..].chunks_exact(16) {
+            out.sums.push(c.iter().map(|&q| q as i32).sum());
+        }
+        out.d.push(1.0 / iscale);
+    }
+}
+
+/// The activation in every form a matrix might want; filled on demand.
+pub struct Act {
+    pub f: Vec<f32>,
+    pub q8_0: Q8,
+    pub q8_k: Q8,
+    have_q8_0: bool,
+    have_q8_k: bool,
+}
+
+impl Act {
+    pub fn new(n: usize) -> Act {
+        Act { f: vec![0.0; n], q8_0: Q8::default(), q8_k: Q8::default(), have_q8_0: false, have_q8_k: false }
+    }
+    /// Takes a new value; forms are requantised lazily.
+    pub fn set(&mut self, x: &[f32]) {
+        self.f.clear();
+        self.f.extend_from_slice(x);
+        self.have_q8_0 = false;
+        self.have_q8_k = false;
+    }
+    pub fn prepare(&mut self, kind: ActKind) {
+        match kind {
+            ActKind::F32 => {}
+            ActKind::Q8_0 if !self.have_q8_0 => {
+                quantize_q8_0(&self.f, &mut self.q8_0);
+                self.have_q8_0 = true;
+            }
+            ActKind::Q8_K if !self.have_q8_k => {
+                quantize_q8_k(&self.f, &mut self.q8_k);
+                self.have_q8_k = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dot product of one weight row with a prepared activation. Picks the fastest path
+/// this CPU runs; [`vec_dot_ref`] is the scalar reference it must agree with.
+#[inline]
+pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
+    if cpu::exact() {
+        return dot_dequant(ty, row, &a.f);
+    }
+    let f = cpu::features();
+    if ty == GgmlType::F16 && f.f16c {
+        return unsafe { cpu::avx2::f16_dot(row, &a.f) };
+    }
+    if f.avx2_fma {
+        if let Some(v) = unsafe { cpu::avx2::vec_dot(ty, row, a) } {
+            return v;
+        }
+    }
+    vec_dot_ref(ty, row, a)
+}
+
+/// Scalar dot products: the definition every SIMD path is tested against.
+pub fn vec_dot_ref(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
+    use GgmlType::*;
+    let bb = ty.block_bytes();
+    match ty {
+        Q8_0 | Q4_0 | Q4_1 => {
+            let q = &a.q8_0;
+            let mut acc = 0f32;
+            for (i, b) in row.chunks_exact(bb).enumerate() {
+                let y = &q.qs[i * QK..(i + 1) * QK];
+                let dy = q.d[i];
+                match ty {
+                    Q8_0 => {
+                        let s: i32 = (0..32).map(|j| b[2 + j] as i8 as i32 * y[j] as i32).sum();
+                        acc += h(b, 0) * dy * s as f32;
+                    }
+                    Q4_0 => {
+                        let mut s = 0i32;
+                        for j in 0..16 {
+                            s += ((b[2 + j] & 0xf) as i32 - 8) * y[j] as i32;
+                            s += ((b[2 + j] >> 4) as i32 - 8) * y[j + 16] as i32;
+                        }
+                        acc += h(b, 0) * dy * s as f32;
+                    }
+                    _ => {
+                        let mut s = 0i32;
+                        for j in 0..16 {
+                            s += (b[4 + j] & 0xf) as i32 * y[j] as i32;
+                            s += (b[4 + j] >> 4) as i32 * y[j + 16] as i32;
+                        }
+                        acc += h(b, 0) * dy * s as f32 + h(b, 2) * dy * q.sums[i] as f32;
+                    }
+                }
+            }
+            acc
+        }
+        Q4_K | Q5_K => {
+            let q = &a.q8_k;
+            let mut acc = 0f32;
+            for (i, b) in row.chunks_exact(bb).enumerate() {
+                let y = &q.qs[i * QK_K..(i + 1) * QK_K];
+                let bs = &q.sums[i * 16..(i + 1) * 16];
+                let sc = &b[4..16];
+                let (qh, ql) = if ty == Q5_K { (&b[16..48], &b[48..176]) } else { (&b[0..0], &b[16..144]) };
+                let (mut sumi, mut summ) = (0i32, 0i32);
+                for j in 0..4 {
+                    let (s1, m1) = scale_min_k4(2 * j, sc);
+                    let (s2, m2) = scale_min_k4(2 * j + 1, sc);
+                    let (mut d1, mut d2) = (0i32, 0i32);
+                    for l in 0..32 {
+                        let (mut lo, mut hi) = ((ql[32 * j + l] & 0xf) as i32, (ql[32 * j + l] >> 4) as i32);
+                        if ty == Q5_K {
+                            lo |= (((qh[l] >> (2 * j)) & 1) as i32) << 4;
+                            hi |= (((qh[l] >> (2 * j + 1)) & 1) as i32) << 4;
+                        }
+                        d1 += lo * y[64 * j + l] as i32;
+                        d2 += hi * y[64 * j + 32 + l] as i32;
+                    }
+                    sumi += s1 as i32 * d1 + s2 as i32 * d2;
+                    summ += m1 as i32 * (bs[4 * j] + bs[4 * j + 1]) + m2 as i32 * (bs[4 * j + 2] + bs[4 * j + 3]);
+                }
+                acc += q.d[i] * (h(b, 0) * sumi as f32 - h(b, 2) * summ as f32);
+            }
+            acc
+        }
+        Q6_K => {
+            let q = &a.q8_k;
+            let mut acc = 0f32;
+            for (i, b) in row.chunks_exact(bb).enumerate() {
+                let y = &q.qs[i * QK_K..(i + 1) * QK_K];
+                let mut sumi = 0i32;
+                for n in 0..2 {
+                    let (ql, qh, sc) = (&b[64 * n..], &b[128 + 32 * n..], &b[192 + 8 * n..]);
+                    let y = &y[128 * n..];
+                    let mut part = [0i32; 8];
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = ((ql[l] & 0xf) | ((qh[l] & 3) << 4)) as i32 - 32;
+                        let q2 = ((ql[l + 32] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                        part[is] += q1 * y[l] as i32;
+                        part[is + 2] += q2 * y[l + 32] as i32;
+                        part[is + 4] += q3 * y[l + 64] as i32;
+                        part[is + 6] += q4 * y[l + 96] as i32;
+                    }
+                    for k in 0..8 {
+                        sumi += sc[k] as i8 as i32 * part[k];
+                    }
+                }
+                acc += q.d[i] * h(b, 208) * sumi as f32;
+            }
+            acc
+        }
+        F32 => {
+            let mut acc = 0f32;
+            for (c, x) in row.chunks_exact(4).zip(&a.f) {
+                acc += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * x;
+            }
+            acc
+        }
+        F16 | BF16 => {
+            let cv = if ty == F16 { f16_to_f32 } else { bf16_to_f32 };
+            row.chunks_exact(2).zip(&a.f).map(|(c, x)| cv(u16::from_le_bytes([c[0], c[1]])) * x).sum()
+        }
+        _ => dot_dequant(ty, row, &a.f),
+    }
+}
+
+/// Dequantise-then-multiply against the f32 activation: no activation rounding.
+pub fn dot_dequant(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    let (be, bb) = (ty.block_elems(), ty.block_bytes());
+    let mut tmp = [0f32; QK_K];
+    let mut acc = 0f32;
+    for (i, b) in row.chunks_exact(bb).enumerate() {
+        dequant_block(ty, b, &mut tmp[..be]);
+        let x = &x[i * be..(i + 1) * be];
+        for j in 0..be {
+            acc += tmp[j] * x[j];
+        }
+    }
+    acc
+}

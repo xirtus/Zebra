@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! `zebra`: the host runner.
+//!
+//!   zebra info  MODEL.gguf
+//!   zebra run   MODEL.gguf [-p PROMPT] [-n TOKENS] [-t THREADS] [--temp T] [--seed S] [-c CTX]
+//!   zebra bench [-t THREADS]        synthetic 4096x4096 matvec in each main format
+//!
+//! The model file is read into memory once (on SexOS the same core runs over a sexfs
+//! mapping instead).
+
+use std::io::Write;
+use std::time::Instant;
+use zebra::gguf::Gguf;
+use zebra::host::Threads;
+use zebra::model::{Model, State};
+use zebra::ops::{self, Mat};
+use zebra::quant::{Act, GgmlType};
+use zebra::sampler::Sampler;
+use zebra::tokenizer::Tokenizer;
+
+fn usage() -> ! {
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] | zebra bench [-t THREADS]");
+    std::process::exit(2)
+}
+
+struct Opts {
+    prompt: String,
+    n: usize,
+    threads: usize,
+    temp: f32,
+    seed: u64,
+    ctx: usize,
+    scalar: bool,
+}
+
+fn opts(args: &[String]) -> Opts {
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: Threads::available().0, temp: 0.0, seed: 42, ctx: 2048, scalar: false };
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "-p" => o.prompt = v,
+            "-n" => o.n = v.parse().unwrap_or_else(|_| usage()),
+            "-t" => o.threads = v.parse().unwrap_or_else(|_| usage()),
+            "--temp" => o.temp = v.parse().unwrap_or_else(|_| usage()),
+            "--seed" => o.seed = v.parse().unwrap_or_else(|_| usage()),
+            "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
+            "--scalar" => {
+                o.scalar = true;
+                i += 1;
+                continue;
+            }
+            _ => usage(),
+        }
+        i += 2;
+    }
+    o
+}
+
+fn load(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("zebra: {path}: {e}");
+        std::process::exit(1)
+    })
+}
+
+fn info(path: &str) {
+    let bytes = load(path);
+    let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
+    println!("GGUF v{} · {} tensors · {} metadata keys", g.version, g.tensors.len(), g.kv.len());
+    for (k, v) in &g.kv {
+        match v.as_array() {
+            Some(a) => println!("  {k} = [{} items]", a.len),
+            None => println!("  {k} = {v:?}"),
+        }
+    }
+    let mut by_type = std::collections::BTreeMap::<String, (usize, usize)>::new();
+    for t in &g.tensors {
+        let e = by_type.entry(format!("{:?}", t.ty)).or_default();
+        e.0 += 1;
+        e.1 += t.len;
+    }
+    for (ty, (n, b)) in by_type {
+        println!("  {ty:>5}: {n} tensors, {:.1} MiB", b as f64 / 1048576.0);
+    }
+    match Model::load(&g) {
+        Ok(m) => println!("model: {:?}\nweights viewed: {:.1} MiB", m.cfg, m.weight_bytes() as f64 / 1048576.0),
+        Err(e) => println!("model: cannot run yet: {e}"),
+    }
+}
+
+fn fail(e: zebra::Error) -> ! {
+    eprintln!("zebra: {e}");
+    std::process::exit(1)
+}
+
+fn run(path: &str, o: Opts) {
+    zebra::cpu::force_scalar(o.scalar);
+    let t0 = Instant::now();
+    let bytes = load(path);
+    let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
+    let m = Model::load(&g).unwrap_or_else(|e| fail(e));
+    let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
+    let pool = Threads(o.threads.max(1));
+    let mut s = State::new(&m, o.ctx.min(m.cfg.ctx_train.max(16)));
+    eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.0, zebra::cpu::features(), t0.elapsed().as_secs_f32());
+    let ids = tok.encode(&o.prompt, true);
+    let t1 = Instant::now();
+    let mut logits = Vec::new();
+    for &id in &ids {
+        logits = m.forward(&pool, &mut s, id).to_vec();
+    }
+    let prompt_s = t1.elapsed().as_secs_f32();
+    let mut sampler = if o.temp > 0.0 { Sampler::new(o.temp, o.seed) } else { Sampler::greedy() };
+    let mut history = ids.clone();
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(o.prompt.as_bytes());
+    let mut pending: Vec<u8> = Vec::new();
+    let t2 = Instant::now();
+    let mut made = 0;
+    for _ in 0..o.n {
+        if s.pos >= s.ctx {
+            break;
+        }
+        let next = sampler.sample(&logits, &history);
+        if tok.is_stop(next) {
+            break;
+        }
+        history.push(next);
+        pending.extend(tok.piece(next));
+        // Print whole UTF-8 characters only.
+        let cut = match std::str::from_utf8(&pending) {
+            Ok(_) => pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let _ = out.write_all(&pending[..cut]);
+        let _ = out.flush();
+        pending.drain(..cut);
+        logits = m.forward(&pool, &mut s, next).to_vec();
+        made += 1;
+    }
+    let gen_s = t2.elapsed().as_secs_f32();
+    let _ = writeln!(out);
+    eprintln!(
+        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s)",
+        ids.len(),
+        prompt_s,
+        ids.len() as f32 / prompt_s.max(1e-6),
+        made,
+        gen_s,
+        made as f32 / gen_s.max(1e-6)
+    );
+}
+
+fn bench(o: Opts) {
+    let (cols, rows) = (4096usize, 4096usize);
+    let pool = Threads(o.threads.max(1));
+    let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+    println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.0, zebra::cpu::features());
+    for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::F16, GgmlType::F32] {
+        // Deterministic bytes; scale fields set small and finite.
+        let rb = ty.row_bytes(cols);
+        let mut data = vec![0u8; rb * rows];
+        let mut r = 0x1234_5678u32;
+        for b in data.iter_mut() {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            *b = r as u8;
+        }
+        let half = 0x1400u16.to_le_bytes(); // ~0.001
+        for blk in data.chunks_exact_mut(ty.block_bytes()) {
+            match ty {
+                GgmlType::Q4_0 | GgmlType::Q8_0 => blk[..2].copy_from_slice(&half),
+                GgmlType::Q4_K | GgmlType::Q5_K => {
+                    blk[..2].copy_from_slice(&half);
+                    blk[2..4].copy_from_slice(&half);
+                }
+                GgmlType::Q6_K => blk[208..210].copy_from_slice(&half),
+                GgmlType::F16 => blk.copy_from_slice(&half),
+                GgmlType::F32 => blk.copy_from_slice(&0.001f32.to_le_bytes()),
+                _ => {}
+            }
+        }
+        let w = Mat { ty, cols, rows, data: &data };
+        let mut a = Act::new(cols);
+        let mut out = vec![0f32; rows];
+        for scalar in [false, true] {
+            zebra::cpu::force_scalar(scalar);
+            a.set(&x);
+            ops::matvec(&pool, &w, &mut a, &mut out);
+            let reps = if scalar { 3 } else { 20 };
+            let t = Instant::now();
+            for _ in 0..reps {
+                a.set(&x);
+                ops::matvec(&pool, &w, &mut a, &mut out);
+            }
+            let dt = t.elapsed().as_secs_f64() / reps as f64;
+            println!(
+                "  {:>5} {:>6}: {:7.3} ms  {:6.1} GB/s of weights",
+                format!("{ty:?}"),
+                if scalar { "scalar" } else { "fast" },
+                dt * 1e3,
+                data.len() as f64 / dt / 1e9
+            );
+        }
+        zebra::cpu::force_scalar(false);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("info") if args.len() == 2 => info(&args[1]),
+        Some("run") if args.len() >= 2 => run(&args[1], opts(&args[2..])),
+        Some("bench") => bench(opts(&args[1..])),
+        _ => usage(),
+    }
+}

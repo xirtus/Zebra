@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/zebra", "crates/zebra-cli"]
+
+[profile.release]
+debug = 1
+codegen-units = 1
