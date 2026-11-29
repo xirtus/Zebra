@@ -1,0 +1,18 @@
+[package]
+name = "zebra"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zebra (Zero External Binary Rust AI): SexOS's own local LLM engine"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Host conveniences (std threads pool, file loading) for tests and the host runner.
+std = []
+
+[dependencies]
+
+[dev-dependencies]

@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The llama family of decoder-only transformers, read straight from a GGUF.
+//!
+//! Covered: `llama` (Llama 2/3, Mistral, Mixtral-style MoE), `qwen2` (q/k/v biases),
+//! `qwen3` (per-head q/k RMSNorm) and `qwen3moe`. Weights stay in the file's bytes;
+//! only the small norm vectors are copied out as f32.
+
+use crate::gguf::Gguf;
+use crate::ops::{self, Mat, Pool, RopeKind};
+use crate::quant::{self, Act};
+use crate::{Error, Result};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub arch: String,
+    pub dim: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub ff: usize,
+    pub vocab: usize,
+    pub ctx_train: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub rope_dim: usize,
+    pub rope: RopeKind,
+    pub experts: usize,
+    pub experts_used: usize,
+    pub expert_ff: usize,
+    pub expert_norm: bool,
+}
+
+pub enum Ffn<'a> {
+    Dense { gate: Mat<'a>, up: Mat<'a>, down: Mat<'a> },
+    /// One view per expert, so each can live wherever the tiering layer puts it.
+    Moe { router: Mat<'a>, gate: Vec<Mat<'a>>, up: Vec<Mat<'a>>, down: Vec<Mat<'a>> },
+}
+
+pub struct Layer<'a> {
+    pub attn_norm: Vec<f32>,
+    pub wq: Mat<'a>,
+    pub wk: Mat<'a>,
+    pub wv: Mat<'a>,
+    pub wo: Mat<'a>,
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: Ffn<'a>,
+}
+
+pub struct Model<'a> {
+    pub cfg: Config,
+    pub embed: Mat<'a>,
+    pub out_norm: Vec<f32>,
+    pub output: Mat<'a>,
+    pub layers: Vec<Layer<'a>>,
+    pub freqs: Vec<f32>,
+}
+
+fn key_u(g: &Gguf<'_>, k: &str) -> Result<usize> {
+    g.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| Error::Key(k.into()))
+}
+fn key_u_or(g: &Gguf<'_>, k: &str, d: usize) -> usize {
+    g.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(d)
+}
+fn key_f_or(g: &Gguf<'_>, k: &str, d: f32) -> f32 {
+    g.get(k).and_then(|v| v.as_f32()).unwrap_or(d)
+}
+
+impl Config {
+    pub fn from_gguf(g: &Gguf<'_>) -> Result<Config> {
+        let arch = g.get("general.architecture").and_then(|v| v.as_str()).ok_or_else(|| Error::Key("general.architecture".into()))?;
+        let rope = match arch {
+            "llama" => RopeKind::Normal,
+            "qwen2" | "qwen3" | "qwen3moe" => RopeKind::Neox,
+            other => return Err(Error::Key(format!("general.architecture = {other} (not supported yet)"))),
+        };
+        let p = |s: &str| format!("{arch}.{s}");
+        let dim = key_u(g, &p("embedding_length"))?;
+        let heads = key_u(g, &p("attention.head_count"))?;
+        let kv_heads = key_u_or(g, &p("attention.head_count_kv"), heads);
+        let head_dim = key_u_or(g, &p("attention.key_length"), dim / heads);
+        let experts = key_u_or(g, &p("expert_count"), 0);
+        let vocab = g
+            .tensor("token_embd.weight")
+            .map(|t| t.dims[1] as usize)
+            .ok_or_else(|| Error::Tensor("token_embd.weight".into()))?;
+        Ok(Config {
+            arch: arch.into(),
+            dim,
+            layers: key_u(g, &p("block_count"))?,
+            heads,
+            kv_heads,
+            head_dim,
+            ff: key_u_or(g, &p("feed_forward_length"), 0),
+            vocab,
+            ctx_train: key_u_or(g, &p("context_length"), 2048),
+            eps: key_f_or(g, &p("attention.layer_norm_rms_epsilon"), 1e-5),
+            rope_base: key_f_or(g, &p("rope.freq_base"), 10000.0),
+            rope_dim: key_u_or(g, &p("rope.dimension_count"), head_dim),
+            rope,
+            experts,
+            experts_used: key_u_or(g, &p("expert_used_count"), 0),
+            expert_ff: key_u_or(g, &p("expert_feed_forward_length"), key_u_or(g, &p("feed_forward_length"), 0)),
+            expert_norm: g.get(&p("expert_weights_norm")).and_then(|v| v.as_bool()).unwrap_or(true),
+        })
+    }
+}
+
+fn mat<'a>(g: &Gguf<'a>, name: &str, cols: usize, rows: usize) -> Result<Mat<'a>> {
+    let t = g.tensor(name).ok_or_else(|| Error::Tensor(name.into()))?;
+    if t.dims[0] as usize != cols || t.dims[1] as usize != rows || t.dims[2] != 1 {
+        return Err(Error::Tensor(format!("{name}: dims {:?}, want [{cols}, {rows}]", &t.dims[..t.n_dims])));
+    }
+    Ok(Mat { ty: t.ty, cols, rows, data: g.data(t) })
+}
+
+fn experts<'a>(g: &Gguf<'a>, name: &str, cols: usize, rows: usize, n: usize) -> Result<Vec<Mat<'a>>> {
+    let t = g.tensor(name).ok_or_else(|| Error::Tensor(name.into()))?;
+    if t.dims[0] as usize != cols || t.dims[1] as usize != rows || t.dims[2] as usize != n {
+        return Err(Error::Tensor(format!("{name}: dims {:?}, want [{cols}, {rows}, {n}]", &t.dims[..t.n_dims])));
+    }
+    let data = g.data(t);
+    let each = t.ty.row_bytes(cols) * rows;
+    Ok((0..n).map(|e| Mat { ty: t.ty, cols, rows, data: &data[e * each..(e + 1) * each] }).collect())
+}
+
+fn vecf(g: &Gguf<'_>, name: &str, n: usize) -> Result<Vec<f32>> {
+    let t = g.tensor(name).ok_or_else(|| Error::Tensor(name.into()))?;
+    if t.elements() as usize != n {
+        return Err(Error::Tensor(format!("{name}: {} elements, want {n}", t.elements())));
+    }
+    let mut v = vec![0.0; n];
+    quant::dequant_row(t.ty, g.data(t), &mut v);
+    Ok(v)
+}
+
+fn opt_vecf(g: &Gguf<'_>, name: &str, n: usize) -> Result<Option<Vec<f32>>> {
+    if g.tensor(name).is_some() { vecf(g, name, n).map(Some) } else { Ok(None) }
+}
+
+impl<'a> Model<'a> {
+    pub fn load(g: &Gguf<'a>) -> Result<Model<'a>> {
+        let cfg = Config::from_gguf(g)?;
+        let (d, hd) = (cfg.dim, cfg.head_dim);
+        let (qd, kvd) = (cfg.heads * hd, cfg.kv_heads * hd);
+        let embed = mat(g, "token_embd.weight", d, cfg.vocab)?;
+        let output = if g.tensor("output.weight").is_some() { mat(g, "output.weight", d, cfg.vocab)? } else { embed };
+        let mut layers = Vec::with_capacity(cfg.layers);
+        for l in 0..cfg.layers {
+            let n = |s: &str| format!("blk.{l}.{s}");
+            let ffn = if g.tensor(&n("ffn_gate_inp.weight")).is_some() {
+                let (ne, ef) = (cfg.experts, cfg.expert_ff);
+                Ffn::Moe {
+                    router: mat(g, &n("ffn_gate_inp.weight"), d, ne)?,
+                    gate: experts(g, &n("ffn_gate_exps.weight"), d, ef, ne)?,
+                    up: experts(g, &n("ffn_up_exps.weight"), d, ef, ne)?,
+                    down: experts(g, &n("ffn_down_exps.weight"), ef, d, ne)?,
+                }
+            } else {
+                Ffn::Dense {
+                    gate: mat(g, &n("ffn_gate.weight"), d, cfg.ff)?,
+                    up: mat(g, &n("ffn_up.weight"), d, cfg.ff)?,
+                    down: mat(g, &n("ffn_down.weight"), cfg.ff, d)?,
+                }
+            };
+            layers.push(Layer {
+                attn_norm: vecf(g, &n("attn_norm.weight"), d)?,
+                wq: mat(g, &n("attn_q.weight"), d, qd)?,
+                wk: mat(g, &n("attn_k.weight"), d, kvd)?,
+                wv: mat(g, &n("attn_v.weight"), d, kvd)?,
+                wo: mat(g, &n("attn_output.weight"), qd, d)?,
+                bq: opt_vecf(g, &n("attn_q.bias"), qd)?,
+                bk: opt_vecf(g, &n("attn_k.bias"), kvd)?,
+                bv: opt_vecf(g, &n("attn_v.bias"), kvd)?,
+                q_norm: opt_vecf(g, &n("attn_q_norm.weight"), hd)?,
+                k_norm: opt_vecf(g, &n("attn_k_norm.weight"), hd)?,
+                ffn_norm: vecf(g, &n("ffn_norm.weight"), d)?,
+                ffn,
+            });
+        }
+        let factors = opt_vecf(g, "rope_freqs.weight", cfg.rope_dim / 2)?;
+        let freqs = ops::rope_freqs(cfg.rope_dim, cfg.rope_base, factors.as_deref());
+        Ok(Model { embed, out_norm: vecf(g, "output_norm.weight", d)?, output, layers, freqs, cfg })
+    }
+
+    /// Bytes of weights the model views (what a full residency would cost).
+    pub fn weight_bytes(&self) -> usize {
+        let m = |m: &Mat<'_>| m.data.len();
+        let mut n = m(&self.embed) + if core::ptr::eq(self.output.data, self.embed.data) { 0 } else { m(&self.output) };
+        for l in &self.layers {
+            n += m(&l.wq) + m(&l.wk) + m(&l.wv) + m(&l.wo);
+            n += match &l.ffn {
+                Ffn::Dense { gate, up, down } => m(gate) + m(up) + m(down),
+                Ffn::Moe { router, gate, up, down } => {
+                    m(router) + gate.iter().chain(up).chain(down).map(m).sum::<usize>()
+                }
+            };
+        }
+        n
+    }
+}
+
+/// Everything one sequence's decoding needs between tokens.
+pub struct State {
+    pub ctx: usize,
+    pub pos: usize,
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att_out: Vec<f32>,
+    scores: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    moe_acc: Vec<f32>,
+    router: Vec<f32>,
+    a_dim: Act,
+    a_q: Act,
+    a_ff: Act,
+    /// Keys and values, `[layer][pos][kv_dim]`.
+    kc: Vec<f32>,
+    vc: Vec<f32>,
+    pub logits: Vec<f32>,
+    /// How often each `[layer][expert]` was picked: the tiering planner's input.
+    pub expert_hits: Vec<u32>,
+}
+
+impl State {
+    pub fn new(m: &Model<'_>, ctx: usize) -> State {
+        let c = &m.cfg;
+        let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let ff = c.ff.max(c.expert_ff);
+        State {
+            ctx,
+            pos: 0,
+            x: vec![0.0; c.dim],
+            xb: vec![0.0; c.dim],
+            q: vec![0.0; qd],
+            k: vec![0.0; kvd],
+            v: vec![0.0; kvd],
+            att_out: vec![0.0; qd],
+            scores: vec![0.0; c.heads * ctx],
+            hb: vec![0.0; ff],
+            hb2: vec![0.0; ff],
+            moe_acc: vec![0.0; c.dim],
+            router: vec![0.0; c.experts],
+            a_dim: Act::new(c.dim),
+            a_q: Act::new(qd),
+            a_ff: Act::new(ff),
+            kc: vec![0.0; c.layers * ctx * kvd],
+            vc: vec![0.0; c.layers * ctx * kvd],
+            logits: vec![0.0; c.vocab],
+            expert_hits: vec![0; c.layers * c.experts],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct P(*mut f32);
+unsafe impl Send for P {}
+unsafe impl Sync for P {}
+
+fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
+    if let Some(b) = b {
+        for (v, b) in x.iter_mut().zip(b) {
+            *v += b;
+        }
+    }
+}
+
+impl Model<'_> {
+    /// Runs one token at `s.pos` and advances; logits land in `s.logits`.
+    pub fn forward<'s>(&self, pool: &dyn Pool, s: &'s mut State, token: u32) -> &'s [f32] {
+        let c = &self.cfg;
+        assert!(s.pos < s.ctx, "context full");
+        let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
+        let group = c.heads / c.kv_heads;
+        let pos = s.pos;
+        self.embed.row_f32(token as usize, &mut s.x);
+        for (li, l) in self.layers.iter().enumerate() {
+            // Attention.
+            ops::rmsnorm(&mut s.xb, &s.x, &l.attn_norm, c.eps);
+            s.a_dim.set(&s.xb);
+            ops::matvec(pool, &l.wq, &mut s.a_dim, &mut s.q);
+            ops::matvec(pool, &l.wk, &mut s.a_dim, &mut s.k);
+            ops::matvec(pool, &l.wv, &mut s.a_dim, &mut s.v);
+            add_bias(&mut s.q, &l.bq);
+            add_bias(&mut s.k, &l.bk);
+            add_bias(&mut s.v, &l.bv);
+            if let Some(w) = &l.q_norm {
+                for hq in s.q.chunks_exact_mut(hd) {
+                    ops::rmsnorm_in_place(hq, w, c.eps);
+                }
+            }
+            if let Some(w) = &l.k_norm {
+                for hk in s.k.chunks_exact_mut(hd) {
+                    ops::rmsnorm_in_place(hk, w, c.eps);
+                }
+            }
+            ops::rope(&mut s.q, c.heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
+            ops::rope(&mut s.k, c.kv_heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
+            let base = li * s.ctx * kvd;
+            s.kc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.k);
+            s.vc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.v);
+            {
+                let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &s.q);
+                let scores = P(s.scores.as_mut_ptr());
+                let out = P(s.att_out.as_mut_ptr());
+                let ctx = s.ctx;
+                let scale = 1.0 / ops::libm_sqrt(hd as f32);
+                let head = |h: usize| {
+                    let (scores, out) = (scores, out);
+                    // SAFETY: head `h` owns scores[h*ctx..] and att_out[h*hd..].
+                    let sc = unsafe { core::slice::from_raw_parts_mut(scores.0.add(h * ctx), pos + 1) };
+                    let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * hd), hd) };
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let ko = (h / group) * hd;
+                    for t in 0..=pos {
+                        let k = &kc[t * kvd + ko..t * kvd + ko + hd];
+                        sc[t] = qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    }
+                    ops::softmax(sc);
+                    o.fill(0.0);
+                    for t in 0..=pos {
+                        let v = &vc[t * kvd + ko..t * kvd + ko + hd];
+                        let w = sc[t];
+                        for i in 0..hd {
+                            o[i] += w * v[i];
+                        }
+                    }
+                };
+                if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
+            }
+            s.a_q.set(&s.att_out);
+            ops::matvec(pool, &l.wo, &mut s.a_q, &mut s.xb);
+            for i in 0..c.dim {
+                s.x[i] += s.xb[i];
+            }
+            // Feed-forward.
+            ops::rmsnorm(&mut s.xb, &s.x, &l.ffn_norm, c.eps);
+            s.a_dim.set(&s.xb);
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    self.swiglu(pool, s, gate, up, down, c.ff);
+                    for i in 0..c.dim {
+                        s.x[i] += s.xb[i];
+                    }
+                }
+                Ffn::Moe { .. } => {
+                    self.moe_ffn(pool, s, li, l);
+                    for i in 0..c.dim {
+                        s.x[i] += s.moe_acc[i];
+                    }
+                }
+            }
+        }
+        ops::rmsnorm(&mut s.xb, &s.x, &self.out_norm, c.eps);
+        s.a_dim.set(&s.xb);
+        ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
+        s.pos += 1;
+        &s.logits
+    }
+
+    /// Runs a whole prompt chunk at once (positions `s.pos..s.pos + tokens.len()`),
+    /// reading each weight once per chunk instead of once per token. Leaves the last
+    /// token's logits in `s.logits`; same results as calling `forward` per token.
+    pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
+        const BATCH: usize = 32;
+        if tokens.is_empty() {
+            return &s.logits;
+        }
+        for chunk in tokens.chunks(BATCH) {
+            self.prefill_chunk(pool, s, chunk);
+        }
+        &s.logits
+    }
+
+    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
+        let c = &self.cfg;
+        let n = tokens.len();
+        if n == 1 {
+            self.forward(pool, s, tokens[0]);
+            return;
+        }
+        assert!(s.pos + n <= s.ctx, "context full");
+        let (d, hd) = (c.dim, c.head_dim);
+        let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
+        let group = c.heads / c.kv_heads;
+        let p0 = s.pos;
+        let mut x = vec![0f32; n * d];
+        for (t, &tok) in tokens.iter().enumerate() {
+            self.embed.row_f32(tok as usize, &mut x[t * d..(t + 1) * d]);
+        }
+        let mut xb = vec![0f32; n * d];
+        let mut q = vec![0f32; n * qd];
+        let mut k = vec![0f32; n * kvd];
+        let mut v = vec![0f32; n * kvd];
+        let mut att = vec![0f32; n * qd];
+        let ff = c.ff;
+        let mut hb = vec![0f32; n * ff];
+        let mut hb2 = vec![0f32; n * ff];
+        let mut acts: Vec<Act> = (0..n).map(|_| Act::new(d)).collect();
+        let mut acts_q: Vec<Act> = (0..n).map(|_| Act::new(qd)).collect();
+        let mut acts_ff: Vec<Act> = (0..n).map(|_| Act::new(ff)).collect();
+        let set = |acts: &mut [Act], src: &[f32], w: usize| {
+            for (t, a) in acts.iter_mut().enumerate() {
+                a.set(&src[t * w..(t + 1) * w]);
+            }
+        };
+        let mut scores = vec![0f32; c.heads * (p0 + n)];
+        for (li, l) in self.layers.iter().enumerate() {
+            for t in 0..n {
+                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.attn_norm, c.eps);
+            }
+            set(&mut acts, &xb, d);
+            ops::matmat(pool, &l.wq, &mut acts, &mut q, qd);
+            ops::matmat(pool, &l.wk, &mut acts, &mut k, kvd);
+            ops::matmat(pool, &l.wv, &mut acts, &mut v, kvd);
+            let base = li * s.ctx * kvd;
+            for t in 0..n {
+                let (qt, kt, vt) = (&mut q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd], &mut v[t * kvd..(t + 1) * kvd]);
+                add_bias(qt, &l.bq);
+                add_bias(kt, &l.bk);
+                add_bias(vt, &l.bv);
+                if let Some(w) = &l.q_norm {
+                    qt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                }
+                if let Some(w) = &l.k_norm {
+                    kt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                }
+                ops::rope(qt, c.heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                let at = base + (p0 + t) * kvd;
+                s.kc[at..at + kvd].copy_from_slice(kt);
+                s.vc[at..at + kvd].copy_from_slice(vt);
+            }
+            {
+                let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &q);
+                let width = p0 + n;
+                let sp = P(scores.as_mut_ptr());
+                let op = P(att.as_mut_ptr());
+                let scale = 1.0 / ops::libm_sqrt(hd as f32);
+                let head = |h: usize| {
+                    let (sp, op) = (sp, op);
+                    // SAFETY: head `h` owns scores[h*width..] and att[t*qd + h*hd..] for every t.
+                    let sc = unsafe { core::slice::from_raw_parts_mut(sp.0.add(h * width), width) };
+                    let ko = (h / group) * hd;
+                    for t in 0..n {
+                        let pos = p0 + t;
+                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                        for j in 0..=pos {
+                            let kk = &kc[j * kvd + ko..j * kvd + ko + hd];
+                            sc[j] = qh.iter().zip(kk).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        }
+                        ops::softmax(&mut sc[..=pos]);
+                        let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(t * qd + h * hd), hd) };
+                        o.fill(0.0);
+                        for j in 0..=pos {
+                            let vv = &vc[j * kvd + ko..j * kvd + ko + hd];
+                            let w = sc[j];
+                            for i in 0..hd {
+                                o[i] += w * vv[i];
+                            }
+                        }
+                    }
+                };
+                if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
+            }
+            set(&mut acts_q, &att, qd);
+            ops::matmat(pool, &l.wo, &mut acts_q, &mut xb, d);
+            for i in 0..n * d {
+                x[i] += xb[i];
+            }
+            for t in 0..n {
+                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.ffn_norm, c.eps);
+            }
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    set(&mut acts, &xb, d);
+                    ops::matmat(pool, gate, &mut acts, &mut hb, ff);
+                    ops::matmat(pool, up, &mut acts, &mut hb2, ff);
+                    for i in 0..n * ff {
+                        hb[i] = ops::silu(hb[i]) * hb2[i];
+                    }
+                    set(&mut acts_ff, &hb, ff);
+                    ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
+                    for i in 0..n * d {
+                        x[i] += xb[i];
+                    }
+                }
+                Ffn::Moe { .. } => {
+                    // Experts differ per token: run the routed FFN token by token.
+                    for t in 0..n {
+                        s.a_dim.set(&xb[t * d..(t + 1) * d]);
+                        let add = self.moe_ffn(pool, s, li, l);
+                        for i in 0..d {
+                            x[t * d + i] += add[i];
+                        }
+                    }
+                }
+            }
+        }
+        let last = &x[(n - 1) * d..n * d];
+        ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
+        s.a_dim.set(&s.xb);
+        ops::matvec(pool, &self.output, &mut s.a_dim, &mut s.logits);
+        s.pos += n;
+    }
+
+    /// The routed experts for `s.a_dim`; returns the weighted sum (in `s.moe_acc`).
+    fn moe_ffn<'s>(&self, pool: &dyn Pool, s: &'s mut State, li: usize, l: &Layer<'_>) -> &'s [f32] {
+        let c = &self.cfg;
+        let Ffn::Moe { router, gate, up, down } = &l.ffn else { unreachable!() };
+        ops::matvec(pool, router, &mut s.a_dim, &mut s.router);
+        ops::softmax(&mut s.router);
+        let mut picked: Vec<(usize, f32)> = Vec::with_capacity(c.experts_used);
+        for _ in 0..c.experts_used {
+            let (mut best, mut bw) = (0, f32::NEG_INFINITY);
+            for (e, &w) in s.router.iter().enumerate() {
+                if w > bw && !picked.iter().any(|p| p.0 == e) {
+                    best = e;
+                    bw = w;
+                }
+            }
+            picked.push((best, bw));
+        }
+        let total: f32 = picked.iter().map(|p| p.1).sum();
+        s.moe_acc.fill(0.0);
+        for &(e, w) in &picked {
+            s.expert_hits[li * c.experts + e] += 1;
+            let w = if c.expert_norm { w / total } else { w };
+            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff);
+            for i in 0..c.dim {
+                s.moe_acc[i] += w * s.xb[i];
+            }
+        }
+        &s.moe_acc
+    }
+
+    /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`.
+    fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize) {
+        ops::matvec(pool, gate, &mut s.a_dim, &mut s.hb[..ff]);
+        ops::matvec(pool, up, &mut s.a_dim, &mut s.hb2[..ff]);
+        for i in 0..ff {
+            s.hb[i] = ops::silu(s.hb[i]) * s.hb2[i];
+        }
+        s.a_ff.set(&s.hb[..ff]);
+        ops::matvec(pool, down, &mut s.a_ff, &mut s.xb);
+    }
+}

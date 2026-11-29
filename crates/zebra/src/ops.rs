@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The handful of operations a transformer step needs, plus the parallel matvec.
+
+use crate::quant::{self, Act, GgmlType};
+use alloc::vec::Vec;
+
+/// Runs `f(0..n)` across the caller's threads. `f` must be safe to run concurrently.
+pub trait Pool: Sync {
+    fn threads(&self) -> usize;
+    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync));
+}
+
+/// One thread, in order.
+pub struct Serial;
+impl Pool for Serial {
+    fn threads(&self) -> usize {
+        1
+    }
+    fn for_each(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        for i in 0..n {
+            f(i)
+        }
+    }
+}
+
+/// A 2-D weight matrix in its file bytes: `rows` rows of `cols` elements each.
+#[derive(Clone, Copy, Debug)]
+pub struct Mat<'a> {
+    pub ty: GgmlType,
+    pub cols: usize,
+    pub rows: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> Mat<'a> {
+    pub fn row_bytes(&self) -> usize {
+        self.ty.row_bytes(self.cols)
+    }
+    pub fn row(&self, r: usize) -> &'a [u8] {
+        let rb = self.row_bytes();
+        &self.data[r * rb..(r + 1) * rb]
+    }
+    /// One row as f32 (embedding lookup).
+    pub fn row_f32(&self, r: usize, out: &mut [f32]) {
+        quant::dequant_row(self.ty, self.row(r), &mut out[..self.cols]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut f32);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+/// Rows per task: big enough to amortise the hand-off, small enough to balance.
+const CHUNK: usize = 16;
+
+/// `out = W x`. `a` must hold `x` (`Act::set`); it is prepared here for `W`'s type.
+pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
+    assert_eq!(a.f.len(), w.cols, "matvec: activation length");
+    assert!(out.len() >= w.rows);
+    a.prepare(w.ty.act());
+    let a: &Act = a;
+    let p = SendPtr(out.as_mut_ptr());
+    let tasks = w.rows.div_ceil(CHUNK);
+    let f = |t: usize| {
+        let p = p;
+        let end = ((t + 1) * CHUNK).min(w.rows);
+        for r in t * CHUNK..end {
+            let v = quant::vec_dot(w.ty, w.row(r), a);
+            // SAFETY: each task writes only its own rows, inside `out`.
+            unsafe { *p.0.add(r) = v };
+        }
+    };
+    if tasks == 1 || pool.threads() == 1 {
+        for t in 0..tasks {
+            f(t)
+        }
+    } else {
+        pool.for_each(tasks, &f);
+    }
+}
+
+/// `outs[t] = W xs[t]` for a batch of activations (prompt prefill). Each weight row is
+/// read once and used for every token while it is still in cache. `outs` is
+/// `acts.len()` rows of `stride` floats.
+pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], stride: usize) {
+    for a in acts.iter_mut() {
+        assert_eq!(a.f.len(), w.cols, "matmat: activation length");
+        a.prepare(w.ty.act());
+    }
+    assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
+    let acts: &[Act] = acts;
+    let p = SendPtr(outs.as_mut_ptr());
+    let tasks = w.rows.div_ceil(CHUNK);
+    let f = |t: usize| {
+        let p = p;
+        let end = ((t + 1) * CHUNK).min(w.rows);
+        for r in t * CHUNK..end {
+            let row = w.row(r);
+            for (k, a) in acts.iter().enumerate() {
+                let v = quant::vec_dot(w.ty, row, a);
+                // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
+                unsafe { *p.0.add(k * stride + r) = v };
+            }
+        }
+    };
+    if pool.threads() == 1 {
+        (0..tasks).for_each(f)
+    } else {
+        pool.for_each(tasks, &f)
+    }
+}
+
+pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
+    let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let s = 1.0 / libm_sqrt(ss + eps);
+    for i in 0..x.len() {
+        out[i] = x[i] * s * w[i];
+    }
+}
+
+pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+    let ss: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let s = 1.0 / libm_sqrt(ss + eps);
+    for i in 0..x.len() {
+        x[i] *= s * w[i];
+    }
+}
+
+pub fn softmax(x: &mut [f32]) {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = exp(*v - max);
+        sum += *v;
+    }
+    let inv = 1.0 / sum;
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
+
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + exp(-x))
+}
+
+/// How a model pairs the dimensions it rotates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RopeKind {
+    /// Adjacent pairs (2i, 2i+1): Llama, Mistral (GGUF stores q/k permuted for this).
+    Normal,
+    /// Halves (i, i + d/2): Qwen, Phi-3, Gemma, GPT-NeoX.
+    Neox,
+}
+
+/// Per-dimension inverse frequencies for one head, `rot/2` of them.
+pub fn rope_freqs(rot: usize, base: f32, factors: Option<&[f32]>) -> Vec<f32> {
+    (0..rot / 2)
+        .map(|i| {
+            let f = powf(base, -((2 * i) as f32) / rot as f32);
+            match factors {
+                Some(ff) => f / ff[i],
+                None => f,
+            }
+        })
+        .collect()
+}
+
+/// Rotates every head in `x` (`heads * hd` values) for position `pos`.
+pub fn rope(x: &mut [f32], heads: usize, hd: usize, rot: usize, pos: usize, freqs: &[f32], kind: RopeKind) {
+    for i in 0..rot / 2 {
+        let t = pos as f32 * freqs[i];
+        let (s, c) = (sin(t), cos(t));
+        for hh in 0..heads {
+            let v = &mut x[hh * hd..(hh + 1) * hd];
+            let (a, b) = match kind {
+                RopeKind::Normal => (2 * i, 2 * i + 1),
+                RopeKind::Neox => (i, i + rot / 2),
+            };
+            let (x0, x1) = (v[a], v[b]);
+            v[a] = x0 * c - x1 * s;
+            v[b] = x0 * s + x1 * c;
+        }
+    }
+}
+
+// Float maths without std: f64 where precision matters (RoPE angles get large).
+#[inline]
+pub fn libm_sqrt(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::*;
+        _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut g = x;
+        for _ in 0..20 {
+            g = 0.5 * (g + x / g);
+        }
+        g
+    }
+}
+
+/// e^x, accurate to about 1 ulp over the range softmax and SiLU use.
+#[inline]
+pub fn exp(x: f32) -> f32 {
+    if x < -87.0 {
+        return 0.0;
+    }
+    if x > 88.0 {
+        return f32::INFINITY;
+    }
+    let x = x as f64;
+    const LN2: f64 = core::f64::consts::LN_2;
+    let k = (x / LN2 + if x >= 0.0 { 0.5 } else { -0.5 }) as i64;
+    let r = x - k as f64 * LN2;
+    // exp(r) for |r| <= ln2/2 by Taylor to r^11.
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for n in 1..12 {
+        term *= r / n as f64;
+        sum += term;
+    }
+    (sum * f64::from_bits(((k + 1023) as u64) << 52)) as f32
+}
+
+fn ln(x: f64) -> f64 {
+    // x = m * 2^e with m in [1,2); ln m by atanh series.
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let mut term = s;
+    let mut sum = 0.0;
+    let mut n = 1.0;
+    for _ in 0..30 {
+        sum += term / n;
+        term *= s2;
+        n += 2.0;
+    }
+    2.0 * sum + e as f64 * core::f64::consts::LN_2
+}
+
+fn exp64(x: f64) -> f64 {
+    const LN2: f64 = core::f64::consts::LN_2;
+    let k = (x / LN2).round_ties_even_compat();
+    let r = x - k * LN2;
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for n in 1..20 {
+        term *= r / n as f64;
+        sum += term;
+    }
+    sum * f64::from_bits(((k as i64 + 1023) as u64) << 52)
+}
+
+trait RoundCompat {
+    fn round_ties_even_compat(self) -> f64;
+}
+impl RoundCompat for f64 {
+    fn round_ties_even_compat(self) -> f64 {
+        let t = self as i64 as f64;
+        let f = self - t;
+        if f >= 0.5 { t + 1.0 } else if f <= -0.5 { t - 1.0 } else { t }
+    }
+}
+
+pub fn powf(b: f32, e: f32) -> f32 {
+    exp64(e as f64 * ln(b as f64)) as f32
+}
+
+fn reduce(t: f64) -> f64 {
+    const TAU: f64 = core::f64::consts::TAU;
+    let k = (t / TAU) as i64 as f64;
+    let mut r = t - k * TAU;
+    if r > core::f64::consts::PI {
+        r -= TAU;
+    } else if r < -core::f64::consts::PI {
+        r += TAU;
+    }
+    r
+}
+
+fn sin64(r: f64) -> f64 {
+    let r2 = r * r;
+    let mut term = r;
+    let mut sum = r;
+    for n in 1..12 {
+        term *= -r2 / ((2 * n) as f64 * (2 * n + 1) as f64);
+        sum += term;
+    }
+    sum
+}
+
+fn cos64(r: f64) -> f64 {
+    let r2 = r * r;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    for n in 1..12 {
+        term *= -r2 / ((2 * n - 1) as f64 * (2 * n) as f64);
+        sum += term;
+    }
+    sum
+}
+
+pub fn sin(t: f32) -> f32 {
+    sin64(reduce(t as f64)) as f32
+}
+pub fn cos(t: f32) -> f32 {
+    cos64(reduce(t as f64)) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn maths_close_to_std() {
+        for i in -800..800 {
+            let x = i as f32 * 0.1;
+            let r = exp(x);
+            let e = (x as f64).exp() as f32;
+            assert!((r - e).abs() <= e * 2e-7, "exp({x}) {r} vs {e}");
+        }
+        for i in 0..4000 {
+            let t = i as f32 * 1.37;
+            assert!((sin(t) as f64 - (t as f64).sin()).abs() < 1e-6, "sin {t}");
+            assert!((cos(t) as f64 - (t as f64).cos()).abs() < 1e-6, "cos {t}");
+        }
+        assert!((powf(10000.0, -0.5) - 0.01).abs() < 1e-9);
+        assert!((powf(500000.0, -0.25) as f64 - 500000f64.powf(-0.25)).abs() < 1e-9);
+    }
+}

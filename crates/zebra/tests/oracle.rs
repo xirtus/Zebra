@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Zebra against an independent oracle: gguf-py's dequantisers and a numpy forward
+//! pass (scripts/make_fixtures.py writes the fixtures). Without fixtures the
+//! tests skip, unless ZEBRA_FIXTURES_REQUIRED=1 (CI) makes that a failure.
+
+use zebra::gguf::Gguf;
+use zebra::model::{Model, State};
+use zebra::ops::Serial;
+use zebra::quant::{self, Act, GgmlType};
+use zebra::tokenizer::Tokenizer;
+
+/// `cpu::set_exact` is process-wide, so tests that depend on it take turns.
+static MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const TOKENS: [u32; 8] = [1, 300, 301, 7, 42, 299, 3, 260];
+
+fn fixture(name: &str) -> Option<Vec<u8>> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    match std::fs::read(&p) {
+        Ok(b) => Some(b),
+        Err(_) if std::env::var("ZEBRA_FIXTURES_REQUIRED").as_deref() == Ok("1") => {
+            panic!("{} missing: run scripts/make_fixtures.py", p.display())
+        }
+        Err(_) => {
+            eprintln!("skipping: {} missing (run scripts/make_fixtures.py)", p.display());
+            None
+        }
+    }
+}
+
+fn f32s(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+#[test]
+fn dequant_matches_gguf_py() {
+    let Some(bytes) = fixture("quants.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let mut checked = 0;
+    for t in g.tensors.iter().filter(|t| !t.name.ends_with(".expect")) {
+        let e = g.tensor(&format!("{}.expect", t.name)).unwrap();
+        let want = f32s(g.data(e));
+        let cols = t.dims[0] as usize;
+        let mut got = vec![0f32; want.len()];
+        let rb = t.ty.row_bytes(cols);
+        for r in 0..t.dims[1] as usize {
+            quant::dequant_row(t.ty, &g.data(t)[r * rb..(r + 1) * rb], &mut got[r * cols..(r + 1) * cols]);
+        }
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(a == b || (a - b).abs() <= 1e-6 * b.abs().max(1e-3), "{} [{i}]: zebra {a} gguf-py {b}", t.name);
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 12);
+}
+
+/// Every SIMD dot product equals the scalar reference, and both track the f32 dot of
+/// the dequantised row within activation-quantisation error.
+#[test]
+fn dot_products_agree() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(bytes) = fixture("quants.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let mut seed = 7u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    let x: Vec<f32> = (0..512).map(|_| rnd()).collect();
+    for t in g.tensors.iter().filter(|t| !t.name.ends_with(".expect")) {
+        let rb = t.ty.row_bytes(512);
+        let deq = f32s(g.data(g.tensor(&format!("{}.expect", t.name)).unwrap()));
+        let mut a = Act::new(512);
+        a.set(&x);
+        a.prepare(t.ty.act());
+        for r in 0..4 {
+            let row = &g.data(t)[r * rb..(r + 1) * rb];
+            let exact: f32 = deq[r * 512..(r + 1) * 512].iter().zip(&x).map(|(w, x)| w * x).sum();
+            let scale: f32 = deq[r * 512..(r + 1) * 512].iter().zip(&x).map(|(w, x)| (w * x).abs()).sum();
+            let reference = quant::vec_dot_ref(t.ty, row, &a);
+            let fast = quant::vec_dot(t.ty, row, &a);
+            assert!((fast - reference).abs() <= 1e-5 * scale.max(1e-6), "{} row {r}: simd {fast} scalar {reference}", t.name);
+            let tol = if t.ty.act() == quant::ActKind::F32 { 1e-5 } else { 2e-2 };
+            assert!((reference - exact).abs() <= tol * scale, "{} row {r}: q8 {reference} exact {exact} (scale {scale})", t.name);
+        }
+    }
+    let _ = GgmlType::Q4_0;
+}
+
+fn run_model(name: &str) {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    // Exact mode first: the forward pass itself must match numpy closely.
+    run_model_mode(name, true);
+    run_model_mode(name, false);
+}
+
+fn run_model_mode(name: &str, exact: bool) {
+    zebra::cpu::set_exact(exact);
+    let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
+    let want = f32s(&fixture(&format!("{name}{}.logits", if exact { "" } else { ".q8" })).unwrap());
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let vocab = m.cfg.vocab;
+    for (pool_name, pool) in [("serial", &Serial as &dyn zebra::ops::Pool), ("threads", &zebra::host::Threads::new(4))] {
+        let mut s = State::new(&m, 16);
+        for (p, &tok) in TOKENS.iter().enumerate() {
+            let got = m.forward(pool, &mut s, tok).to_vec();
+            let w = &want[p * vocab..(p + 1) * vocab];
+            let max_err = got.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let std = (w.iter().map(|v| v * v).sum::<f32>() / vocab as f32).sqrt();
+            let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
+            eprintln!("{name} exact={exact} {pool_name} pos {p}: max |err| {max_err:.4} (logit rms {std:.3}) argmax {} vs {}", argmax(&got), argmax(w));
+            let tol = 1e-3;
+            assert!(max_err < tol, "{name} exact={exact} pos {p}: logits off by {max_err}");
+        }
+    }
+}
+
+/// A prompt run through `prefill` in one go leaves the same logits and KV cache as
+/// token-by-token `forward`, so decoding continues identically.
+fn prefill_matches_forward(name: &str) {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    zebra::cpu::set_exact(false);
+    let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let pool = zebra::host::Threads::new(3);
+    let mut a = State::new(&m, 16);
+    for &t in &TOKENS[..7] {
+        m.forward(&pool, &mut a, t);
+    }
+    let mut b = State::new(&m, 16);
+    let pre = m.prefill(&pool, &mut b, &TOKENS[..7]).to_vec();
+    let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+    assert!(diff(&a.logits, &pre) < 1e-4, "{name}: prefill logits differ by {}", diff(&a.logits, &pre));
+    let la = m.forward(&pool, &mut a, TOKENS[7]).to_vec();
+    let lb = m.forward(&pool, &mut b, TOKENS[7]).to_vec();
+    assert!(diff(&la, &lb) < 1e-4, "{name}: decode after prefill differs by {}", diff(&la, &lb));
+}
+
+#[test]
+fn prefill_llama() {
+    prefill_matches_forward("tiny-llama");
+}
+
+#[test]
+fn prefill_moe() {
+    prefill_matches_forward("tiny-moe");
+}
+
+#[test]
+fn tiny_llama_matches_numpy() {
+    run_model("tiny-llama");
+}
+
+#[test]
+fn tiny_moe_matches_numpy() {
+    run_model("tiny-moe");
+}
+
+#[test]
+fn spm_tokenizer() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let t = Tokenizer::from_gguf(&g).unwrap();
+    let ids = t.encode("hello world zebra", true);
+    let names: Vec<&str> = ids.iter().map(|&i| t.tokens[i as usize]).collect();
+    assert_eq!(names, ["<s>", "\u{2581}hello", "\u{2581}world", "\u{2581}zebra"]);
+    let ids = t.encode("hé", false);
+    let names: Vec<&str> = ids.iter().map(|&i| t.tokens[i as usize]).collect();
+    assert_eq!(names, ["\u{2581}h", "<0xC3>", "<0xA9>"]);
+    assert_eq!(t.decode(&t.encode("hello wé<extra301>zebra", true)), " hello wé<extra301>zebra");
+    assert_eq!(t.encode("a<extra301>b", false).iter().filter(|&&i| i == 301).count(), 1);
+}
