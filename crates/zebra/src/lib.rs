@@ -23,13 +23,16 @@
 
 extern crate alloc;
 
+pub mod chat;
 pub mod cpu;
 pub mod f16;
 pub mod gguf;
+pub mod json;
 pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod sampler;
+pub mod session;
 pub mod tokenizer;
 
 #[cfg(feature = "std")]

@@ -3,10 +3,13 @@
 //!
 //!   zebra info  MODEL.gguf
 //!   zebra run   MODEL.gguf [-p PROMPT] [-n TOKENS] [-t THREADS] [--temp T] [--seed S] [-c CTX]
+//!   zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS]   OpenAI-compatible API
 //!   zebra bench [-t THREADS]        synthetic 4096x4096 matvec in each main format
 //!
 //! The model file is read into memory once (on SexOS the same core runs over a sexfs
 //! mapping instead).
+
+mod serve;
 
 use std::io::Write;
 use std::time::Instant;
@@ -19,7 +22,7 @@ use zebra::sampler::Sampler;
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] | zebra bench [-t THREADS]");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS]");
     std::process::exit(2)
 }
 
@@ -31,10 +34,12 @@ struct Opts {
     seed: u64,
     ctx: usize,
     scalar: bool,
+    host: String,
+    port: u16,
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 2048, scalar: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080 };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -45,6 +50,8 @@ fn opts(args: &[String]) -> Opts {
             "--temp" => o.temp = v.parse().unwrap_or_else(|_| usage()),
             "--seed" => o.seed = v.parse().unwrap_or_else(|_| usage()),
             "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
+            "--host" => o.host = v,
+            "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--scalar" => {
                 o.scalar = true;
                 i += 1;
@@ -223,12 +230,32 @@ fn bench(o: Opts) {
     }
 }
 
+fn serve_cmd(path: &str, o: Opts) {
+    // The server lives for the whole process, so the model is leaked to 'static.
+    let bytes: &'static [u8] = Box::leak(load(path).into_boxed_slice());
+    let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
+    let m: &'static Model<'static> = Box::leak(Box::new(Model::load(g).unwrap_or_else(|e| fail(e))));
+    let tok: &'static Tokenizer<'static> = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap_or_else(|e| fail(e))));
+    let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
+    let family = zebra::chat::Family::detect(template, &m.cfg.arch);
+    let model_id = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("zebra").to_string();
+    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
+        session: std::sync::Mutex::new(zebra::session::Session::new(m, tok, ctx)),
+        pool: Threads::new(o.threads),
+        family,
+        model_id,
+    }));
+    serve::serve(server, &o.host, o.port);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("info") if args.len() == 2 => info(&args[1]),
         Some("run") if args.len() >= 2 => run(&args[1], opts(&args[2..])),
         Some("bench") => bench(opts(&args[1..])),
+        Some("serve") if args.len() >= 2 => serve_cmd(&args[1], opts(&args[2..])),
         _ => usage(),
     }
 }

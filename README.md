@@ -7,3 +7,20 @@ No linked C or C++ engine, no external binaries. Models are GGUF files read in
 place, so loading copies nothing.
 
 Licence: GPL-3.0-only.
+
+## Use
+
+```sh
+cargo build --release
+./target/release/zebra info  model.gguf
+./target/release/zebra run   model.gguf -p "The capital of France is" -n 40
+./target/release/zebra serve model.gguf --port 8080     # OpenAI-compatible API
+./target/release/zebra bench
+```
+
+`zebra serve` speaks `/v1/chat/completions` (streaming, tools), `/v1/completions`
+and `/v1/models`, so existing OpenAI clients work against `http://127.0.0.1:8080/v1`.
+
+Runs Llama 2/3, Mistral, Mixtral, Qwen 2/3 and Qwen3-MoE GGUFs in F32, F16, BF16,
+Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K to Q6_K, with AVX2 (x86-64) and NEON (ARM64)
+kernels and a portable fallback everywhere else. Plan: [docs/PLAN.md](docs/PLAN.md).

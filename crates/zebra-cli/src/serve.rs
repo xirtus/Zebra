@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! `zebra serve MODEL.gguf [--host 127.0.0.1] [--port 8080] [-c CTX] [-t THREADS]`
+//!
+//! An OpenAI-compatible HTTP/1.1 server over std only:
+//!   GET  /health, /v1/models
+//!   POST /v1/chat/completions   (messages, tools, stream, temperature, top_p, top_k,
+//!                                max_tokens / max_completion_tokens, stop, seed)
+//!   POST /v1/completions        (prompt, same sampling fields)
+//! One model, one generation at a time (requests queue); the KV cache is reused when
+//! a request extends the previous conversation.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zebra::chat::{self, Family, Message};
+use zebra::host::Threads;
+use zebra::json::Json;
+use zebra::session::{Finish, Params, Session};
+
+pub struct Server {
+    pub session: Mutex<Session<'static, 'static>>,
+    pub pool: Threads,
+    pub family: Family,
+    pub model_id: String,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &mut BufReader<TcpStream>) -> Option<Request> {
+    let mut line = String::new();
+    stream.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if stream.read_line(&mut h).ok()? == 0 {
+            return None;
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().ok()?;
+            }
+        }
+    }
+    if len > 64 << 20 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).ok()?;
+    Some(Request { method, path, body })
+}
+
+fn respond(s: &mut TcpStream, code: u16, body: &str) {
+    let reason = match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let _ = write!(
+        s,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn error(s: &mut TcpStream, code: u16, msg: &str) {
+    let e = Json::obj(vec![("error", Json::obj(vec![("message", Json::s(msg)), ("type", Json::s("invalid_request_error"))]))]);
+    respond(s, code, &e.to_string());
+}
+
+fn now() -> usize {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as usize).unwrap_or(0)
+}
+
+fn params(b: &Json) -> Params {
+    let mut p = Params::default();
+    let f = |k: &str| b.get(k).and_then(|v| v.num());
+    if let Some(v) = f("temperature") {
+        p.temperature = v as f32;
+    }
+    if let Some(v) = f("top_p") {
+        p.top_p = v as f32;
+    }
+    if let Some(v) = f("top_k") {
+        p.top_k = v as usize;
+    }
+    if let Some(v) = f("min_p") {
+        p.min_p = v as f32;
+    }
+    if let Some(v) = f("repeat_penalty") {
+        p.repeat_penalty = v as f32;
+    }
+    if let Some(v) = f("seed") {
+        p.seed = v as u64;
+    }
+    if let Some(v) = f("max_completion_tokens").or_else(|| f("max_tokens")) {
+        p.max_tokens = v as usize;
+    }
+    match b.get("stop") {
+        Some(Json::Str(s)) => p.stop.push(s.clone()),
+        Some(Json::Arr(a)) => p.stop.extend(a.iter().filter_map(|v| v.str()).map(String::from)),
+        _ => {}
+    }
+    p
+}
+
+fn finish_str(f: Finish, tools: bool) -> &'static str {
+    match f {
+        Finish::Length => "length",
+        _ if tools => "tool_calls",
+        _ => "stop",
+    }
+}
+
+fn usage(o: &zebra::session::Outcome) -> Json {
+    Json::obj(vec![
+        ("prompt_tokens", o.prompt_tokens.into()),
+        ("completion_tokens", o.completion_tokens.into()),
+        ("total_tokens", (o.prompt_tokens + o.completion_tokens).into()),
+        ("prompt_tokens_details", Json::obj(vec![("cached_tokens", o.cached_tokens.into())])),
+    ])
+}
+
+fn tool_calls_json(calls: &[chat::ToolCall], with_index: bool) -> Json {
+    Json::Arr(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut v = vec![
+                    ("id", Json::s(&c.id)),
+                    ("type", Json::s("function")),
+                    ("function", Json::obj(vec![("name", Json::s(&c.name)), ("arguments", Json::s(&c.arguments))])),
+                ];
+                if with_index {
+                    v.insert(0, ("index", i.into()));
+                }
+                Json::obj(v)
+            })
+            .collect(),
+    )
+}
+
+impl Server {
+    fn handle(&self, mut stream: TcpStream) {
+        let Ok(clone) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(clone);
+        let Some(req) = read_request(&mut reader) else { return };
+        let path = req.path.split('?').next().unwrap_or("");
+        match (req.method.as_str(), path) {
+            ("OPTIONS", _) => respond(&mut stream, 204, ""),
+            ("GET", "/health") => respond(&mut stream, 200, "{\"status\":\"ok\"}"),
+            ("GET", "/v1/models") | ("GET", "/models") => {
+                let m = Json::obj(vec![
+                    ("object", Json::s("list")),
+                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra"))])])),
+                ]);
+                respond(&mut stream, 200, &m.to_string());
+            }
+            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true),
+            ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false),
+            _ => error(&mut stream, 404, "no such endpoint"),
+        }
+    }
+
+    fn chat(&self, stream: &mut TcpStream, body: &[u8], is_chat: bool) {
+        let Ok(text) = std::str::from_utf8(body) else { return error(stream, 400, "body is not UTF-8") };
+        let b = match Json::parse(text) {
+            Ok(b) => b,
+            Err(e) => return error(stream, 400, &format!("bad JSON: {e}")),
+        };
+        let tools: Vec<Json> = b.get("tools").and_then(|t| t.arr()).map(|a| a.to_vec()).unwrap_or_default();
+        let tools_off = matches!(b.get("tool_choice"), Some(Json::Str(s)) if s == "none");
+        let tools: &[Json] = if tools_off { &[] } else { &tools };
+        let prompt = if is_chat {
+            let Some(msgs) = b.get("messages").and_then(|m| m.arr()) else { return error(stream, 400, "messages is required") };
+            let msgs: Vec<Message> = msgs.iter().map(Message::from_json).collect();
+            chat::render(self.family, &msgs, tools, true)
+        } else {
+            match b.get("prompt") {
+                Some(Json::Str(s)) => s.clone(),
+                _ => return error(stream, 400, "prompt is required"),
+            }
+        };
+        let p = params(&b);
+        let streaming = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
+        let id = format!("chatcmpl-{}", now());
+        let (object, chunk_object) = if is_chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if !streaming {
+            let o = session.complete(&self.pool, &prompt, &p, |_| true);
+            let choice = if is_chat {
+                let r = chat::parse_reply(&o.text, !tools.is_empty());
+                let mut msg = vec![("role", Json::s("assistant")), ("content", if r.content.is_empty() && !r.tool_calls.is_empty() { Json::Null } else { Json::s(&r.content) })];
+                if !r.reasoning.is_empty() {
+                    msg.push(("reasoning_content", Json::s(&r.reasoning)));
+                }
+                let has_calls = !r.tool_calls.is_empty();
+                if has_calls {
+                    msg.push(("tool_calls", tool_calls_json(&r.tool_calls, false)));
+                }
+                Json::obj(vec![("index", 0usize.into()), ("message", Json::obj(msg)), ("finish_reason", Json::s(finish_str(o.finish, has_calls)))])
+            } else {
+                Json::obj(vec![("index", 0usize.into()), ("text", Json::s(&o.text)), ("finish_reason", Json::s(finish_str(o.finish, false)))])
+            };
+            let out = Json::obj(vec![
+                ("id", Json::s(&id)),
+                ("object", Json::s(object)),
+                ("created", now().into()),
+                ("model", Json::s(&self.model_id)),
+                ("choices", Json::Arr(vec![choice])),
+                ("usage", usage(&o)),
+            ]);
+            return respond(stream, 200, &out.to_string());
+        }
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+        let created = now();
+        let model_id = self.model_id.clone();
+        let chunk = |delta: Json, finish: Option<&str>, usage: Option<Json>| {
+            let choice = if is_chat {
+                Json::obj(vec![("index", 0usize.into()), ("delta", delta), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
+            } else {
+                let text = delta.get("content").cloned().unwrap_or(Json::s(""));
+                Json::obj(vec![("index", 0usize.into()), ("text", text), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
+            };
+            let mut v = vec![("id", Json::s(&id)), ("object", Json::s(chunk_object)), ("created", created.into()), ("model", Json::s(&model_id)), ("choices", Json::Arr(vec![choice]))];
+            if let Some(u) = usage {
+                v.push(("usage", u));
+            }
+            format!("data: {}\n\n", Json::obj(v).to_string())
+        };
+        if is_chat && stream.write_all(chunk(Json::obj(vec![("role", Json::s("assistant")), ("content", Json::s(""))]), None, None).as_bytes()).is_err() {
+            return;
+        }
+        // With tools offered, text that may be a tool call is held until the end.
+        let offered = !tools.is_empty() && is_chat;
+        let mut so_far = String::new();
+        let mut streamed = 0usize;
+        let mut think = false;
+        let o = session.complete(&self.pool, &prompt, &p, |piece| {
+            so_far.push_str(piece);
+            let t = so_far.trim_start();
+            if offered && (t.is_empty() || t.starts_with('{') || "<tool_call>".starts_with(t) || t.starts_with("<tool_call>")) {
+                return true;
+            }
+            if so_far.contains("<tool_call>") && offered {
+                return true;
+            }
+            let mut out = &so_far[streamed..];
+            // Thinking goes out as reasoning_content.
+            if out.contains("<think>") {
+                think = true;
+            }
+            let (key, text): (&str, String) = if think {
+                if let Some(e) = out.find("</think>") {
+                    let r = out[..e].replace("<think>", "");
+                    streamed += e + 8;
+                    think = false;
+                    ("reasoning_content", r)
+                } else {
+                    let r = out.replace("<think>", "");
+                    streamed = so_far.len();
+                    ("reasoning_content", r)
+                }
+            } else {
+                // Don't stream a partial "<tool_call>" or "<think>" tag.
+                if let Some(lt) = out.rfind('<') {
+                    if !out[lt..].contains('>') {
+                        out = &out[..lt];
+                    }
+                }
+                streamed += out.len();
+                ("content", out.to_string())
+            };
+            if text.is_empty() {
+                return true;
+            }
+            stream.write_all(chunk(Json::obj(vec![(key, Json::s(&text))]), None, None).as_bytes()).is_ok()
+        });
+        let r = chat::parse_reply(&o.text, offered);
+        let has_calls = !r.tool_calls.is_empty();
+        if has_calls {
+            let _ = stream.write_all(chunk(Json::obj(vec![("tool_calls", tool_calls_json(&r.tool_calls, true))]), None, None).as_bytes());
+        } else if streamed < so_far.len() {
+            // Whatever was held back and turned out not to be a call.
+            let rest = so_far[streamed..].replace("<think>", "").replace("</think>", "");
+            if !rest.is_empty() {
+                let _ = stream.write_all(chunk(Json::obj(vec![("content", Json::s(&rest))]), None, None).as_bytes());
+            }
+        }
+        let _ = stream.write_all(chunk(Json::obj(vec![]), Some(finish_str(o.finish, has_calls)), Some(usage(&o))).as_bytes());
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+    }
+}
+
+pub fn serve(server: &'static Server, host: &str, port: u16) {
+    let listener = TcpListener::bind((host, port)).unwrap_or_else(|e| {
+        eprintln!("zebra: cannot listen on {host}:{port}: {e}");
+        std::process::exit(1)
+    });
+    eprintln!("[zebra] serving {} on http://{host}:{port}/v1 ({:?} template)", server.model_id, server.family);
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        std::thread::spawn(move || server.handle(conn));
+    }
+}
