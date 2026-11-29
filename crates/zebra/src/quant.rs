@@ -383,6 +383,12 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
     if ty == GgmlType::F16 && f.f16c {
         return unsafe { cpu::avx2::f16_dot(row, &a.f) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if f.avx512_vnni {
+        if let Some(v) = unsafe { cpu::avx512::vec_dot(ty, row, a) } {
+            return v;
+        }
+    }
     if f.avx2_fma {
         if let Some(v) = unsafe { cpu::avx2::vec_dot(ty, row, a) } {
             return v;
@@ -395,6 +401,32 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
         }
     }
     vec_dot_ref(ty, row, a)
+}
+
+/// One weight row against four activations (prompt prefill): the weight block is
+/// unpacked once and used for all four. Same results as four [`vec_dot`] calls.
+#[inline]
+pub fn vec_dot4(ty: GgmlType, row: &[u8], a: [&Act; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if !cpu::exact() && cpu::features().avx512_vnni {
+        if let Some(v) = unsafe { cpu::avx512::vec_dot4(ty, row, a) } {
+            return v;
+        }
+    }
+    a.map(|a| vec_dot(ty, row, a))
+}
+
+/// Two weight rows against four activations (prompt prefill): each activation load
+/// serves both rows. Same results as eight [`vec_dot`] calls.
+#[inline]
+pub fn tile_2x4(ty: GgmlType, rows: [&[u8]; 2], a: [&Act; 4]) -> [[f32; 4]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if !cpu::exact() && cpu::features().avx512_vnni && rows[0].len() == rows[1].len() {
+        if let Some(v) = unsafe { cpu::avx512::tile_2x4(ty, rows, a) } {
+            return v;
+        }
+    }
+    rows.map(|r| vec_dot4(ty, r, a))
 }
 
 /// Scalar dot products: the definition every SIMD path is tested against.

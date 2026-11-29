@@ -80,6 +80,35 @@ fn dot_products_agree() {
             let reference = quant::vec_dot_ref(t.ty, row, &a);
             let fast = quant::vec_dot(t.ty, row, &a);
             assert!((fast - reference).abs() <= 1e-5 * scale.max(1e-6), "{} row {r}: simd {fast} scalar {reference}", t.name);
+            // The AVX2 path too, where AVX-512 would otherwise be picked.
+            zebra::cpu::no_avx512(true);
+            let avx2 = quant::vec_dot(t.ty, row, &a);
+            zebra::cpu::no_avx512(false);
+            assert!((avx2 - reference).abs() <= 1e-5 * scale.max(1e-6), "{} row {r}: avx2 {avx2} scalar {reference}", t.name);
+            // Batched (prefill): four different activations against the same row.
+            let xs: Vec<Vec<f32>> = (0..4).map(|k| x.iter().enumerate().map(|(i, v)| if (i + k) % 3 == 0 { -v } else { v * (1.0 + k as f32) }).collect()).collect();
+            let mut acts: Vec<Act> = xs.iter().map(|_| Act::new(512)).collect();
+            for (a, x) in acts.iter_mut().zip(&xs) {
+                a.set(x);
+                a.prepare(t.ty.act());
+            }
+            let four = quant::vec_dot4(t.ty, row, [&acts[0], &acts[1], &acts[2], &acts[3]]);
+            // Two rows at once (prefill tiles): this row and the next one round.
+            let r2 = (r + 1) % 4;
+            let row2 = &g.data(t)[r2 * rb..(r2 + 1) * rb];
+            let tile = quant::tile_2x4(t.ty, [row, row2], [&acts[0], &acts[1], &acts[2], &acts[3]]);
+            for k in 0..4 {
+                for (dr, rw, rr) in [(0, row, r), (1, row2, r2)] {
+                    let one = quant::vec_dot_ref(t.ty, rw, &acts[k]);
+                    let sc: f32 = deq[rr * 512..(rr + 1) * 512].iter().zip(&xs[k]).map(|(w, x)| (w * x).abs()).sum();
+                    assert!((tile[dr][k] - one).abs() <= 1e-5 * sc.max(1e-6), "{} rows {r},{r2} act {k}: tile {} scalar {one}", t.name, tile[dr][k]);
+                }
+            }
+            for k in 0..4 {
+                let one = quant::vec_dot_ref(t.ty, row, &acts[k]);
+                let sc: f32 = deq[r * 512..(r + 1) * 512].iter().zip(&xs[k]).map(|(w, x)| (w * x).abs()).sum();
+                assert!((four[k] - one).abs() <= 1e-5 * sc.max(1e-6), "{} row {r} act {k}: batched {} scalar {one}", t.name, four[k]);
+            }
             let tol = if t.ty.act() == quant::ActKind::F32 { 1e-5 } else { 2e-2 };
             assert!((reference - exact).abs() <= tol * scale, "{} row {r}: q8 {reference} exact {exact} (scale {scale})", t.name);
         }

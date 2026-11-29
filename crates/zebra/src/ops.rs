@@ -51,8 +51,30 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+#[derive(Clone, Copy)]
+struct SendAct(*mut Act);
+unsafe impl Send for SendAct {}
+unsafe impl Sync for SendAct {}
+
 /// Rows per task: big enough to amortise the hand-off, small enough to balance.
 const CHUNK: usize = 16;
+
+/// Asks for row `r` ahead of use: decode streams every weight once from RAM, so
+/// the loads should be in flight while the previous rows are being multiplied.
+#[inline(always)]
+fn prefetch_row(w: &Mat<'_>, r: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if r < w.rows {
+        let rb = w.row_bytes();
+        let p = w.data.as_ptr().wrapping_add(r * rb);
+        let mut o = 0;
+        while o < rb {
+            // SAFETY: a prefetch is only a hint; the address is inside `w.data`.
+            unsafe { core::arch::x86_64::_mm_prefetch(p.wrapping_add(o) as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+            o += 64;
+        }
+    }
+}
 
 /// `out = W x`. `a` must hold `x` (`Act::set`); it is prepared here for `W`'s type.
 pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
@@ -66,6 +88,7 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
         for r in t * CHUNK..end {
+            prefetch_row(w, r + 2);
             let v = quant::vec_dot(w.ty, w.row(r), a);
             // SAFETY: each task writes only its own rows, inside `out`.
             unsafe { *p.0.add(r) = v };
@@ -84,9 +107,21 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
 /// read once and used for every token while it is still in cache. `outs` is
 /// `acts.len()` rows of `stride` floats.
 pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], stride: usize) {
-    for a in acts.iter_mut() {
+    for a in acts.iter() {
         assert_eq!(a.f.len(), w.cols, "matmat: activation length");
-        a.prepare(w.ty.act());
+    }
+    // Quantising the activations is per token: spread it over the pool too.
+    let kind = w.ty.act();
+    let ap = SendAct(acts.as_mut_ptr());
+    let prep = |k: usize| {
+        let ap = ap;
+        // SAFETY: each task prepares only activation `k`.
+        unsafe { (*ap.0.add(k)).prepare(kind) };
+    };
+    if pool.threads() == 1 {
+        (0..acts.len()).for_each(prep)
+    } else {
+        pool.for_each(acts.len(), &prep)
     }
     assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
     let acts: &[Act] = acts;
@@ -95,19 +130,62 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     let f = |t: usize| {
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
-        for r in t * CHUNK..end {
-            let row = w.row(r);
-            for (k, a) in acts.iter().enumerate() {
-                let v = quant::vec_dot(w.ty, row, a);
-                // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
-                unsafe { *p.0.add(k * stride + r) = v };
+        let mut r = t * CHUNK;
+        while r < end {
+            let two = r + 1 < end;
+            prefetch_row(w, r + 2);
+            prefetch_row(w, r + 3);
+            let mut k = 0;
+            while k + 4 <= acts.len() {
+                let a4 = [&acts[k], &acts[k + 1], &acts[k + 2], &acts[k + 3]];
+                let v = if two { quant::tile_2x4(w.ty, [w.row(r), w.row(r + 1)], a4) } else { [quant::vec_dot4(w.ty, w.row(r), a4), [0.0; 4]] };
+                for (dr, v) in v.iter().enumerate().take(if two { 2 } else { 1 }) {
+                    for (j, &v) in v.iter().enumerate() {
+                        // SAFETY: task `t` writes only rows t*CHUNK..end of each output.
+                        unsafe { *p.0.add((k + j) * stride + r + dr) = v };
+                    }
+                }
+                k += 4;
             }
+            for (k, a) in acts.iter().enumerate().skip(k) {
+                for dr in 0..if two { 2 } else { 1 } {
+                    let v = quant::vec_dot(w.ty, w.row(r + dr), a);
+                    // SAFETY: as above.
+                    unsafe { *p.0.add(k * stride + r + dr) = v };
+                }
+            }
+            r += if two { 2 } else { 1 };
         }
     };
     if pool.threads() == 1 {
         (0..tasks).for_each(f)
     } else {
         pool.for_each(tasks, &f)
+    }
+}
+
+/// `a · b` in f32 (attention scores).
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        let n = a.len().min(b.len());
+        // SAFETY: AVX2+FMA checked; the byte view covers exactly `n` floats of `a`.
+        return unsafe { crate::cpu::avx2::f32_dot(core::slice::from_raw_parts(a.as_ptr() as *const u8, n * 4), &b[..n]) };
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `o += w * v`.
+#[inline]
+pub fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        // SAFETY: AVX2+FMA checked.
+        return unsafe { crate::cpu::avx2::axpy(o, w, v) };
+    }
+    for (o, v) in o.iter_mut().zip(v) {
+        *o += w * v;
     }
 }
 
@@ -128,6 +206,11 @@ pub fn rmsnorm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 pub fn softmax(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        // SAFETY: AVX2+FMA checked.
+        return unsafe { crate::cpu::avx2::softmax(x) };
+    }
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0;
     for v in x.iter_mut() {
@@ -206,24 +289,36 @@ pub fn libm_sqrt(x: f32) -> f32 {
 /// e^x, accurate to about 1 ulp over the range softmax and SiLU use.
 #[inline]
 pub fn exp(x: f32) -> f32 {
-    if x < -87.0 {
+    if x < -87.3 {
         return 0.0;
     }
-    if x > 88.0 {
+    if x > 88.7 {
         return f32::INFINITY;
     }
-    let x = x as f64;
-    const LN2: f64 = core::f64::consts::LN_2;
-    let k = (x / LN2 + if x >= 0.0 { 0.5 } else { -0.5 }) as i64;
-    let r = x - k as f64 * LN2;
-    // exp(r) for |r| <= ln2/2 by Taylor to r^11.
-    let mut term = 1.0f64;
-    let mut sum = 1.0f64;
-    for n in 1..12 {
-        term *= r / n as f64;
-        sum += term;
+    // Cephes expf: x = n·ln2 + r with |r| <= ln2/2, a degree-6 polynomial for e^r
+    // (about 1 ulp), and 2^n put straight into the exponent bits.
+    let n = floor(x * core::f32::consts::LOG2_E + 0.5);
+    let r = x - n * 0.693_359_4 - n * -2.121_944_4e-4;
+    let z = r * r;
+    let p = (((((1.987_569_1e-4 * r + 1.398_199_9e-3) * r + 8.333_452e-3) * r + 4.166_579_6e-2) * r + 0.166_666_65) * r + 0.5) * z + r + 1.0;
+    p * f32::from_bits(((n as i32 + 127) as u32) << 23)
+}
+
+fn floor(x: f32) -> f32 {
+    let t = x as i32 as f32;
+    if t > x { t - 1.0 } else { t }
+}
+
+/// `a[i] = silu(a[i]) * b[i]` (SwiGLU's gate).
+pub fn silu_mul(a: &mut [f32], b: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma {
+        // SAFETY: AVX2+FMA checked.
+        return unsafe { crate::cpu::avx2::silu_mul(a, b) };
     }
-    (sum * f64::from_bits(((k + 1023) as u64) << 52)) as f32
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = silu(*a) * b;
+    }
 }
 
 fn ln(x: f64) -> f64 {

@@ -181,7 +181,8 @@ fn run(path: &str, o: Opts) {
 }
 
 fn bench(o: Opts) {
-    let (cols, rows) = (4096usize, 4096usize);
+    let cols = 4096usize;
+    let rows = std::env::var("ZEBRA_BENCH_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize);
     let pool = Threads::new(o.threads);
     let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
     println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.threads(), zebra::cpu::features());
@@ -213,8 +214,13 @@ fn bench(o: Opts) {
         let w = Mat { ty, cols, rows, data: &data };
         let mut a = Act::new(cols);
         let mut out = vec![0f32; rows];
-        for scalar in [false, true] {
+        let vnni = zebra::cpu::features().avx512_vnni;
+        for (name, scalar, no512) in [("avx512", false, false), ("avx2", false, true), ("scalar", true, false)] {
+            if name == "avx512" && !vnni {
+                continue;
+            }
             zebra::cpu::force_scalar(scalar);
+            zebra::cpu::no_avx512(no512);
             a.set(&x);
             ops::matvec(&pool, &w, &mut a, &mut out);
             let reps = if scalar { 3 } else { 20 };
@@ -227,12 +233,13 @@ fn bench(o: Opts) {
             println!(
                 "  {:>5} {:>6}: {:7.3} ms  {:6.1} GB/s of weights",
                 format!("{ty:?}"),
-                if scalar { "scalar" } else { "fast" },
+                if name == "avx2" && !vnni { "fast" } else { name },
                 dt * 1e3,
                 data.len() as f64 / dt / 1e9
             );
         }
         zebra::cpu::force_scalar(false);
+        zebra::cpu::no_avx512(false);
     }
 }
 
