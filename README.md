@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/zebra-badge.svg" width="160" alt="Zebra"></p>
+
 # Zebra
 
 **Zero External Binary Rust AI**: a local LLM engine in pure Rust, built for
