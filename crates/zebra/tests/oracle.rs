@@ -249,6 +249,22 @@ fn packed_matmat_agrees() {
     if zebra::pack::supported(GgmlType::Q4_K) {
         assert!(tested >= 2, "Q4_K and Q6_K fixtures packed");
     }
+    // Exact mode ignores the packed copy: dequantised weights against f32 activations.
+    zebra::cpu::set_exact(true);
+    for t in g.tensors.iter().filter(|t| !t.name.ends_with(".expect")) {
+        let Some(pk) = zebra::pack::pack(t.ty, g.data(t), 4, 512) else { continue };
+        let mat = zebra::ops::Mat { ty: t.ty, cols: 512, rows: 4, data: g.data(t), pack: Some(std::sync::Arc::new(pk)) };
+        let x: Vec<f32> = (0..512).map(|_| rnd()).collect();
+        let mut acts = vec![Act::new(512), Act::new(512)];
+        acts.iter_mut().for_each(|a| a.set(&x));
+        let mut out = vec![0f32; 8];
+        zebra::ops::matmat(&Serial, &mat, &mut acts, &mut out, 4);
+        for r in 0..4 {
+            let want = quant::dot_dequant(t.ty, &mat.data[r * t.ty.row_bytes(512)..(r + 1) * t.ty.row_bytes(512)], &x);
+            assert_eq!(out[r], want, "{} exact mode row {r}", t.name);
+        }
+    }
+    zebra::cpu::set_exact(false);
 }
 
 /// The SIMD Q8_K quantiser gives exactly the scalar one's bytes, sums and scales.

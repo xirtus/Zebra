@@ -134,7 +134,8 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
     let acts: &[Act] = acts;
     #[cfg(target_arch = "x86_64")]
-    if let Some(pk) = &w.pack {
+    // Exact mode wants dequantised weights against f32 activations: file layout only.
+    if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
         return matmat_packed(pool, pk, acts, outs, stride);
     }
     let p = SendPtr(outs.as_mut_ptr());
@@ -222,7 +223,19 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// `pos0..pos0+nq` (prompt reading): query `i` at `q[i*qs..]`, output at `o[i*os..]`,
 /// keys/values as in [`attend`]. `sc` is scratch for the one-query path.
 pub fn attend_many(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: &mut [f32], os: usize) {
-    assert!(nq >= 1 && q.len() >= (nq - 1) * qs + hd && o.len() >= (nq - 1) * os + hd);
+    assert!(nq >= 1 && o.len() >= (nq - 1) * os + hd);
+    // SAFETY: `o` covers every row written, and is exclusively ours.
+    unsafe { attend_many_raw(q, qs, k, v, stride, nq, pos0, hd, scale, sc, o.as_mut_ptr(), os) }
+}
+
+/// [`attend_many`] writing through a raw pointer, so threads can each fill one
+/// head's strided columns of a shared output without overlapping `&mut` slices.
+///
+/// # Safety
+/// `o.add(i*os + d)` for `i < nq`, `d < hd` must be valid for writes and not be
+/// accessed by anyone else during the call.
+pub unsafe fn attend_many_raw(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: *mut f32, os: usize) {
+    assert!(nq >= 1 && q.len() >= (nq - 1) * qs + hd);
     let nk = pos0 + nq;
     assert!(k.len() >= (nk - 1) * stride + hd && v.len() >= (nk - 1) * stride + hd);
     #[cfg(target_arch = "x86_64")]
@@ -230,21 +243,22 @@ pub fn attend_many(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq
         let mut i = 0;
         while i < nq {
             let n = (nq - i).min(16);
-            // SAFETY: AVX-512 checked; the asserts bound every query, key, value and output index.
-            unsafe {
-                let (qp, op) = (q.as_ptr().add(i * qs), o.as_mut_ptr().add(i * os));
-                if hd == 64 {
-                    crate::cpu::avx512::attend_tile::<64>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
-                } else {
-                    crate::cpu::avx512::attend_tile::<128>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
-                }
+            // SAFETY: AVX-512 checked; the asserts bound every query, key and value
+            // index, and the caller every output index.
+            let (qp, op) = (q.as_ptr().add(i * qs), o.add(i * os));
+            if hd == 64 {
+                crate::cpu::avx512::attend_tile::<64>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
+            } else {
+                crate::cpu::avx512::attend_tile::<128>(qp, qs, k.as_ptr(), v.as_ptr(), stride, n, pos0 + i, scale, op, os)
             }
             i += n;
         }
         return;
     }
     for i in 0..nq {
-        attend(&q[i * qs..i * qs + hd], k, v, stride, pos0 + i + 1, scale, sc, &mut o[i * os..i * os + hd]);
+        // SAFETY: row i's hd outputs are the caller's to write.
+        let out = core::slice::from_raw_parts_mut(o.add(i * os), hd);
+        attend(&q[i * qs..i * qs + hd], k, v, stride, pos0 + i + 1, scale, sc, out);
     }
 }
 

@@ -535,9 +535,9 @@ impl Model<'_> {
                     // SAFETY: head `h` owns scores[h*width..] and att[t*qd + h*hd..] for every t.
                     let sc = unsafe { core::slice::from_raw_parts_mut(sp.0.add(h * width), width) };
                     let ko = (h / group) * hd;
-                    // SAFETY: as above; the rows t*qd + h*hd .. +hd of att are this head's.
-                    let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(h * hd), (n - 1) * qd + hd) };
-                    ops::attend_many(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, n, p0, hd, scale, sc, o, qd);
+                    // SAFETY: head `h` alone writes att[t*qd + h*hd .. +hd] for every t,
+                    // all inside att (n*qd floats).
+                    unsafe { ops::attend_many_raw(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, n, p0, hd, scale, sc, op.0.add(h * hd), qd) };
                 };
                 if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
             }
