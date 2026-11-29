@@ -35,3 +35,5 @@ itself checked against gguf-py), kept current by `crates/zebra/tests/kernel_fixt
 |---|---|
 | `dequant_q4k.in.bin` | two Q4_K blocks, 288 bytes (push constant `n` = 512) |
 | `dequant_q4k.out.bin` | their 512 f32 values, little-endian |
+| `rope.x.in.bin`, `rope.freq.bin` | 256 f32 input (heads 4, head_dim 64, rot 64), 32 inverse frequencies (base 10000) |
+| `rope.mode0.out.bin`, `rope.mode1.out.bin` | rotated at pos 37, adjacent pairs / halves; match within ~1e-5 (MUFU sin/cos) |
