@@ -51,7 +51,7 @@ fn dequant_matches_gguf_py() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 12);
+    assert_eq!(checked, 14);
 }
 
 /// Every SIMD dot product equals the scalar reference, and both track the f32 dot of
@@ -146,25 +146,31 @@ fn run_model_mode(name: &str, exact: bool) {
 }
 
 /// A prompt run through `prefill` in one go leaves the same logits and KV cache as
-/// token-by-token `forward`, so decoding continues identically.
+/// token-by-token `forward`, so decoding continues identically. Checked in exact
+/// mode (f32 activations): with Q8 activations a last-bit difference in attention
+/// (prompt attention sums in another order) can flip one activation's rounding,
+/// which on these random weights moves logits by a few hundredths.
 fn prefill_matches_forward(name: &str) {
     let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
-    zebra::cpu::set_exact(false);
     let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
     let g = Gguf::parse(&bytes).unwrap();
     let m = Model::load(&g).unwrap();
     let pool = zebra::host::Threads::new(3);
-    let mut a = State::new(&m, 16);
-    for &t in &TOKENS[..7] {
-        m.forward(&pool, &mut a, t);
+    for (exact, tol) in [(true, 1e-4f32), (false, 0.1)] {
+        zebra::cpu::set_exact(exact);
+        let mut a = State::new(&m, 16);
+        for &t in &TOKENS[..7] {
+            m.forward(&pool, &mut a, t);
+        }
+        let mut b = State::new(&m, 16);
+        let pre = m.prefill(&pool, &mut b, &TOKENS[..7]).to_vec();
+        let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(diff(&a.logits, &pre) < tol, "{name} exact={exact}: prefill logits differ by {}", diff(&a.logits, &pre));
+        let la = m.forward(&pool, &mut a, TOKENS[7]).to_vec();
+        let lb = m.forward(&pool, &mut b, TOKENS[7]).to_vec();
+        assert!(diff(&la, &lb) < tol, "{name} exact={exact}: decode after prefill differs by {}", diff(&la, &lb));
     }
-    let mut b = State::new(&m, 16);
-    let pre = m.prefill(&pool, &mut b, &TOKENS[..7]).to_vec();
-    let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
-    assert!(diff(&a.logits, &pre) < 1e-4, "{name}: prefill logits differ by {}", diff(&a.logits, &pre));
-    let la = m.forward(&pool, &mut a, TOKENS[7]).to_vec();
-    let lb = m.forward(&pool, &mut b, TOKENS[7]).to_vec();
-    assert!(diff(&la, &lb) < 1e-4, "{name}: decode after prefill differs by {}", diff(&la, &lb));
+    zebra::cpu::set_exact(false);
 }
 
 #[test]
@@ -200,4 +206,93 @@ fn spm_tokenizer() {
     assert_eq!(names, ["\u{2581}h", "<0xC3>", "<0xA9>"]);
     assert_eq!(t.decode(&t.encode("hello wé<extra301>zebra", true)), " hello wé<extra301>zebra");
     assert_eq!(t.encode("a<extra301>b", false).iter().filter(|&&i| i == 301).count(), 1);
+}
+
+/// Packed weights (batched prompt reading) give the same dot products as the file
+/// layout, for every token count the kernels specialise on and a partial panel.
+#[test]
+fn packed_matmat_agrees() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    zebra::cpu::set_exact(false);
+    let Some(bytes) = fixture("quants.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let mut seed = 11u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    let mut tested = 0;
+    for t in g.tensors.iter().filter(|t| !t.name.ends_with(".expect")) {
+        let rows = 4;
+        let Some(pk) = zebra::pack::pack(t.ty, g.data(t), rows, 512) else { continue };
+        tested += 1;
+        let mat = zebra::ops::Mat { ty: t.ty, cols: 512, rows, data: g.data(t), pack: Some(std::sync::Arc::new(pk)) };
+        for n in [1usize, 3, 8, 11] {
+            let xs: Vec<Vec<f32>> = (0..n).map(|_| (0..512).map(|_| rnd()).collect()).collect();
+            let mut acts: Vec<Act> = xs.iter().map(|x| {
+                let mut a = Act::new(512);
+                a.set(x);
+                a
+            }).collect();
+            let mut out = vec![0f32; n * rows];
+            zebra::ops::matmat(&Serial, &mat, &mut acts, &mut out, rows);
+            for k in 0..n {
+                for r in 0..rows {
+                    let row = &mat.data[r * t.ty.row_bytes(512)..(r + 1) * t.ty.row_bytes(512)];
+                    let want = quant::vec_dot_ref(t.ty, row, &acts[k]);
+                    let got = out[k * rows + r];
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{} n {n} act {k} row {r}: packed {got} file layout {want}", t.name);
+                }
+            }
+        }
+    }
+    if zebra::pack::supported(GgmlType::Q4_K) {
+        assert!(tested >= 2, "Q4_K and Q6_K fixtures packed");
+    }
+    // Exact mode ignores the packed copy: dequantised weights against f32 activations.
+    zebra::cpu::set_exact(true);
+    for t in g.tensors.iter().filter(|t| !t.name.ends_with(".expect")) {
+        let Some(pk) = zebra::pack::pack(t.ty, g.data(t), 4, 512) else { continue };
+        let mat = zebra::ops::Mat { ty: t.ty, cols: 512, rows: 4, data: g.data(t), pack: Some(std::sync::Arc::new(pk)) };
+        let x: Vec<f32> = (0..512).map(|_| rnd()).collect();
+        let mut acts = vec![Act::new(512), Act::new(512)];
+        acts.iter_mut().for_each(|a| a.set(&x));
+        let mut out = vec![0f32; 8];
+        zebra::ops::matmat(&Serial, &mat, &mut acts, &mut out, 4);
+        for r in 0..4 {
+            let want = quant::dot_dequant(t.ty, &mat.data[r * t.ty.row_bytes(512)..(r + 1) * t.ty.row_bytes(512)], &x);
+            assert_eq!(out[r], want, "{} exact mode row {r}", t.name);
+        }
+    }
+    zebra::cpu::set_exact(false);
+}
+
+/// The SIMD Q8_K quantiser gives exactly the scalar one's bytes, sums and scales.
+#[test]
+fn q8_k_quantiser_matches_scalar() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = 5u64;
+    let mut x: Vec<f32> = (0..2048)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 6.0 - 3.0
+        })
+        .collect();
+    // A zero block, a tie between +m and -m, and exact halves.
+    x[256..512].fill(0.0);
+    x[600] = 9.0;
+    x[700] = -9.0;
+    for (i, v) in x[1024..1280].iter_mut().enumerate() {
+        *v = (i as f32 - 128.0) * 0.5;
+    }
+    let mut fast = quant::Q8::default();
+    let mut slow = quant::Q8::default();
+    zebra::cpu::set_exact(false);
+    quant::quantize_q8_k(&x, &mut fast);
+    zebra::cpu::set_exact(true);
+    quant::quantize_q8_k(&x, &mut slow);
+    zebra::cpu::set_exact(false);
+    assert_eq!(fast.qs, slow.qs);
+    assert_eq!(fast.sums, slow.sums);
+    assert_eq!(fast.d, slow.d);
 }

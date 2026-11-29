@@ -7,7 +7,7 @@
 
 use crate::gguf::Gguf;
 use crate::ops::{self, Mat, Pool, RopeKind};
-use crate::quant::{self, Act};
+use crate::quant::{self, Act, GgmlType};
 use crate::{Error, Result};
 use alloc::format;
 use alloc::string::String;
@@ -120,7 +120,7 @@ fn mat<'a>(g: &Gguf<'a>, name: &str, cols: usize, rows: usize) -> Result<Mat<'a>
     if t.dims[0] as usize != cols || t.dims[1] as usize != rows || t.dims[2] != 1 {
         return Err(Error::Tensor(format!("{name}: dims {:?}, want [{cols}, {rows}]", &t.dims[..t.n_dims])));
     }
-    Ok(Mat { ty: t.ty, cols, rows, data: g.data(t) })
+    Ok(Mat { ty: t.ty, cols, rows, data: g.data(t), pack: None })
 }
 
 fn experts<'a>(g: &Gguf<'a>, name: &str, cols: usize, rows: usize, n: usize) -> Result<Vec<Mat<'a>>> {
@@ -130,7 +130,7 @@ fn experts<'a>(g: &Gguf<'a>, name: &str, cols: usize, rows: usize, n: usize) -> 
     }
     let data = g.data(t);
     let each = t.ty.row_bytes(cols) * rows;
-    Ok((0..n).map(|e| Mat { ty: t.ty, cols, rows, data: &data[e * each..(e + 1) * each] }).collect())
+    Ok((0..n).map(|e| Mat { ty: t.ty, cols, rows, data: &data[e * each..(e + 1) * each], pack: None }).collect())
 }
 
 fn vecf(g: &Gguf<'_>, name: &str, n: usize) -> Result<Vec<f32>> {
@@ -153,7 +153,7 @@ impl<'a> Model<'a> {
         let (d, hd) = (cfg.dim, cfg.head_dim);
         let (qd, kvd) = (cfg.heads * hd, cfg.kv_heads * hd);
         let embed = mat(g, "token_embd.weight", d, cfg.vocab)?;
-        let output = if g.tensor("output.weight").is_some() { mat(g, "output.weight", d, cfg.vocab)? } else { embed };
+        let output = if g.tensor("output.weight").is_some() { mat(g, "output.weight", d, cfg.vocab)? } else { embed.clone() };
         let mut layers = Vec::with_capacity(cfg.layers);
         for l in 0..cfg.layers {
             let n = |s: &str| format!("blk.{l}.{s}");
@@ -190,6 +190,38 @@ impl<'a> Model<'a> {
         let factors = opt_vecf(g, "rope_freqs.weight", cfg.rope_dim / 2)?;
         let freqs = ops::rope_freqs(cfg.rope_dim, cfg.rope_base, factors.as_deref());
         Ok(Model { embed, out_norm: vecf(g, "output_norm.weight", d)?, output, layers, freqs, cfg })
+    }
+
+    /// Rearranges the dense matrices for batched reading (prompts, speculative
+    /// checks) where this CPU has a kernel for it. Costs a second copy of those
+    /// weights in memory; returns its size in bytes.
+    pub fn pack(&mut self, pool: &dyn Pool) -> usize {
+        let mut mats: Vec<&mut Mat<'a>> = Vec::new();
+        for l in self.layers.iter_mut() {
+            mats.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
+            if let Ffn::Dense { gate, up, down } = &mut l.ffn {
+                mats.extend([gate, up, down]);
+            }
+        }
+        mats.push(&mut self.output);
+        let todo: Vec<(GgmlType, &[u8], usize, usize)> = mats.iter().map(|m| (m.ty, m.data, m.rows, m.cols)).collect();
+        let mut done: Vec<Option<crate::pack::Packed>> = (0..todo.len()).map(|_| None).collect();
+        let dp = Slots(done.as_mut_ptr());
+        let job = |i: usize| {
+            let dp = &dp;
+            let (ty, data, rows, cols) = todo[i];
+            // SAFETY: job `i` alone writes slot `i`; `done` outlives the pool run.
+            unsafe { *dp.0.add(i) = crate::pack::pack(ty, data, rows, cols) };
+        };
+        if pool.threads() > 1 { pool.for_each(todo.len(), &job) } else { (0..todo.len()).for_each(job) }
+        let mut bytes = 0;
+        for (m, slot) in mats.into_iter().zip(done) {
+            if let Some(p) = slot {
+                bytes += p.heap_bytes();
+                m.pack = Some(alloc::sync::Arc::new(p));
+            }
+        }
+        bytes
     }
 
     /// Bytes of weights the model views (what a full residency would cost).
@@ -268,6 +300,37 @@ impl State {
         self.pos = 0;
     }
 }
+
+/// `out[t] = rmsnorm(x[t]) * w` for every row, across the pool.
+fn norm_rows(pool: &dyn Pool, out: &mut [f32], x: &[f32], d: usize, w: &[f32], eps: f32) {
+    let op = P(out.as_mut_ptr());
+    let n = x.len() / d;
+    let f = |t: usize| {
+        let op = &op;
+        // SAFETY: row `t` of `out` belongs to task `t`.
+        let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(t * d), d) };
+        ops::rmsnorm(o, &x[t * d..(t + 1) * d], w, eps);
+    };
+    if pool.threads() > 1 && n > 1 { pool.for_each(n, &f) } else { (0..n).for_each(f) }
+}
+
+/// `x += y`, row by row across the pool.
+fn add_rows(pool: &dyn Pool, x: &mut [f32], y: &[f32], d: usize) {
+    let xp = P(x.as_mut_ptr());
+    let n = y.len() / d;
+    let f = |t: usize| {
+        let xp = &xp;
+        // SAFETY: row `t` of `x` belongs to task `t`.
+        let r = unsafe { core::slice::from_raw_parts_mut(xp.0.add(t * d), d) };
+        for (a, b) in r.iter_mut().zip(&y[t * d..(t + 1) * d]) {
+            *a += b;
+        }
+    };
+    if pool.threads() > 1 && n > 1 { pool.for_each(n, &f) } else { (0..n).for_each(f) }
+}
+
+struct Slots(*mut Option<crate::pack::Packed>);
+unsafe impl Sync for Slots {}
 
 #[derive(Clone, Copy)]
 struct P(*mut f32);
@@ -423,30 +486,43 @@ impl Model<'_> {
         };
         let mut scores = vec![0f32; c.heads * (p0 + n)];
         for (li, l) in self.layers.iter().enumerate() {
-            for t in 0..n {
-                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.attn_norm, c.eps);
-            }
+            norm_rows(pool, &mut xb, &x, d, &l.attn_norm, c.eps);
             set(&mut acts, &xb, d);
             ops::matmat(pool, &l.wq, &mut acts, &mut q, qd);
             ops::matmat(pool, &l.wk, &mut acts, &mut k, kvd);
             ops::matmat(pool, &l.wv, &mut acts, &mut v, kvd);
             let base = li * s.ctx * kvd;
-            for t in 0..n {
-                let (qt, kt, vt) = (&mut q[t * qd..(t + 1) * qd], &mut k[t * kvd..(t + 1) * kvd], &mut v[t * kvd..(t + 1) * kvd]);
-                add_bias(qt, &l.bq);
-                add_bias(kt, &l.bk);
-                add_bias(vt, &l.bv);
-                if let Some(w) = &l.q_norm {
-                    qt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
-                }
-                if let Some(w) = &l.k_norm {
-                    kt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
-                }
-                ops::rope(qt, c.heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
-                ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
-                let at = base + (p0 + t) * kvd;
-                s.kc[at..at + kvd].copy_from_slice(kt);
-                s.vc[at..at + kvd].copy_from_slice(vt);
+            {
+                let (qp, kp, vp) = (P(q.as_mut_ptr()), P(k.as_mut_ptr()), P(v.as_mut_ptr()));
+                let (kcp, vcp) = (P(s.kc.as_mut_ptr()), P(s.vc.as_mut_ptr()));
+                let tok = |t: usize| {
+                    let (qp, kp, vp, kcp, vcp) = (&qp, &kp, &vp, &kcp, &vcp);
+                    // SAFETY: token `t` owns its rows of q, k, v and its KV cache slot.
+                    let (qt, kt, vt) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(qp.0.add(t * qd), qd),
+                            core::slice::from_raw_parts_mut(kp.0.add(t * kvd), kvd),
+                            core::slice::from_raw_parts_mut(vp.0.add(t * kvd), kvd),
+                        )
+                    };
+                    add_bias(qt, &l.bq);
+                    add_bias(kt, &l.bk);
+                    add_bias(vt, &l.bv);
+                    if let Some(w) = &l.q_norm {
+                        qt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                    }
+                    if let Some(w) = &l.k_norm {
+                        kt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
+                    }
+                    ops::rope(qt, c.heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                    ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                    let at = base + (p0 + t) * kvd;
+                    unsafe {
+                        core::slice::from_raw_parts_mut(kcp.0.add(at), kvd).copy_from_slice(kt);
+                        core::slice::from_raw_parts_mut(vcp.0.add(at), kvd).copy_from_slice(vt);
+                    }
+                };
+                if pool.threads() > 1 { pool.for_each(n, &tok) } else { (0..n).for_each(tok) }
             }
             {
                 let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &q);
@@ -459,23 +535,16 @@ impl Model<'_> {
                     // SAFETY: head `h` owns scores[h*width..] and att[t*qd + h*hd..] for every t.
                     let sc = unsafe { core::slice::from_raw_parts_mut(sp.0.add(h * width), width) };
                     let ko = (h / group) * hd;
-                    for t in 0..n {
-                        let pos = p0 + t;
-                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                        let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(t * qd + h * hd), hd) };
-                        ops::attend(qh, &kc[ko..], &vc[ko..], kvd, pos + 1, scale, sc, o);
-                    }
+                    // SAFETY: head `h` alone writes att[t*qd + h*hd .. +hd] for every t,
+                    // all inside att (n*qd floats).
+                    unsafe { ops::attend_many_raw(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, n, p0, hd, scale, sc, op.0.add(h * hd), qd) };
                 };
                 if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
             }
             set(&mut acts_q, &att, qd);
             ops::matmat(pool, &l.wo, &mut acts_q, &mut xb, d);
-            for i in 0..n * d {
-                x[i] += xb[i];
-            }
-            for t in 0..n {
-                ops::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.ffn_norm, c.eps);
-            }
+            add_rows(pool, &mut x, &xb, d);
+            norm_rows(pool, &mut xb, &x, d, &l.ffn_norm, c.eps);
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
                     set(&mut acts, &xb, d);
@@ -495,9 +564,7 @@ impl Model<'_> {
                     }
                     set(&mut acts_ff, &hb, ff);
                     ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
-                    for i in 0..n * d {
-                        x[i] += xb[i];
-                    }
+                    add_rows(pool, &mut x, &xb, d);
                 }
                 Ffn::Moe { .. } => {
                     // Experts differ per token: run the routed FFN token by token.

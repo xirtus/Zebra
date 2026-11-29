@@ -26,8 +26,38 @@ pub unsafe fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> Option<f32> {
         GgmlType::Q4_K => qk45::<1, 1, false>([row], [a])[0][0],
         GgmlType::Q5_K => qk45::<1, 1, true>([row], [a])[0][0],
         GgmlType::Q6_K => q6k::<1, 1>([row], [a])[0][0],
+        GgmlType::TQ2_0 => tq2(row, a),
         _ => return None,
     })
+}
+
+/// TQ2_0 (ternary, two bits): one 64-byte load per block; field `l` of the bytes
+/// lines up with activation elements `32l..` (first 32 bytes) and `128+32l..` (last
+/// 32), so each field is one `vpdpbusd`. The -1 offset comes off via the Q8_K sums.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+unsafe fn tq2(row: &[u8], a: &Act) -> f32 {
+    let m3 = _mm512_set1_epi8(3);
+    let q8 = &a.q8_k;
+    let mut accf = _mm512_setzero_ps();
+    let mut off = 0f32;
+    for (i, b) in row.chunks_exact(66).enumerate() {
+        let qs = _mm512_loadu_si512(b.as_ptr() as *const _);
+        let y = q8.qs.as_ptr().add(i * QK_K);
+        let mut acc = _mm512_setzero_si512();
+        let fields = [qs, _mm512_srli_epi16::<2>(qs), _mm512_srli_epi16::<4>(qs), _mm512_srli_epi16::<6>(qs)];
+        for (l, f) in fields.iter().enumerate() {
+            let w = _mm512_and_si512(*f, m3);
+            let lo = _mm256_loadu_si256(y.add(32 * l) as *const __m256i);
+            let hi = _mm256_loadu_si256(y.add(128 + 32 * l) as *const __m256i);
+            let av = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+            acc = _mm512_dpbusd_epi32(acc, w, av);
+        }
+        let dd = h(b, 64) * q8.d[i];
+        accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(dd), accf);
+        let ysum = _mm512_reduce_add_epi32(_mm512_loadu_si512(q8.sums.as_ptr().add(i * 16) as *const _));
+        off += dd * ysum as f32;
+    }
+    _mm512_reduce_add_ps(accf) - off
 }
 
 /// Two f16 values (`d`, `dmin`) at `p`, converted with F16C.
@@ -245,4 +275,261 @@ pub unsafe fn vec_dot4(ty: GgmlType, row: &[u8], a: [&Act; 4]) -> Option<[f32; 4
         GgmlType::Q6_K => q6k::<1, 4>([row], a)[0],
         _ => return None,
     })
+}
+
+/// Packed Q4_K (see [`crate::pack`]): one panel of sixteen rows against `N` tokens.
+/// Per four weights of sixteen rows: one 64-byte line feeds two `vpdpbusd` per
+/// token with the activation's four bytes broadcast, so the inner loop is nothing
+/// but VNNI. Scales apply per 32-element sub-block in f32, mins against the Q8_K sums.
+///
+/// # Safety
+/// AVX-512 F/BW/VL/VNNI and F16C; `panel` holds `nb` packed blocks and every
+/// activation's Q8_K form covers `nb` blocks.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn q4k_panel<const N: usize>(panel: &[u8], nb: usize, acts: &[&Act; N]) -> [[f32; 16]; N] {
+    use crate::pack::PANEL_BLOCK;
+    debug_assert!(panel.len() >= nb * PANEL_BLOCK);
+    let m4 = _mm512_set1_epi8(0xf);
+    let mut acc = [_mm512_setzero_ps(); N];
+    for i in 0..nb {
+        let b = panel.as_ptr().add(i * PANEL_BLOCK);
+        let d = _mm512_loadu_ps(b.add(2304) as *const f32);
+        let dmin = _mm512_loadu_ps(b.add(2368) as *const f32);
+        let mut bacc = [_mm512_setzero_ps(); N];
+        for s in 0..8 {
+            let u8x16 = |at: usize| _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(b.add(at) as *const __m128i)));
+            let scf = _mm512_mul_ps(d, u8x16(2048 + 16 * s));
+            let mnf = _mm512_mul_ps(dmin, u8x16(2176 + 16 * s));
+            let mut sub = [_mm512_setzero_si512(); N];
+            for c in 0..4 {
+                let w = _mm512_loadu_si512(b.add(s * 256 + c * 64) as *const _);
+                let lo = _mm512_and_si512(w, m4);
+                let hi = _mm512_and_si512(_mm512_srli_epi16(w, 4), m4);
+                for t in 0..N {
+                    let q = acts[t].q8_k.qs.as_ptr().add(i * QK_K + 32 * s) as *const u8;
+                    let a0 = _mm512_set1_epi32((q.add(4 * c) as *const i32).read_unaligned());
+                    let a1 = _mm512_set1_epi32((q.add(4 * (c + 4)) as *const i32).read_unaligned());
+                    sub[t] = _mm512_dpbusd_epi32(sub[t], lo, a0);
+                    sub[t] = _mm512_dpbusd_epi32(sub[t], hi, a1);
+                }
+            }
+            for t in 0..N {
+                let sums = acts[t].q8_k.sums.as_ptr().add(i * 16 + 2 * s);
+                let bs = (*sums + *sums.add(1)) as f32;
+                bacc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sub[t]), scf, bacc[t]);
+                bacc[t] = _mm512_fnmadd_ps(mnf, _mm512_set1_ps(bs), bacc[t]);
+            }
+        }
+        for t in 0..N {
+            acc[t] = _mm512_fmadd_ps(bacc[t], _mm512_set1_ps(*acts[t].q8_k.d.as_ptr().add(i)), acc[t]);
+        }
+    }
+    let mut out = [[0f32; 16]; N];
+    for t in 0..N {
+        _mm512_storeu_ps(out[t].as_mut_ptr(), acc[t]);
+    }
+    out
+}
+
+/// Packed Q6_K: like [`q4k_panel`], with the two high bits merged in from their own
+/// lines and the -32 bias started in the accumulator from the Q8_K 16-element sums.
+///
+/// # Safety
+/// As [`q4k_panel`], with Q6_K panel blocks.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn q6k_panel<const N: usize>(panel: &[u8], nb: usize, acts: &[&Act; N]) -> [[f32; 16]; N] {
+    use crate::pack::Q6_PANEL_BLOCK;
+    debug_assert!(panel.len() >= nb * Q6_PANEL_BLOCK);
+    let m4 = _mm512_set1_epi8(0xf);
+    let m30 = _mm512_set1_epi8(0x30);
+    let mut acc = [_mm512_setzero_ps(); N];
+    for i in 0..nb {
+        let b = panel.as_ptr().add(i * Q6_PANEL_BLOCK);
+        let d = _mm512_loadu_ps(b.add(3328) as *const f32);
+        let mut bacc = [_mm512_setzero_ps(); N];
+        for s in 0..8 {
+            for half in 0..2 {
+                let j = 2 * s + half;
+                let scf = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(b.add(3072 + 16 * j) as *const __m128i))));
+                let mut sub = [_mm512_setzero_si512(); N];
+                for t in 0..N {
+                    sub[t] = _mm512_set1_epi32(-32 * *acts[t].q8_k.sums.as_ptr().add(i * 16 + j));
+                }
+                let hl = _mm512_loadu_si512(b.add(2048 + s * 128 + half * 64) as *const _);
+                for c in 0..4 {
+                    let w = _mm512_loadu_si512(b.add(s * 256 + c * 64) as *const _);
+                    let lo = if half == 0 { _mm512_and_si512(w, m4) } else { _mm512_and_si512(_mm512_srli_epi16(w, 4), m4) };
+                    // Bits 2c..2c+2 of the high line up to bits 4..6.
+                    let hb = match c {
+                        0 => _mm512_slli_epi16(hl, 4),
+                        1 => _mm512_slli_epi16(hl, 2),
+                        2 => hl,
+                        _ => _mm512_srli_epi16(hl, 2),
+                    };
+                    let v = _mm512_or_si512(lo, _mm512_and_si512(hb, m30));
+                    for t in 0..N {
+                        let q = acts[t].q8_k.qs.as_ptr().add(i * QK_K + 16 * j + 4 * c) as *const i32;
+                        sub[t] = _mm512_dpbusd_epi32(sub[t], v, _mm512_set1_epi32(q.read_unaligned()));
+                    }
+                }
+                for t in 0..N {
+                    bacc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sub[t]), scf, bacc[t]);
+                }
+            }
+        }
+        for t in 0..N {
+            acc[t] = _mm512_fmadd_ps(bacc[t], _mm512_set1_ps(*acts[t].q8_k.d.as_ptr().add(i)), acc[t]);
+        }
+    }
+    let mut out = [[0f32; 16]; N];
+    for t in 0..N {
+        _mm512_storeu_ps(out[t].as_mut_ptr(), acc[t]);
+    }
+    out
+}
+
+/// Sixteen `exp` at once (the AVX2 `exp8` constants and clamps).
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+unsafe fn exp16(x: __m512) -> __m512 {
+    let x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(88.7)), _mm512_set1_ps(-87.3));
+    let n = _mm512_roundscale_ps::<0x09>(_mm512_fmadd_ps(x, _mm512_set1_ps(core::f32::consts::LOG2_E), _mm512_set1_ps(0.5)));
+    let r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693_359_4), x);
+    let r = _mm512_fnmadd_ps(n, _mm512_set1_ps(-2.121_944_4e-4), r);
+    let z = _mm512_mul_ps(r, r);
+    let mut p = _mm512_set1_ps(1.987_569_1e-4);
+    for c in [1.398_199_9e-3f32, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(c));
+    }
+    let p = _mm512_add_ps(_mm512_fmadd_ps(p, z, r), _mm512_set1_ps(1.0));
+    let e = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvtps_epi32(n), _mm512_set1_epi32(127)));
+    _mm512_mul_ps(p, _mm512_castsi512_ps(e))
+}
+
+/// Causal attention for up to sixteen consecutive queries of one head (prompt
+/// reading), flash style: queries sit across the lanes, so scores for a key are
+/// plain FMAs with the key broadcast (no horizontal sums), and keys go sixteen at a
+/// time with an online softmax. Query `i` is at position `pos0 + i` and sees keys
+/// `0..=pos0+i`. Query `i`, element `d` at `q[i*qs + d]`; key/value `j` at
+/// `k/v[j*kvs ..]`; output `o[i*os + d]`.
+///
+/// # Safety
+/// AVX-512 F; `1 <= nq <= 16`; every index above is in bounds.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn attend_tile<const HD: usize>(q: *const f32, qs: usize, k: *const f32, v: *const f32, kvs: usize, nq: usize, pos0: usize, scale: f32, o: *mut f32, os: usize) {
+    let lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let live: __mmask16 = if nq >= 16 { 0xffff } else { ((1u32 << nq) - 1) as __mmask16 };
+    let qidx = _mm512_mullo_epi32(lanes, _mm512_set1_epi32(qs as i32));
+    let sc = _mm512_set1_ps(scale);
+    let mut qt = [_mm512_setzero_ps(); HD];
+    for d in 0..HD {
+        let g = _mm512_mask_i32gather_ps::<4>(_mm512_setzero_ps(), live, qidx, q.add(d));
+        qt[d] = _mm512_mul_ps(g, sc);
+    }
+    let qpos = _mm512_add_epi32(_mm512_set1_epi32(pos0 as i32), lanes);
+    let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut ot = [_mm512_setzero_ps(); HD];
+    let mut m = ninf;
+    let mut l = _mm512_setzero_ps();
+    let nk = pos0 + nq;
+    let mut j0 = 0;
+    while j0 < nk {
+        let jn = (nk - j0).min(16);
+        let key = |kk: usize| (j0 + kk).min(nk - 1);
+        let mut s = [ninf; 16];
+        for g in 0..2 {
+            if 8 * g >= jn {
+                break;
+            }
+            let mut acc = [_mm512_setzero_ps(); 8];
+            let rows: [*const f32; 8] = core::array::from_fn(|kk| k.add(key(8 * g + kk) * kvs));
+            for d in 0..HD {
+                let qd = qt[d];
+                for kk in 0..8 {
+                    acc[kk] = _mm512_fmadd_ps(qd, _mm512_set1_ps(*rows[kk].add(d)), acc[kk]);
+                }
+            }
+            s[8 * g..8 * g + 8].copy_from_slice(&acc);
+        }
+        for (kk, sk) in s.iter_mut().enumerate() {
+            let j = j0 + kk;
+            if kk >= jn {
+                *sk = ninf;
+            } else if j > pos0 {
+                let future = _mm512_cmpgt_epi32_mask(_mm512_set1_epi32(j as i32), qpos);
+                *sk = _mm512_mask_mov_ps(*sk, future, ninf);
+            }
+        }
+        let mut mx = m;
+        for sk in &s {
+            mx = _mm512_max_ps(mx, *sk);
+        }
+        let corr = exp16(_mm512_sub_ps(m, mx));
+        m = mx;
+        let mut psum = _mm512_setzero_ps();
+        for (kk, sk) in s.iter_mut().enumerate() {
+            *sk = if kk < jn { exp16(_mm512_sub_ps(*sk, mx)) } else { _mm512_setzero_ps() };
+            // Masked keys: exactly zero, not exp's clamped floor.
+            if j0 + kk > pos0 && kk < jn {
+                let future = _mm512_cmpgt_epi32_mask(_mm512_set1_epi32((j0 + kk) as i32), qpos);
+                *sk = _mm512_maskz_mov_ps(!future, *sk);
+            }
+            psum = _mm512_add_ps(psum, *sk);
+        }
+        l = _mm512_fmadd_ps(l, corr, psum);
+        let vrows: [*const f32; 16] = core::array::from_fn(|kk| v.add(key(kk) * kvs));
+        let mut d0 = 0;
+        while d0 < HD {
+            let mut a: [__m512; 8] = core::array::from_fn(|dd| _mm512_mul_ps(ot[d0 + dd], corr));
+            for kk in 0..jn {
+                let p = s[kk];
+                for dd in 0..8 {
+                    a[dd] = _mm512_fmadd_ps(p, _mm512_set1_ps(*vrows[kk].add(d0 + dd)), a[dd]);
+                }
+            }
+            ot[d0..d0 + 8].copy_from_slice(&a);
+            d0 += 8;
+        }
+        j0 += 16;
+    }
+    let inv = _mm512_div_ps(_mm512_set1_ps(1.0), l);
+    let oidx = _mm512_mullo_epi32(lanes, _mm512_set1_epi32(os as i32));
+    for d in 0..HD {
+        _mm512_mask_i32scatter_ps::<4>(o.add(d), live, oidx, _mm512_mul_ps(ot[d], inv));
+    }
+}
+
+/// `quant::quantize_q8_k` for one 256-element block, same results: the scale comes
+/// from the element of largest magnitude (first one on ties), rounding is half away
+/// from zero, and the 16-element sums are taken from the i32 values.
+///
+/// # Safety
+/// AVX-512 F/BW; `x` has 256 elements, `qs` 256, `sums` 16.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn quantize_q8_k_block(x: &[f32], qs: &mut [i8], sums: &mut [i32]) -> f32 {
+    let p = x.as_ptr();
+    let absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fff_ffff));
+    let mut am = _mm512_setzero_ps();
+    for i in 0..16 {
+        am = _mm512_max_ps(am, _mm512_and_ps(_mm512_loadu_ps(p.add(16 * i)), absmask));
+    }
+    let amax = _mm512_reduce_max_ps(am);
+    if amax == 0.0 {
+        qs[..256].fill(0);
+        sums[..16].fill(0);
+        return 0.0;
+    }
+    let max = *x.iter().find(|v| v.abs() == amax).unwrap_or(&amax);
+    let iscale = -127.0 / max;
+    let is = _mm512_set1_ps(iscale);
+    let half = _mm512_set1_ps(0.5);
+    let sign = _mm512_castsi512_ps(_mm512_set1_epi32(i32::MIN));
+    for i in 0..16 {
+        let v = _mm512_mul_ps(is, _mm512_loadu_ps(p.add(16 * i)));
+        let h = _mm512_or_ps(half, _mm512_and_ps(v, sign));
+        let q = _mm512_min_epi32(_mm512_cvttps_epi32(_mm512_add_ps(v, h)), _mm512_set1_epi32(127));
+        _mm_storeu_si128(qs.as_mut_ptr().add(16 * i) as *mut __m128i, _mm512_cvtepi32_epi8(q));
+        sums[i] = _mm512_reduce_add_epi32(q);
+    }
+    1.0 / iscale
 }

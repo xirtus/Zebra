@@ -24,6 +24,8 @@ fn diff(x: &[f32], y: &[f32]) -> f32 {
 
 #[test]
 fn verify_matches_forward() {
+    // Exact mode: see oracle.rs prefill_matches_forward on Q8 rounding flips.
+    zebra::cpu::set_exact(true);
     for name in ["tiny-llama", "tiny-moe"] {
         let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
         let g = Gguf::parse(&bytes).unwrap();
@@ -49,6 +51,7 @@ fn verify_matches_forward() {
 
 #[test]
 fn greedy_reply_is_unchanged() {
+    zebra::cpu::set_exact(true);
     for name in ["tiny-llama", "tiny-moe"] {
         let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
         let g = Gguf::parse(&bytes).unwrap();

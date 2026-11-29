@@ -25,7 +25,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
     std::process::exit(2)
 }
 
@@ -40,10 +40,27 @@ struct Opts {
     host: String,
     port: u16,
     draft: usize,
+    pack: bool,
+}
+
+/// Worker threads when `-t` is not given. Every matrix product waits for its slowest
+/// thread, so on hybrid chips (Apple M-series) only the performance cores are used:
+/// adding efficiency cores made generation slower, not faster.
+fn default_threads() -> usize {
+    let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output() {
+        if let Some(p) = std::str::from_utf8(&out.stdout).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+            if p > 0 {
+                return p.min(all);
+            }
+        }
+    }
+    all
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -57,6 +74,11 @@ fn opts(args: &[String]) -> Opts {
             "--host" => o.host = v,
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
+            "--no-pack" => {
+                o.pack = false;
+                i += 1;
+                continue;
+            }
             "--scalar" => {
                 o.scalar = true;
                 i += 1;
@@ -104,6 +126,18 @@ fn info(path: &str) {
     }
 }
 
+/// Packs the weights for fast prompt reading unless `--no-pack`.
+fn pack(m: &mut Model<'_>, pool: &Threads, on: bool) {
+    if !on {
+        return;
+    }
+    let t = Instant::now();
+    let bytes = m.pack(pool);
+    if bytes > 0 {
+        eprintln!("[zebra] packed {} MiB for prompt reading in {:.2}s", bytes >> 20, t.elapsed().as_secs_f32());
+    }
+}
+
 fn fail(e: zebra::Error) -> ! {
     eprintln!("zebra: {e}");
     std::process::exit(1)
@@ -114,9 +148,10 @@ fn run(path: &str, o: Opts) {
     let t0 = Instant::now();
     let bytes = load(path);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
-    let m = Model::load(&g).unwrap_or_else(|e| fail(e));
+    let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
+    pack(&mut m, &pool, o.pack);
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
@@ -161,7 +196,7 @@ fn bench(o: Opts) {
     let pool = Threads::new(o.threads);
     let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
     println!("matvec {rows}x{cols}, {} threads, cpu {:?}", pool.threads(), zebra::cpu::features());
-    for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::F16, GgmlType::F32] {
+    for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::TQ2_0, GgmlType::F16, GgmlType::F32] {
         // Deterministic bytes; scale fields set small and finite.
         let rb = ty.row_bytes(cols);
         let mut data = vec![0u8; rb * rows];
@@ -181,12 +216,13 @@ fn bench(o: Opts) {
                     blk[2..4].copy_from_slice(&half);
                 }
                 GgmlType::Q6_K => blk[208..210].copy_from_slice(&half),
+                GgmlType::TQ2_0 => blk[64..66].copy_from_slice(&half),
                 GgmlType::F16 => blk.copy_from_slice(&half),
                 GgmlType::F32 => blk.copy_from_slice(&0.001f32.to_le_bytes()),
                 _ => {}
             }
         }
-        let w = Mat { ty, cols, rows, data: &data };
+        let w = Mat { ty, cols, rows, data: &data, pack: None };
         let mut a = Act::new(cols);
         let mut out = vec![0f32; rows];
         let vnni = zebra::cpu::features().avx512_vnni;
@@ -215,6 +251,32 @@ fn bench(o: Opts) {
         }
         zebra::cpu::force_scalar(false);
         zebra::cpu::no_avx512(false);
+        // Batched (prompt reading): 64 tokens, file layout and packed.
+        if matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) {
+            let n = 64;
+            let mut acts: Vec<Act> = (0..n).map(|_| Act::new(cols)).collect();
+            let mut outs = vec![0f32; n * rows];
+            let packed = Mat { pack: zebra::pack::pack(ty, &data, rows, cols).map(std::sync::Arc::new), ..w.clone() };
+            for (name, m) in [("file", &w), ("packed", &packed)] {
+                if name == "packed" && m.pack.is_none() {
+                    continue;
+                }
+                let mut run = || {
+                    for a in acts.iter_mut() {
+                        a.set(&x);
+                    }
+                    ops::matmat(&pool, m, &mut acts, &mut outs, rows);
+                };
+                run();
+                let reps = 5;
+                let t = Instant::now();
+                for _ in 0..reps {
+                    run();
+                }
+                let dt = t.elapsed().as_secs_f64() / reps as f64;
+                println!("  {:>5} {name:>6} x{n}: {:7.3} ms  {:6.1} GMAC/s", format!("{ty:?}"), dt * 1e3, (rows * cols * n) as f64 / dt / 1e9);
+            }
+        }
     }
 }
 
@@ -222,7 +284,10 @@ fn serve_cmd(path: &str, o: Opts) {
     // The server lives for the whole process, so the model is leaked to 'static.
     let bytes: &'static [u8] = Box::leak(load(path).into_boxed_slice());
     let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
-    let m: &'static Model<'static> = Box::leak(Box::new(Model::load(g).unwrap_or_else(|e| fail(e))));
+    let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
+    let pool = Threads::new(o.threads);
+    pack(&mut model, &pool, o.pack);
+    let m: &'static Model<'static> = Box::leak(Box::new(model));
     let tok: &'static Tokenizer<'static> = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap_or_else(|e| fail(e))));
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let family = zebra::chat::Family::detect(template, &m.cfg.arch);
@@ -230,7 +295,7 @@ fn serve_cmd(path: &str, o: Opts) {
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
         session: std::sync::Mutex::new(zebra::session::Session::new(m, tok, ctx)),
-        pool: Threads::new(o.threads),
+        pool,
         family,
         model_id,
     }));

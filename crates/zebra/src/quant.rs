@@ -33,6 +33,10 @@ pub enum GgmlType {
     Q4_K,
     Q5_K,
     Q6_K,
+    /// Ternary (BitNet b1.58 style): weights in {-1, 0, 1}, five per byte in base 3.
+    TQ1_0,
+    /// Ternary, two bits per weight: decodes faster than TQ1_0.
+    TQ2_0,
 }
 
 impl GgmlType {
@@ -52,6 +56,8 @@ impl GgmlType {
             13 => Q5_K,
             14 => Q6_K,
             30 => BF16,
+            34 => TQ1_0,
+            35 => TQ2_0,
             _ => return None,
         })
     }
@@ -60,7 +66,7 @@ impl GgmlType {
         match self {
             F32 | F16 | BF16 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => QK,
-            Q2_K | Q3_K | Q4_K | Q5_K | Q6_K => QK_K,
+            Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | TQ1_0 | TQ2_0 => QK_K,
         }
     }
     pub fn block_bytes(self) -> usize {
@@ -78,6 +84,8 @@ impl GgmlType {
             Q4_K => 144,
             Q5_K => 176,
             Q6_K => 210,
+            TQ1_0 => 54,
+            TQ2_0 => 66,
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -88,7 +96,7 @@ impl GgmlType {
         use GgmlType::*;
         match self {
             Q4_0 | Q4_1 | Q8_0 => ActKind::Q8_0,
-            Q4_K | Q5_K | Q6_K => ActKind::Q8_K,
+            Q4_K | Q5_K | Q6_K | TQ1_0 | TQ2_0 => ActKind::Q8_K,
             _ => ActKind::F32,
         }
     }
@@ -165,6 +173,18 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             let d = h(b, 0);
             for j in 0..32 {
                 y[j] = b[2 + j] as i8 as f32 * d;
+            }
+        }
+        TQ1_0 => {
+            let d = h(b, 52);
+            for (e, y) in y.iter_mut().enumerate().take(QK_K) {
+                *y = (tq1_trit(b, e) as i32 - 1) as f32 * d;
+            }
+        }
+        TQ2_0 => {
+            let d = h(b, 64);
+            for (e, y) in y.iter_mut().enumerate().take(QK_K) {
+                *y = (tq2_q(b, e) as i32 - 1) as f32 * d;
             }
         }
         Q2_K => {
@@ -310,6 +330,18 @@ pub fn quantize_q8_k(x: &[f32], out: &mut Q8) {
     out.d.clear();
     out.qs.clear();
     out.sums.clear();
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx512 && !crate::cpu::exact() {
+        let nb = x.len() / QK_K;
+        out.qs.resize(nb * QK_K, 0);
+        out.sums.resize(nb * 16, 0);
+        for (i, blk) in x.chunks_exact(QK_K).enumerate() {
+            // SAFETY: AVX-512 checked; each slice is one whole block.
+            let d = unsafe { crate::cpu::avx512::quantize_q8_k_block(blk, &mut out.qs[i * QK_K..(i + 1) * QK_K], &mut out.sums[i * 16..(i + 1) * 16]) };
+            out.d.push(d);
+        }
+        return;
+    }
     for blk in x.chunks_exact(QK_K) {
         let (mut amax, mut max) = (0f32, 0f32);
         for &v in blk {
@@ -429,6 +461,30 @@ pub fn tile_2x4(ty: GgmlType, rows: [&[u8]; 2], a: [&Act; 4]) -> [[f32; 4]; 2] {
     rows.map(|r| vec_dot4(ty, r, a))
 }
 
+/// TQ2_0 element `e` (0..256) as stored, 0..=3 (the weight is this minus one):
+/// bytes `j..j+32` (j = 0, 32) hold elements `4j + 32l + m` in bits `2l`.
+#[inline]
+pub fn tq2_q(b: &[u8], e: usize) -> u8 {
+    let (j, r) = (e / 128 * 32, e % 128);
+    (b[j + r % 32] >> (2 * (r / 32))) & 3
+}
+
+/// TQ1_0 element `e` (0..256) as a trit 0..=2: byte `x` holds five trits as the
+/// fraction x/256 in base 3, so trit `n` is the top digit of `x·3^n`.
+#[inline]
+pub fn tq1_trit(b: &[u8], e: usize) -> u8 {
+    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+    let (byte, n) = if e < 160 {
+        (b[e % 32], e / 32)
+    } else if e < 240 {
+        (b[32 + (e - 160) % 16], (e - 160) / 16)
+    } else {
+        (b[48 + (e - 240) % 4], (e - 240) / 4)
+    };
+    let q = byte.wrapping_mul(POW3[n]);
+    ((q as u16 * 3) >> 8) as u8
+}
+
 /// Scalar dot products: the definition every SIMD path is tested against.
 pub fn vec_dot_ref(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
     use GgmlType::*;
@@ -520,6 +576,23 @@ pub fn vec_dot_ref(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
                     }
                 }
                 acc += q.d[i] * h(b, 208) * sumi as f32;
+            }
+            acc
+        }
+        TQ1_0 | TQ2_0 => {
+            // Σ (q-1)·y = Σ q·y - Σ y, with Σ y from the Q8_K sums.
+            let q = &a.q8_k;
+            let mut acc = 0f32;
+            for (i, b) in row.chunks_exact(bb).enumerate() {
+                let y = &q.qs[i * QK_K..(i + 1) * QK_K];
+                let mut s = 0i32;
+                for (e, &y) in y.iter().enumerate() {
+                    let w = if ty == TQ1_0 { tq1_trit(b, e) } else { tq2_q(b, e) };
+                    s += w as i32 * y as i32;
+                }
+                let ysum: i32 = q.sums[i * 16..(i + 1) * 16].iter().sum();
+                let d = if ty == TQ1_0 { h(b, 52) } else { h(b, 64) };
+                acc += q.d[i] * d * (s - ysum) as f32;
             }
             acc
         }
