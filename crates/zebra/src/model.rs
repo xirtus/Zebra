@@ -329,15 +329,7 @@ impl Model<'_> {
                     let o = unsafe { core::slice::from_raw_parts_mut(out.0.add(h * hd), hd) };
                     let qh = &q[h * hd..(h + 1) * hd];
                     let ko = (h / group) * hd;
-                    for t in 0..=pos {
-                        let k = &kc[t * kvd + ko..t * kvd + ko + hd];
-                        sc[t] = ops::dot(qh, k) * scale;
-                    }
-                    ops::softmax(sc);
-                    o.fill(0.0);
-                    for t in 0..=pos {
-                        ops::axpy(o, sc[t], &vc[t * kvd + ko..t * kvd + ko + hd]);
-                    }
+                    ops::attend(qh, &kc[ko..], &vc[ko..], kvd, pos + 1, scale, sc, o);
                 };
                 if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
             }
@@ -458,16 +450,8 @@ impl Model<'_> {
                     for t in 0..n {
                         let pos = p0 + t;
                         let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                        for j in 0..=pos {
-                            let kk = &kc[j * kvd + ko..j * kvd + ko + hd];
-                            sc[j] = ops::dot(qh, kk) * scale;
-                        }
-                        ops::softmax(&mut sc[..=pos]);
                         let o = unsafe { core::slice::from_raw_parts_mut(op.0.add(t * qd + h * hd), hd) };
-                        o.fill(0.0);
-                        for j in 0..=pos {
-                            ops::axpy(o, sc[j], &vc[j * kvd + ko..j * kvd + ko + hd]);
-                        }
+                        ops::attend(qh, &kc[ko..], &vc[ko..], kvd, pos + 1, scale, sc, o);
                     }
                 };
                 if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }

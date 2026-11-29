@@ -427,6 +427,59 @@ pub mod avx2 {
         }
     }
 
+    /// One attention head over `n` cached keys: `sc[j] = scale·q·k_j`, softmax, then
+    /// `o = Σ sc[j]·v_j`. `k` and `v` start at this head's KV slice; key j is at
+    /// `j * stride`. The head is `8·C` floats wide. Scores come four keys per pass
+    /// (one `q` load serves four keys, one horizontal reduction serves four scores);
+    /// the output stays in registers, eight floats per register, while every value
+    /// row is added in.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn attend<const C: usize>(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+        let (qp, kp, vp) = (q.as_ptr(), k.as_ptr(), v.as_ptr());
+        let mut j = 0;
+        while j + 4 <= n {
+            let mut a = [_mm256_setzero_ps(); 4];
+            for c in 0..C {
+                let qv = _mm256_loadu_ps(qp.add(8 * c));
+                for (r, a) in a.iter_mut().enumerate() {
+                    *a = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kp.add((j + r) * stride + 8 * c)), *a);
+                }
+            }
+            let h01 = _mm256_hadd_ps(a[0], a[1]);
+            let h23 = _mm256_hadd_ps(a[2], a[3]);
+            let h = _mm256_hadd_ps(h01, h23);
+            let s4 = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+            _mm_storeu_ps(sc.as_mut_ptr().add(j), _mm_mul_ps(s4, _mm_set1_ps(scale)));
+            j += 4;
+        }
+        while j < n {
+            let mut a = _mm256_setzero_ps();
+            for c in 0..C {
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(8 * c)), _mm256_loadu_ps(kp.add(j * stride + 8 * c)), a);
+            }
+            sc[j] = hsum(a) * scale;
+            j += 1;
+        }
+        softmax(&mut sc[..n]);
+        // Eight registers of output at a time.
+        let mut c0 = 0;
+        while c0 < C {
+            let w = (C - c0).min(8);
+            let mut acc = [_mm256_setzero_ps(); 8];
+            for j in 0..n {
+                let s = _mm256_set1_ps(*sc.get_unchecked(j));
+                let row = vp.add(j * stride + 8 * c0);
+                for (c, acc) in acc.iter_mut().enumerate().take(w) {
+                    *acc = _mm256_fmadd_ps(s, _mm256_loadu_ps(row.add(8 * c)), *acc);
+                }
+            }
+            for (c, acc) in acc.iter().enumerate().take(w) {
+                _mm256_storeu_ps(o.as_mut_ptr().add(8 * (c0 + c)), *acc);
+            }
+            c0 += w;
+        }
+    }
+
     /// `o += w * v` (attention's weighted sum of values).
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn axpy(o: &mut [f32], w: f32, v: &[f32]) {

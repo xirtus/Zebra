@@ -176,6 +176,33 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// One attention head: `sc[j] = scale·q·k_j` for `n` keys (key j at `k[j*stride..]`),
+/// softmax over them, and `o = Σ sc[j]·v_j`. `sc` keeps the probabilities.
+pub fn attend(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+    let hd = q.len();
+    assert!(n >= 1 && sc.len() >= n && o.len() >= hd);
+    assert!(k.len() >= (n - 1) * stride + hd && v.len() >= (n - 1) * stride + hd);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().avx2_fma && hd % 8 == 0 {
+        // SAFETY: AVX2+FMA checked; the asserts above bound every load and store.
+        unsafe {
+            match hd / 8 {
+                8 => return crate::cpu::avx2::attend::<8>(q, k, v, stride, n, scale, sc, o),
+                16 => return crate::cpu::avx2::attend::<16>(q, k, v, stride, n, scale, sc, o),
+                _ => {}
+            }
+        }
+    }
+    for j in 0..n {
+        sc[j] = dot(q, &k[j * stride..j * stride + hd]) * scale;
+    }
+    softmax(&mut sc[..n]);
+    o[..hd].fill(0.0);
+    for j in 0..n {
+        axpy(&mut o[..hd], sc[j], &v[j * stride..j * stride + hd]);
+    }
+}
+
 /// `o += w * v`.
 #[inline]
 pub fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
