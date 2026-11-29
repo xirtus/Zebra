@@ -23,9 +23,9 @@ fn h(b: &[u8], at: usize) -> f32 {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
 pub unsafe fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> Option<f32> {
     Some(match ty {
-        GgmlType::Q4_K => qk45::<1, false>(row, [a])[0],
-        GgmlType::Q5_K => qk45::<1, true>(row, [a])[0],
-        GgmlType::Q6_K => q6k::<1>(row, [a])[0],
+        GgmlType::Q4_K => qk45::<1, 1, false>([row], [a])[0][0],
+        GgmlType::Q5_K => qk45::<1, 1, true>([row], [a])[0][0],
+        GgmlType::Q6_K => q6k::<1, 1>([row], [a])[0][0],
         _ => return None,
     })
 }
@@ -71,131 +71,178 @@ unsafe fn pick_ctl() -> [__m512i; 4] {
     out
 }
 
-/// Q4_K for `N` activations at once: everything that depends only on the weights
-/// (unpacked values, scales, mins) is done once per block and reused for each token,
-/// which is what makes batched prompt reading cheaper per token than decoding.
+/// Q4_K / Q5_K for `R` rows against `N` activations: everything that depends only on
+/// the weights (unpacked values, scales, mins) is done once per block and reused for
+/// each token, and each activation load is reused for each row. That reuse is what
+/// makes batched prompt reading cheaper per token than decoding.
 ///
 /// Each 32-byte group j holds elements 64j.. (low nibbles) and 64j+32.. (high), so one
 /// 256-bit load broadcast to both halves, shifted by 0 and 4, lines up with one
-/// contiguous 64-byte activation load. `maddubs` makes u8·i8 pairs (at most 15·127·2,
+/// contiguous 64-byte activation load. `maddubs` makes u8·i8 pairs (at most 31·127·2,
 /// no saturation) and `vpdpwssd` applies the 6-bit scale while accumulating. The mins
 /// go against the Q8_K 16-element sums, lane by lane.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
-unsafe fn qk45<const N: usize, const FIVE: bool>(row: &[u8], acts: [&Act; N]) -> [f32; N] {
+unsafe fn qk45<const R: usize, const N: usize, const FIVE: bool>(rows: [&[u8]; R], acts: [&Act; N]) -> [[f32; N]; R] {
     let bb = if FIVE { 176 } else { 144 };
+    let qs_at = if FIVE { 48 } else { 16 };
     let m4 = _mm512_set1_epi8(0xf);
     let one = _mm512_set1_epi8(1);
     let sh = _mm512_set_epi64(4, 4, 4, 4, 0, 0, 0, 0);
     let ctl = pick_ctl();
     // Lane pairs (2j, 2j+1) of the sixteen Q8_K sums share min j.
     let pairs = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-    let mut acc = [_mm512_setzero_ps(); N];
-    let mut macc = [_mm512_setzero_ps(); N];
-    let qs_at = if FIVE { 48 } else { 16 };
-    for i in 0..row.len() / bb {
-        let b = row.as_ptr().add(i * bb);
-        let (sc, mn) = scales_mins(b.add(4));
-        let sc16 = _mm512_broadcast_i32x4(_mm_cvtepu8_epi16(_mm_cvtsi64_si128(sc as i64)));
-        // Mins widened to i32, each repeated for its two 16-element sums.
-        let mn32 = _mm512_permutexvar_epi32(pairs, _mm512_cvtepu8_epi32(_mm_cvtsi64_si128(mn as i64)));
-        let qh = if FIVE { _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(16) as *const __m256i)) } else { _mm512_setzero_si512() };
-        let mut w = [_mm512_setzero_si512(); 4];
-        let mut scl = [_mm512_setzero_si512(); 4];
-        for j in 0..4 {
-            let bits = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(qs_at + 32 * j) as *const __m256i));
-            let mut v = _mm512_and_si512(_mm512_srlv_epi64(bits, sh), m4);
+    let mut acc = [[_mm512_setzero_ps(); N]; R];
+    for i in 0..rows[0].len() / bb {
+        let mut sc16 = [_mm512_setzero_si512(); R];
+        let mut mn32 = [_mm512_setzero_si512(); R];
+        let mut qh = [_mm512_setzero_si512(); R];
+        let mut dd = [(0f32, 0f32); R];
+        for r in 0..R {
+            let b = rows[r].as_ptr().add(i * bb);
+            let (sc, mn) = scales_mins(b.add(4));
+            sc16[r] = _mm512_broadcast_i32x4(_mm_cvtepu8_epi16(_mm_cvtsi64_si128(sc as i64)));
+            // Mins widened to i32, each repeated for its two 16-element sums.
+            mn32[r] = _mm512_permutexvar_epi32(pairs, _mm512_cvtepu8_epi32(_mm_cvtsi64_si128(mn as i64)));
             if FIVE {
-                let c = _mm512_set_epi64(2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64, 2 * j as i64, 2 * j as i64, 2 * j as i64);
-                v = _mm512_or_si512(v, _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh, c), one), 4));
+                qh[r] = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(16) as *const __m256i));
             }
-            w[j] = v;
-            scl[j] = _mm512_shuffle_epi8(sc16, ctl[j]);
+            dd[r] = h2(b);
         }
-        let (d, dmin) = h2(b);
+        let mut sumi = [[_mm512_setzero_si512(); N]; R];
+        for j in 0..4 {
+            let mut w = [_mm512_setzero_si512(); R];
+            let mut scl = [_mm512_setzero_si512(); R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * bb);
+                let bits = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(qs_at + 32 * j) as *const __m256i));
+                let mut v = _mm512_and_si512(_mm512_srlv_epi64(bits, sh), m4);
+                if FIVE {
+                    let c = _mm512_set_epi64(2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64 + 1, 2 * j as i64, 2 * j as i64, 2 * j as i64, 2 * j as i64);
+                    v = _mm512_or_si512(v, _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh[r], c), one), 4));
+                }
+                w[r] = v;
+                scl[r] = _mm512_shuffle_epi8(sc16[r], ctl[j]);
+            }
+            for t in 0..N {
+                let y = _mm512_loadu_si512(acts[t].q8_k.qs.as_ptr().add(i * QK_K + 64 * j) as *const _);
+                for r in 0..R {
+                    sumi[r][t] = _mm512_dpwssd_epi32(sumi[r][t], _mm512_maddubs_epi16(w[r], y), scl[r]);
+                }
+            }
+        }
         for t in 0..N {
             let q = &acts[t].q8_k;
-            let y = q.qs.as_ptr().add(i * QK_K);
-            let mut sumi = _mm512_setzero_si512();
-            for j in 0..4 {
-                let p = _mm512_maddubs_epi16(w[j], _mm512_loadu_si512(y.add(64 * j) as *const _));
-                sumi = _mm512_dpwssd_epi32(sumi, p, scl[j]);
-            }
             let dy = *q.d.get_unchecked(i);
-            acc[t] = _mm512_fmadd_ps(_mm512_set1_ps(dy * d), _mm512_cvtepi32_ps(sumi), acc[t]);
             let bs = _mm512_loadu_si512(q.sums.as_ptr().add(i * 16) as *const _);
-            macc[t] = _mm512_fmadd_ps(_mm512_set1_ps(dy * dmin), _mm512_cvtepi32_ps(_mm512_mullo_epi32(bs, mn32)), macc[t]);
+            for r in 0..R {
+                let (d, dmin) = dd[r];
+                acc[r][t] = _mm512_fmadd_ps(_mm512_set1_ps(dy * d), _mm512_cvtepi32_ps(sumi[r][t]), acc[r][t]);
+                acc[r][t] = _mm512_fnmadd_ps(_mm512_set1_ps(dy * dmin), _mm512_cvtepi32_ps(_mm512_mullo_epi32(bs, mn32[r])), acc[r][t]);
+            }
         }
     }
-    let mut out = [0f32; N];
-    for t in 0..N {
-        out[t] = _mm512_reduce_add_ps(_mm512_sub_ps(acc[t], macc[t]));
+    let mut out = [[0f32; N]; R];
+    for r in 0..R {
+        for t in 0..N {
+            out[r][t] = _mm512_reduce_add_ps(acc[r][t]);
+        }
     }
     out
 }
 
-/// Q6_K for `N` activations: per half n, `ql` is 64 bytes and `qh` 32. Values 0..63
-/// (the -32 comes out through the Q8_K sums); 63·127·2 still fits `maddubs`' i16.
+/// Q6_K for `R` rows against `N` activations: per half n, `ql` is 64 bytes and `qh`
+/// 32. Values 0..63 (the -32 comes out through the Q8_K sums); 63·127·2 still fits
+/// `maddubs`' i16.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
-unsafe fn q6k<const N: usize>(row: &[u8], acts: [&Act; N]) -> [f32; N] {
+unsafe fn q6k<const R: usize, const N: usize>(rows: [&[u8]; R], acts: [&Act; N]) -> [[f32; N]; R] {
     let m4 = _mm512_set1_epi8(0xf);
     let m2 = _mm512_set1_epi8(3);
     let c01 = _mm512_set_epi64(2, 2, 2, 2, 0, 0, 0, 0);
     let c23 = _mm512_set_epi64(6, 6, 6, 6, 4, 4, 4, 4);
     // Four scales, each over 16 values = eight i16 lanes.
     let rep = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
-    let mut acc = [_mm512_setzero_ps(); N];
-    let mut bacc = [_mm512_setzero_ps(); N];
-    for i in 0..row.len() / 210 {
-        let b = row.as_ptr().add(i * 210);
-        let sc = b.add(192);
-        let sc32 = _mm512_cvtepi8_epi32(_mm_loadu_si128(sc as *const __m128i));
-        let mut v = [_mm512_setzero_si512(); 4];
-        let mut s = [_mm512_setzero_si512(); 4];
-        for n in 0..2 {
-            let l = _mm512_loadu_si512(b.add(64 * n) as *const _);
-            let qh = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(128 + 32 * n) as *const __m256i));
-            let h01 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh, c01), m2), 4);
-            let h23 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh, c23), m2), 4);
-            v[2 * n] = _mm512_or_si512(_mm512_and_si512(l, m4), h01);
-            v[2 * n + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(l, 4), m4), h23);
-            s[2 * n] = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(_mm256_set1_epi32((sc.add(8 * n) as *const i32).read_unaligned()), rep));
-            s[2 * n + 1] = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(_mm256_set1_epi32((sc.add(8 * n + 4) as *const i32).read_unaligned()), rep));
+    let mut acc = [[_mm512_setzero_ps(); N]; R];
+    for i in 0..rows[0].len() / 210 {
+        let mut sc32 = [_mm512_setzero_si512(); R];
+        let mut d6 = [0f32; R];
+        for r in 0..R {
+            let b = rows[r].as_ptr().add(i * 210);
+            sc32[r] = _mm512_cvtepi8_epi32(_mm_loadu_si128(b.add(192) as *const __m128i));
+            d6[r] = h(core::slice::from_raw_parts(b, 210), 208);
         }
-        let d6 = h(core::slice::from_raw_parts(b, 210), 208);
+        let mut sumi = [[_mm512_setzero_si512(); N]; R];
+        for k in 0..4 {
+            let (n, hi) = (k / 2, k % 2 == 1);
+            let mut v = [_mm512_setzero_si512(); R];
+            let mut s = [_mm512_setzero_si512(); R];
+            for r in 0..R {
+                let b = rows[r].as_ptr().add(i * 210);
+                let l = _mm512_loadu_si512(b.add(64 * n) as *const _);
+                let qh = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.add(128 + 32 * n) as *const __m256i));
+                let sc = b.add(192 + 8 * n + if hi { 4 } else { 0 });
+                if hi {
+                    let h23 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh, c23), m2), 4);
+                    v[r] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(l, 4), m4), h23);
+                } else {
+                    let h01 = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi64(qh, c01), m2), 4);
+                    v[r] = _mm512_or_si512(_mm512_and_si512(l, m4), h01);
+                }
+                s[r] = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(_mm256_set1_epi32((sc as *const i32).read_unaligned()), rep));
+            }
+            for t in 0..N {
+                let y = _mm512_loadu_si512(acts[t].q8_k.qs.as_ptr().add(i * QK_K + 64 * k) as *const _);
+                for r in 0..R {
+                    sumi[r][t] = _mm512_dpwssd_epi32(sumi[r][t], _mm512_maddubs_epi16(v[r], y), s[r]);
+                }
+            }
+        }
         for t in 0..N {
             let q = &acts[t].q8_k;
-            let y = q.qs.as_ptr().add(i * QK_K);
-            let mut sumi = _mm512_setzero_si512();
-            for k in 0..4 {
-                let p = _mm512_maddubs_epi16(v[k], _mm512_loadu_si512(y.add(64 * k) as *const _));
-                sumi = _mm512_dpwssd_epi32(sumi, p, s[k]);
-            }
-            let d = *q.d.get_unchecked(i) * d6;
-            acc[t] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), acc[t]);
+            let dy = *q.d.get_unchecked(i);
             let bs = _mm512_loadu_si512(q.sums.as_ptr().add(i * 16) as *const _);
-            bacc[t] = _mm512_fmadd_ps(_mm512_set1_ps(32.0 * d), _mm512_cvtepi32_ps(_mm512_mullo_epi32(bs, sc32)), bacc[t]);
+            for r in 0..R {
+                let d = dy * d6[r];
+                acc[r][t] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi[r][t]), acc[r][t]);
+                acc[r][t] = _mm512_fnmadd_ps(_mm512_set1_ps(32.0 * d), _mm512_cvtepi32_ps(_mm512_mullo_epi32(bs, sc32[r])), acc[r][t]);
+            }
         }
     }
-    let mut out = [0f32; N];
-    for t in 0..N {
-        out[t] = _mm512_reduce_add_ps(_mm512_sub_ps(acc[t], bacc[t]));
+    let mut out = [[0f32; N]; R];
+    for r in 0..R {
+        for t in 0..N {
+            out[r][t] = _mm512_reduce_add_ps(acc[r][t]);
+        }
     }
     out
 }
 
-/// Several activations against one row (prompt prefill). `None` when this type has no
+/// Two rows against four activations (prompt prefill). `None` when this type has no
 /// batched path.
+///
+/// # Safety
+/// As [`vec_dot`], for each row and activation; both rows have the same length.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub unsafe fn tile_2x4(ty: GgmlType, rows: [&[u8]; 2], a: [&Act; 4]) -> Option<[[f32; 4]; 2]> {
+    Some(match ty {
+        GgmlType::Q4_K => qk45::<2, 4, false>(rows, a),
+        GgmlType::Q5_K => qk45::<2, 4, true>(rows, a),
+        GgmlType::Q6_K => q6k::<2, 4>(rows, a),
+        _ => return None,
+    })
+}
+
+/// One row against four activations. `None` when this type has no batched path.
 ///
 /// # Safety
 /// As [`vec_dot`], for each activation.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
 pub unsafe fn vec_dot4(ty: GgmlType, row: &[u8], a: [&Act; 4]) -> Option<[f32; 4]> {
     Some(match ty {
-        GgmlType::Q4_K => qk45::<4, false>(row, a),
-        GgmlType::Q5_K => qk45::<4, true>(row, a),
-        GgmlType::Q6_K => q6k::<4>(row, a),
+        GgmlType::Q4_K => qk45::<1, 4, false>([row], a)[0],
+        GgmlType::Q5_K => qk45::<1, 4, true>([row], a)[0],
+        GgmlType::Q6_K => q6k::<1, 4>([row], a)[0],
         _ => return None,
     })
 }

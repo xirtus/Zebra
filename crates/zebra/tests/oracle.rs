@@ -93,6 +93,17 @@ fn dot_products_agree() {
                 a.prepare(t.ty.act());
             }
             let four = quant::vec_dot4(t.ty, row, [&acts[0], &acts[1], &acts[2], &acts[3]]);
+            // Two rows at once (prefill tiles): this row and the next one round.
+            let r2 = (r + 1) % 4;
+            let row2 = &g.data(t)[r2 * rb..(r2 + 1) * rb];
+            let tile = quant::tile_2x4(t.ty, [row, row2], [&acts[0], &acts[1], &acts[2], &acts[3]]);
+            for k in 0..4 {
+                for (dr, rw, rr) in [(0, row, r), (1, row2, r2)] {
+                    let one = quant::vec_dot_ref(t.ty, rw, &acts[k]);
+                    let sc: f32 = deq[rr * 512..(rr + 1) * 512].iter().zip(&xs[k]).map(|(w, x)| (w * x).abs()).sum();
+                    assert!((tile[dr][k] - one).abs() <= 1e-5 * sc.max(1e-6), "{} rows {r},{r2} act {k}: tile {} scalar {one}", t.name, tile[dr][k]);
+                }
+            }
             for k in 0..4 {
                 let one = quant::vec_dot_ref(t.ty, row, &acts[k]);
                 let sc: f32 = deq[r * 512..(r + 1) * 512].iter().zip(&xs[k]).map(|(w, x)| (w * x).abs()).sum();

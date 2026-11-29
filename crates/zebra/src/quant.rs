@@ -416,6 +416,19 @@ pub fn vec_dot4(ty: GgmlType, row: &[u8], a: [&Act; 4]) -> [f32; 4] {
     a.map(|a| vec_dot(ty, row, a))
 }
 
+/// Two weight rows against four activations (prompt prefill): each activation load
+/// serves both rows. Same results as eight [`vec_dot`] calls.
+#[inline]
+pub fn tile_2x4(ty: GgmlType, rows: [&[u8]; 2], a: [&Act; 4]) -> [[f32; 4]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if !cpu::exact() && cpu::features().avx512_vnni && rows[0].len() == rows[1].len() {
+        if let Some(v) = unsafe { cpu::avx512::tile_2x4(ty, rows, a) } {
+            return v;
+        }
+    }
+    rows.map(|r| vec_dot4(ty, r, a))
+}
+
 /// Scalar dot products: the definition every SIMD path is tested against.
 pub fn vec_dot_ref(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
     use GgmlType::*;

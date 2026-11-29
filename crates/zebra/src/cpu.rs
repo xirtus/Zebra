@@ -353,6 +353,80 @@ pub mod avx2 {
         s
     }
 
+    /// Eight `ops::exp` at once (same constants, same clamps).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp8(x: __m256) -> __m256 {
+        let x = _mm256_max_ps(_mm256_min_ps(x, _mm256_set1_ps(88.7)), _mm256_set1_ps(-87.3));
+        let n = _mm256_floor_ps(_mm256_fmadd_ps(x, _mm256_set1_ps(core::f32::consts::LOG2_E), _mm256_set1_ps(0.5)));
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x);
+        let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), r);
+        let z = _mm256_mul_ps(r, r);
+        let mut p = _mm256_set1_ps(1.987_569_1e-4);
+        for c in [1.398_199_9e-3f32, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+        }
+        let p = _mm256_add_ps(_mm256_fmadd_ps(p, z, r), _mm256_set1_ps(1.0));
+        let e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+        _mm256_mul_ps(p, _mm256_castsi256_ps(e))
+    }
+
+    /// `a = silu(a) * b`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_mul(a: &mut [f32], b: &[f32]) {
+        let n = a.len().min(b.len());
+        let one = _mm256_set1_ps(1.0);
+        let mut i = 0;
+        while i + 8 <= n {
+            let p = a.as_mut_ptr().add(i);
+            let x = _mm256_loadu_ps(p);
+            let s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+            _mm256_storeu_ps(p, _mm256_mul_ps(s, _mm256_loadu_ps(b.as_ptr().add(i))));
+            i += 8;
+        }
+        while i < n {
+            a[i] = crate::ops::silu(a[i]) * b[i];
+            i += 1;
+        }
+    }
+
+    /// In-place softmax.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn softmax(x: &mut [f32]) {
+        let n = x.len();
+        let mut max = f32::NEG_INFINITY;
+        for &v in x.iter() {
+            max = max.max(v);
+        }
+        let m = _mm256_set1_ps(max);
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            let p = x.as_mut_ptr().add(i);
+            let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(p), m));
+            _mm256_storeu_ps(p, e);
+            acc = _mm256_add_ps(acc, e);
+            i += 8;
+        }
+        let mut sum = hsum(acc);
+        while i < n {
+            x[i] = crate::ops::exp(x[i] - max);
+            sum += x[i];
+            i += 1;
+        }
+        let inv = _mm256_set1_ps(1.0 / sum);
+        let mut i = 0;
+        while i + 8 <= n {
+            let p = x.as_mut_ptr().add(i);
+            _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), inv));
+            i += 8;
+        }
+        while i < n {
+            x[i] *= 1.0 / sum;
+            i += 1;
+        }
+    }
+
     /// `o += w * v` (attention's weighted sum of values).
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn axpy(o: &mut [f32], w: f32, v: &[f32]) {

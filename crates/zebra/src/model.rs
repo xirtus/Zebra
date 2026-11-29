@@ -375,7 +375,7 @@ impl Model<'_> {
     /// reading each weight once per chunk instead of once per token. Leaves the last
     /// token's logits in `s.logits`; same results as calling `forward` per token.
     pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
-        const BATCH: usize = 32;
+        const BATCH: usize = 64;
         if tokens.is_empty() {
             return &s.logits;
         }
@@ -485,8 +485,17 @@ impl Model<'_> {
                     set(&mut acts, &xb, d);
                     ops::matmat(pool, gate, &mut acts, &mut hb, ff);
                     ops::matmat(pool, up, &mut acts, &mut hb2, ff);
-                    for i in 0..n * ff {
-                        hb[i] = ops::silu(hb[i]) * hb2[i];
+                    {
+                        // Per token, across the pool.
+                        let hp = P(hb.as_mut_ptr());
+                        let h2 = &hb2;
+                        let g = |t: usize| {
+                            let hp = hp;
+                            // SAFETY: task `t` owns hb[t*ff..(t+1)*ff].
+                            let a = unsafe { core::slice::from_raw_parts_mut(hp.0.add(t * ff), ff) };
+                            ops::silu_mul(a, &h2[t * ff..(t + 1) * ff]);
+                        };
+                        if pool.threads() > 1 { pool.for_each(n, &g) } else { (0..n).for_each(g) }
                     }
                     set(&mut acts_ff, &hb, ff);
                     ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
@@ -547,9 +556,7 @@ impl Model<'_> {
     fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize) {
         ops::matvec(pool, gate, &mut s.a_dim, &mut s.hb[..ff]);
         ops::matvec(pool, up, &mut s.a_dim, &mut s.hb2[..ff]);
-        for i in 0..ff {
-            s.hb[i] = ops::silu(s.hb[i]) * s.hb2[i];
-        }
+        ops::silu_mul(&mut s.hb[..ff], &s.hb2[..ff]);
         s.a_ff.set(&s.hb[..ff]);
         ops::matvec(pool, down, &mut s.a_ff, &mut s.xb);
     }
