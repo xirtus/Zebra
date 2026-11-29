@@ -388,6 +388,12 @@ pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> f32 {
             return v;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if f.neon {
+        if let Some(v) = cpu::neon::vec_dot(ty, row, a) {
+            return v;
+        }
+    }
     vec_dot_ref(ty, row, a)
 }
 

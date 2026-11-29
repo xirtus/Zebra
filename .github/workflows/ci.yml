@@ -3,20 +3,35 @@ on:
   push:
     branches: [main]
   pull_request:
+defaults:
+  run:
+    shell: bash
 jobs:
-  build:
-    runs-on: ubuntu-24.04
+  test:
+    # x86_64 Linux and Windows (AVX2 paths), Apple Silicon macOS (NEON paths).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Oracle fixtures (gguf-py + numpy)
-        run: pip install gguf==0.19.0 numpy && python3 scripts/make_fixtures.py
+        run: pip install gguf==0.19.0 numpy && python scripts/make_fixtures.py
       - name: Tests
-        run: ZEBRA_FIXTURES_REQUIRED=1 cargo test --release --locked
+        env:
+          ZEBRA_FIXTURES_REQUIRED: "1"
+        run: cargo test --release --locked
       - name: Bench (informational)
         run: cargo run --release --locked -p zebra-cli -- bench
+
+  sexos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
       - name: no_std build for the SexOS program target
         run: |
           rustup toolchain install nightly --component rust-src --profile minimal

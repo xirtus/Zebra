@@ -82,12 +82,23 @@ fn rand_f32(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Inputs must match exactly. Outputs (`*.out.bin`, f32) may differ in the last bits
+/// on another CPU, where sums vectorise in a different order.
 fn check(name: &str, bytes: Vec<u8>) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/vulkan/fixtures");
     if std::env::var("ZEBRA_BLESS").as_deref() == Ok("1") {
         std::fs::write(dir.join(name), &bytes).unwrap();
     }
-    assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes, "{name} stale: ZEBRA_BLESS=1");
+    let have = std::fs::read(dir.join(name)).unwrap();
+    if !name.ends_with(".out.bin") {
+        assert_eq!(have, bytes, "{name} stale: ZEBRA_BLESS=1");
+        return;
+    }
+    assert_eq!(have.len(), bytes.len(), "{name} length");
+    let f = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+    for (i, (a, b)) in f(&have).iter().zip(f(&bytes)).enumerate() {
+        assert!((a - b).abs() <= 1e-5 * a.abs().max(1e-3), "{name}[{i}]: fixture {a}, computed {b} (ZEBRA_BLESS=1 if intended)");
+    }
 }
 
 fn le(v: &[f32]) -> Vec<u8> {

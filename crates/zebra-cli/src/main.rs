@@ -114,7 +114,8 @@ fn run(path: &str, o: Opts) {
     let mut sampler = if o.temp > 0.0 { Sampler::new(o.temp, o.seed) } else { Sampler::greedy() };
     let mut history = ids.clone();
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(o.prompt.as_bytes());
+    // Echo the prompt as the model sees it as text (control tokens are not printed).
+    let _ = out.write_all(tok.decode(&ids).as_bytes());
     let mut pending: Vec<u8> = Vec::new();
     let t2 = Instant::now();
     let mut made = 0;

@@ -153,7 +153,8 @@ impl<'a> Tokenizer<'a> {
             bos: id("tokenizer.ggml.bos_token_id"),
             eos: id("tokenizer.ggml.eos_token_id"),
             stops,
-            add_bos: key("tokenizer.ggml.add_bos_token").and_then(|v| v.as_bool()).unwrap_or(kind == Kind::Spm),
+            // Llama 3 files often leave the key out, but the model is trained with BOS.
+            add_bos: key("tokenizer.ggml.add_bos_token").and_then(|v| v.as_bool()).unwrap_or(kind == Kind::Spm || pre == Pre::Llama3),
             add_space_prefix: key("tokenizer.ggml.add_space_prefix").and_then(|v| v.as_bool()).unwrap_or(kind == Kind::Spm),
             tokens,
         })

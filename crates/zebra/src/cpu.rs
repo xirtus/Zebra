@@ -14,6 +14,8 @@ pub struct Features {
     pub f16c: bool,
     pub avx512: bool,
     pub avx512_vnni: bool,
+    /// AArch64 Advanced SIMD (always there on AArch64).
+    pub neon: bool,
 }
 
 static CACHE: AtomicU32 = AtomicU32::new(0);
@@ -46,7 +48,7 @@ pub fn features() -> Features {
         c = detect() | 0x8000_0000;
         CACHE.store(c, Ordering::Relaxed);
     }
-    Features { avx2_fma: c & 1 != 0, f16c: c & 2 != 0, avx512: c & 4 != 0, avx512_vnni: c & 8 != 0 }
+    Features { avx2_fma: c & 1 != 0, f16c: c & 2 != 0, avx512: c & 4 != 0, avx512_vnni: c & 8 != 0, neon: c & 16 != 0 }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -86,7 +88,12 @@ fn detect() -> u32 {
     r
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn detect() -> u32 {
+    16
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn detect() -> u32 {
     0
 }
@@ -338,6 +345,172 @@ pub mod avx2 {
             i += 16;
         }
         let mut s = hsum(_mm256_add_ps(a0, a1));
+        while i < n {
+            s += p.add(i).read_unaligned() * x[i];
+            i += 1;
+        }
+        s
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub mod neon {
+    //! NEON dot products (every AArch64 CPU has NEON: Apple Silicon, Snapdragon,
+    //! Ampere, Graviton). i8 products widen to i16 and pair-add to i32.
+    use crate::quant::{scale_min_k4, Act, GgmlType, QK, QK_K};
+    use core::arch::aarch64::*;
+
+    #[inline]
+    fn h(b: &[u8], at: usize) -> f32 {
+        crate::f16::f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+    }
+
+    pub fn vec_dot(ty: GgmlType, row: &[u8], a: &Act) -> Option<f32> {
+        // SAFETY: NEON is part of the AArch64 baseline; loads stay inside the slices.
+        unsafe {
+            Some(match ty {
+                GgmlType::Q8_0 => q8_0(row, a),
+                GgmlType::Q4_0 => q4_0(row, a),
+                GgmlType::Q4_K => q4_k(row, a, false),
+                GgmlType::Q5_K => q4_k(row, a, true),
+                GgmlType::Q6_K => q6_k(row, a),
+                GgmlType::F32 => f32_dot(row, &a.f),
+                _ => return None,
+            })
+        }
+    }
+
+    /// Sixteen i8 x i8 products summed into four i32 lanes.
+    #[inline(always)]
+    unsafe fn dot16(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let p0 = vmull_s8(vget_low_s8(a), vget_low_s8(b));
+        let p1 = vmull_high_s8(a, b);
+        vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1))
+    }
+
+    #[inline(always)]
+    unsafe fn ld(p: *const i8) -> int8x16_t {
+        vld1q_s8(p)
+    }
+
+    unsafe fn q8_0(row: &[u8], a: &Act) -> f32 {
+        let q = &a.q8_0;
+        let mut acc = 0f32;
+        for (i, b) in row.chunks_exact(34).enumerate() {
+            let x = b.as_ptr().add(2) as *const i8;
+            let y = q.qs.as_ptr().add(i * QK);
+            let s = vaddq_s32(dot16(ld(x), ld(y)), dot16(ld(x.add(16)), ld(y.add(16))));
+            acc += h(b, 0) * q.d[i] * vaddvq_s32(s) as f32;
+        }
+        acc
+    }
+
+    unsafe fn q4_0(row: &[u8], a: &Act) -> f32 {
+        let q = &a.q8_0;
+        let m4 = vdupq_n_u8(0xf);
+        let eight = vdupq_n_s8(8);
+        let mut acc = 0f32;
+        for (i, b) in row.chunks_exact(18).enumerate() {
+            let v = vld1q_u8(b.as_ptr().add(2));
+            let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, m4)), eight);
+            let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v, 4)), eight);
+            let y = q.qs.as_ptr().add(i * QK);
+            let s = vaddq_s32(dot16(lo, ld(y)), dot16(hi, ld(y.add(16))));
+            acc += h(b, 0) * q.d[i] * vaddvq_s32(s) as f32;
+        }
+        acc
+    }
+
+    /// Q4_K, and Q5_K when `five` (its extra high bit per quant from `qh`).
+    unsafe fn q4_k(row: &[u8], a: &Act, five: bool) -> f32 {
+        let q = &a.q8_k;
+        let bb = if five { 176 } else { 144 };
+        let m4 = vdupq_n_u8(0xf);
+        let one = vdupq_n_u8(1);
+        let mut total = 0f32;
+        for (i, b) in row.chunks_exact(bb).enumerate() {
+            let sc = &b[4..16];
+            let qs = b.as_ptr().add(if five { 48 } else { 16 });
+            let y = q.qs.as_ptr().add(i * QK_K);
+            let bs = &q.sums[i * 16..i * 16 + 16];
+            let (mut sumi, mut summ) = (0i32, 0i32);
+            for j in 0..4 {
+                let (s1, m1) = scale_min_k4(2 * j, sc);
+                let (s2, m2) = scale_min_k4(2 * j + 1, sc);
+                summ += m1 as i32 * (bs[4 * j] + bs[4 * j + 1]) + m2 as i32 * (bs[4 * j + 2] + bs[4 * j + 3]);
+                let mut d1 = vdupq_n_s32(0);
+                let mut d2 = vdupq_n_s32(0);
+                for half in 0..2 {
+                    let bits = vld1q_u8(qs.add(32 * j + 16 * half));
+                    let mut lo = vandq_u8(bits, m4);
+                    let mut hi = vshrq_n_u8(bits, 4);
+                    if five {
+                        let qh = vld1q_u8(b.as_ptr().add(16 + 16 * half));
+                        let s0 = vdupq_n_s8(-(2 * j as i8));
+                        let s1 = vdupq_n_s8(-(2 * j as i8 + 1));
+                        lo = vorrq_u8(lo, vshlq_n_u8(vandq_u8(vshlq_u8(qh, s0), one), 4));
+                        hi = vorrq_u8(hi, vshlq_n_u8(vandq_u8(vshlq_u8(qh, s1), one), 4));
+                    }
+                    d1 = vaddq_s32(d1, dot16(vreinterpretq_s8_u8(lo), ld(y.add(64 * j + 16 * half))));
+                    d2 = vaddq_s32(d2, dot16(vreinterpretq_s8_u8(hi), ld(y.add(64 * j + 32 + 16 * half))));
+                }
+                sumi += s1 as i32 * vaddvq_s32(d1) + s2 as i32 * vaddvq_s32(d2);
+            }
+            total += q.d[i] * (h(b, 0) * sumi as f32 - h(b, 2) * summ as f32);
+        }
+        total
+    }
+
+    unsafe fn q6_k(row: &[u8], a: &Act) -> f32 {
+        let q = &a.q8_k;
+        let m4 = vdupq_n_u8(0xf);
+        let m3 = vdupq_n_u8(3);
+        let mut total = 0f32;
+        for (i, b) in row.chunks_exact(210).enumerate() {
+            let y = q.qs.as_ptr().add(i * QK_K);
+            let bs = &q.sums[i * 16..i * 16 + 16];
+            let sc = &b[192..208];
+            let mut bias = 0i32;
+            for k in 0..16 {
+                bias += sc[k] as i8 as i32 * bs[k];
+            }
+            let mut sumi = 0i32;
+            for n in 0..2 {
+                for half in 0..2 {
+                    let l1 = vld1q_u8(b.as_ptr().add(64 * n + 16 * half));
+                    let l2 = vld1q_u8(b.as_ptr().add(64 * n + 32 + 16 * half));
+                    let qh = vld1q_u8(b.as_ptr().add(128 + 32 * n + 16 * half));
+                    let hb = |sh: i8| vshlq_n_u8(vandq_u8(vshlq_u8(qh, vdupq_n_s8(-sh)), m3), 4);
+                    let qv = [
+                        vorrq_u8(vandq_u8(l1, m4), hb(0)),
+                        vorrq_u8(vandq_u8(l2, m4), hb(2)),
+                        vorrq_u8(vshrq_n_u8(l1, 4), hb(4)),
+                        vorrq_u8(vshrq_n_u8(l2, 4), hb(6)),
+                    ];
+                    for k in 0..4 {
+                        // Elements 128n + 32k + 16half .. +16 share one scale.
+                        let e = 128 * n + 32 * k + 16 * half;
+                        let d = dot16(vreinterpretq_s8_u8(qv[k]), ld(y.add(e)));
+                        sumi += sc[e / 16] as i8 as i32 * vaddvq_s32(d);
+                    }
+                }
+            }
+            total += q.d[i] * h(b, 208) * (sumi - 32 * bias) as f32;
+        }
+        total
+    }
+
+    unsafe fn f32_dot(row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len().min(row.len() / 4);
+        let p = row.as_ptr() as *const f32;
+        let (mut a0, mut a1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut i = 0;
+        while i + 8 <= n {
+            a0 = vfmaq_f32(a0, vld1q_f32(p.add(i)), vld1q_f32(x.as_ptr().add(i)));
+            a1 = vfmaq_f32(a1, vld1q_f32(p.add(i + 4)), vld1q_f32(x.as_ptr().add(i + 4)));
+            i += 8;
+        }
+        let mut s = vaddvq_f32(vaddq_f32(a0, a1));
         while i < n {
             s += p.add(i).read_unaligned() * x[i];
             i += 1;
