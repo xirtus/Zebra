@@ -61,7 +61,17 @@ fn svl_bytes() -> usize {
 pub(crate) fn detect() -> bool {
     #[cfg(target_os = "macos")]
     let has = sysctl_flag(b"hw.optional.arm.FEAT_SME\0");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "linux", feature = "std"))]
+    let has = {
+        extern "C" {
+            fn getauxval(t: core::ffi::c_ulong) -> core::ffi::c_ulong;
+        }
+        const AT_HWCAP2: core::ffi::c_ulong = 26;
+        const HWCAP2_SME: core::ffi::c_ulong = 1 << 23;
+        // SAFETY: getauxval only reads the process's auxiliary vector.
+        unsafe { getauxval(AT_HWCAP2) & HWCAP2_SME != 0 }
+    };
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "std"))))]
     let has = false;
     has && svl_bytes() == 64
 }
@@ -116,6 +126,10 @@ unsafe fn fmopa_32x32(a: *const f32, b: *const f32, k: usize, c: *mut f32) {
         c2 = inout(reg) c.add(16) => _,
         c3 = inout(reg) c.add(16 * B + 16) => _,
         out("x12") _,
+        // smstart/smstop zero the predicates and FFR; ptrue writes p0.
+        out("p0") _, out("p1") _, out("p2") _, out("p3") _, out("p4") _, out("p5") _, out("p6") _, out("p7") _,
+        out("p8") _, out("p9") _, out("p10") _, out("p11") _, out("p12") _, out("p13") _, out("p14") _, out("p15") _,
+        out("ffr") _,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
         out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
         out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
@@ -130,7 +144,13 @@ unsafe impl Send for Ptr {}
 unsafe impl Sync for Ptr {}
 
 /// `outs[t] = W xs[t]` (as [`crate::ops::matmat`]) on the matrix unit. Uses `acts[t].f`.
+///
+/// Panics unless `crate::cpu::features().sme` (SME with a 512-bit vector length):
+/// elsewhere the instructions would fault or give wrong results. Streaming mode and
+/// ZA are switched on and off around each block, so a caller must not hold live ZA
+/// state (pure Rust never does).
 pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &[Act], outs: &mut [f32], stride: usize) {
+    assert!(crate::cpu::features().sme, "sme::matmat needs SME with SVL 512");
     let (t, k) = (acts.len(), w.cols);
     assert!(stride >= w.rows && outs.len() >= t * stride);
     // Token panels, k-major: panel p holds tokens p*32.. as 32 floats per k.
