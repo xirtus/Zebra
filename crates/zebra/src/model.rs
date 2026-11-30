@@ -367,11 +367,13 @@ impl Model<'_> {
     /// reading each weight once per chunk instead of once per token. Leaves the last
     /// token's logits in `s.logits`; same results as calling `forward` per token.
     pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
-        const BATCH: usize = 64;
+        // The matrix unit dequantises each weight block once per chunk, so it wants
+        // long chunks; the integer tiles stay cache-sized.
+        let batch = if crate::cpu::features().sme && !crate::cpu::exact() { 512 } else { 64 };
         if tokens.is_empty() {
             return &s.logits;
         }
-        for chunk in tokens.chunks(BATCH) {
+        for chunk in tokens.chunks(batch) {
             self.prefill_chunk(pool, s, chunk);
         }
         &s.logits

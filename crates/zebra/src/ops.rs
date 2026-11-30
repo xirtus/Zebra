@@ -74,6 +74,17 @@ fn prefetch_row(w: &Mat<'_>, r: usize) {
             o += 64;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if r < w.rows {
+        let rb = w.row_bytes();
+        let p = w.data.as_ptr().wrapping_add(r * rb);
+        let mut o = 0;
+        while o < rb {
+            // SAFETY: a prefetch is only a hint; the address is inside `w.data`.
+            unsafe { core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p.wrapping_add(o), options(nostack, readonly, preserves_flags)) };
+            o += 64;
+        }
+    }
 }
 
 /// `out = W x`. `a` must hold `x` (`Act::set`); it is prepared here for `W`'s type.
@@ -87,7 +98,26 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     let f = |t: usize| {
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
-        for r in t * CHUNK..end {
+        #[cfg(target_arch = "aarch64")]
+        let start = {
+            // Four rows per pass share each activation load and its block sums.
+            let mut r = t * CHUNK;
+            while r + 4 <= end && !crate::cpu::exact() {
+                let Some([v0, v1, v2, v3]) = crate::cpu::neon::tile::<4, 1>(w.ty, [w.row(r), w.row(r + 1), w.row(r + 2), w.row(r + 3)], [a]) else { break };
+                // SAFETY: each task writes only its own rows, inside `out`.
+                unsafe {
+                    *p.0.add(r) = v0[0];
+                    *p.0.add(r + 1) = v1[0];
+                    *p.0.add(r + 2) = v2[0];
+                    *p.0.add(r + 3) = v3[0];
+                }
+                r += 4;
+            }
+            r
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let start = t * CHUNK;
+        for r in start..end {
             prefetch_row(w, r + 2);
             let v = quant::vec_dot(w.ty, w.row(r), a);
             // SAFETY: each task writes only its own rows, inside `out`.
@@ -109,6 +139,10 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
 pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], stride: usize) {
     for a in acts.iter() {
         assert_eq!(a.f.len(), w.cols, "matmat: activation length");
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !crate::cpu::exact() && crate::cpu::features().sme && acts.len() >= 8 {
+        return crate::cpu::sme::matmat(pool, w, acts, outs, stride);
     }
     // Quantising the activations is per token: spread it over the pool too.
     let kind = w.ty.act();
@@ -189,6 +223,17 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f
             match hd / 8 {
                 8 => return crate::cpu::avx2::attend::<8>(q, k, v, stride, n, scale, sc, o),
                 16 => return crate::cpu::avx2::attend::<16>(q, k, v, stride, n, scale, sc, o),
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if hd % 4 == 0 {
+        // SAFETY: NEON is baseline on AArch64; the asserts above bound every access.
+        unsafe {
+            match hd / 4 {
+                16 => return crate::cpu::neon::attend::<16>(q, k, v, stride, n, scale, sc, o),
+                32 => return crate::cpu::neon::attend::<32>(q, k, v, stride, n, scale, sc, o),
                 _ => {}
             }
         }
