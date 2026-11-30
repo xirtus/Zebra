@@ -193,8 +193,9 @@ impl<'a> Model<'a> {
     }
 
     /// Rearranges the dense matrices for batched reading (prompts, speculative
-    /// checks) where this CPU has a kernel for it. Costs a second copy of those
-    /// weights in memory; returns its size in bytes.
+    /// checks) and for single tokens, where this CPU has a kernel for it. The file
+    /// copy is then unused (see [`Model::packed_file_views`]); returns the packed size
+    /// in bytes.
     pub fn pack(&mut self, pool: &dyn Pool) -> usize {
         let mut mats: Vec<&mut Mat<'a>> = Vec::new();
         for l in self.layers.iter_mut() {
@@ -222,6 +223,33 @@ impl<'a> Model<'a> {
             }
         }
         bytes
+    }
+
+    /// The file bytes of every packed matrix, which nothing reads any more (both one
+    /// token and batches use the packed copy). A host that mapped the file can drop
+    /// these pages so the weights are in memory once. The token embedding is left
+    /// out even when the output layer shares it, since lookups read its rows.
+    pub fn packed_file_views(&self) -> Vec<&'a [u8]> {
+        let mut v = Vec::new();
+        let mut take = |m: &Mat<'a>| {
+            let e = self.embed.data.as_ptr_range();
+            let d = m.data.as_ptr_range();
+            if m.pack.is_some() && (d.end <= e.start || d.start >= e.end) {
+                v.push(m.data);
+            }
+        };
+        for l in &self.layers {
+            for m in [&l.wq, &l.wk, &l.wv, &l.wo] {
+                take(m);
+            }
+            if let Ffn::Dense { gate, up, down } = &l.ffn {
+                for m in [gate, up, down] {
+                    take(m);
+                }
+            }
+        }
+        take(&self.output);
+        v
     }
 
     /// Bytes of weights the model views (what a full residency would cost).

@@ -236,6 +236,14 @@ fn packed_matmat_agrees() {
             }).collect();
             let mut out = vec![0f32; n * rows];
             zebra::ops::matmat(&Serial, &mat, &mut acts, &mut out, rows);
+            if n == 1 {
+                // One token (generation) reads the packed copy too.
+                let mut one = vec![0f32; rows];
+                zebra::ops::matvec(&Serial, &mat, &mut acts[0], &mut one);
+                for r in 0..rows {
+                    assert!((one[r] - out[r]).abs() <= 1e-4 * out[r].abs().max(1.0), "{} matvec row {r}: {} vs matmat {}", t.name, one[r], out[r]);
+                }
+            }
             for k in 0..n {
                 for r in 0..rows {
                     let row = &mat.data[r * t.ty.row_bytes(512)..(r + 1) * t.ty.row_bytes(512)];

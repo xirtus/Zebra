@@ -37,7 +37,9 @@ earlier text (prompt lookup) and checks them all in one pass over the weights.
 The reply is exactly what plain decoding would give; `--draft 0` (or `"draft": 0`
 in the API) turns it off.
 
-On CPUs with AVX-512 VNNI, Q4_K and Q6_K matrices are also kept in a packed
-layout (sixteen rows interleaved for `vpdpbusd`) for reading prompts and checking
-guesses; this costs a second copy of those weights in memory, and `--no-pack`
-turns it off. Plan: [docs/PLAN.md](docs/PLAN.md).
+On CPUs with AVX-512 VNNI, Q4_K and Q6_K matrices are rearranged at load into a
+packed layout (sixteen rows interleaved for `vpdpbusd`) that serves prompts,
+guess checks and single tokens alike. On Linux and macOS the model file is mapped
+rather than read, and the pages of the packed matrices are handed back to the OS,
+so the weights sit in memory once (a 679 MiB model: 709 MiB resident instead of
+1.39 GiB). `--no-pack` turns packing off; `ZEBRA_NO_MMAP=1` reads the file instead. Plan: [docs/PLAN.md](docs/PLAN.md).

@@ -91,6 +91,10 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     a.prepare(w.ty.act());
     let a: &Act = a;
     let p = SendPtr(out.as_mut_ptr());
+    // Packed weights serve one token too, so the file copy need not stay in memory.
+    if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
+        return matvec_packed(pool, pk, a, p);
+    }
     let tasks = w.rows.div_ceil(CHUNK);
     let f = |t: usize| {
         let p = p;
@@ -109,6 +113,39 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     } else {
         pool.for_each(tasks, &f);
     }
+}
+
+fn matvec_packed(pool: &dyn Pool, pk: &crate::pack::Packed, a: &Act, p: SendPtr) {
+    let (panels, nb) = (pk.panels(), pk.blocks());
+    let acts = core::slice::from_ref(a);
+    let f = |pi: usize| {
+        let p = p;
+        if pi + 1 < panels {
+            prefetch_bytes(&pk.panel(pi + 1)[..(nb * pk.block).min(4096)]);
+        }
+        let mut res = [[0f32; 16]; 8];
+        crate::pack::run(pk.ty, pk.panel(pi), nb, acts, &mut res);
+        for (r, &v) in res[0].iter().enumerate().take((pk.rows - pi * 16).min(16)) {
+            // SAFETY: panel `pi` writes only its own rows, inside `out`.
+            unsafe { *p.0.add(pi * 16 + r) = v };
+        }
+    };
+    if panels == 1 || pool.threads() == 1 { (0..panels).for_each(f) } else { pool.for_each(panels, &f) }
+}
+
+#[inline]
+fn prefetch_bytes(b: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut o = 0;
+        while o < b.len() {
+            // SAFETY: a prefetch is only a hint; the address is inside `b`.
+            unsafe { core::arch::x86_64::_mm_prefetch(b.as_ptr().add(o) as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+            o += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = b;
 }
 
 /// `outs[t] = W xs[t]` for a batch of activations (prompt prefill). Each weight row is
