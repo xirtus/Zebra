@@ -26,7 +26,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
     std::process::exit(2)
 }
 
@@ -43,6 +43,7 @@ struct Opts {
     draft: usize,
     pack: bool,
     timeout: u64,
+    keep: usize,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -62,7 +63,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true, timeout: 600 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true, timeout: 600, keep: 64 };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -77,6 +78,7 @@ fn opts(args: &[String]) -> Opts {
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
+            "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--no-pack" => {
                 o.pack = false;
                 i += 1;
@@ -313,7 +315,11 @@ fn serve_cmd(path: &str, o: Opts) {
     let model_id = model_id(path, g.get("general.name").and_then(|v| v.as_str()));
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
-        session: std::sync::Mutex::new(zebra::session::Session::new(m, tok, ctx)),
+        session: std::sync::Mutex::new({
+            let mut s = zebra::session::Session::new(m, tok, ctx);
+            s.keep_min = o.keep;
+            s
+        }),
         pool,
         family,
         model_id,

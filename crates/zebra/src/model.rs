@@ -328,6 +328,62 @@ impl State {
     pub fn reset(&mut self) {
         self.pos = 0;
     }
+
+    /// The keys and values of positions `0..n`, every layer, for [`State::restore`].
+    pub fn save(&self, n: usize) -> Saved {
+        let n = n.min(self.pos).min(self.ctx);
+        let per = self.k.len();
+        let layers = self.kc.len() / (self.ctx * per).max(1);
+        let (mut k, mut v) = (Vec::with_capacity(layers * n * per), Vec::with_capacity(layers * n * per));
+        for l in 0..layers {
+            let base = l * self.ctx * per;
+            k.extend_from_slice(&self.kc[base..base + n * per]);
+            v.extend_from_slice(&self.vc[base..base + n * per]);
+        }
+        Saved { n, per, k, v }
+    }
+
+    /// Puts back what [`State::save`] took: positions `0..saved.n` hold it, and the
+    /// next token goes at `saved.n`.
+    pub fn restore(&mut self, saved: &Saved) {
+        let per = saved.per;
+        let n = saved.n.min(self.ctx);
+        if n == 0 {
+            self.pos = 0;
+            return;
+        }
+        for (l, (k, v)) in saved.k.chunks(saved.n * per).zip(saved.v.chunks(saved.n * per)).enumerate() {
+            let base = l * self.ctx * per;
+            self.kc[base..base + n * per].copy_from_slice(&k[..n * per]);
+            self.vc[base..base + n * per].copy_from_slice(&v[..n * per]);
+        }
+        self.pos = n;
+    }
+}
+
+/// Keys and values of a prompt's start, kept apart from a [`State`] (a shared system
+/// prompt, read once and put back for every request that starts with it).
+pub struct Saved {
+    n: usize,
+    per: usize,
+    k: Vec<u16>,
+    v: Vec<u16>,
+}
+
+impl Saved {
+    /// Positions held.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        (self.k.len() + self.v.len()) * 2
+    }
 }
 
 /// `out[t] = rmsnorm(x[t]) * w` for every row, across the pool.

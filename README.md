@@ -176,6 +176,10 @@ and Zebra can serve those files directly.
   mapping it.
 - A conversation that continues the previous one reuses its cached start, so a long
   system prompt is read once.
+- The start that different conversations share (a client's system prompt and tool
+  list) is also kept apart, so it is read once even when other conversations come in
+  between. `--keep N` sets the shortest shared start worth keeping (default 64 tokens;
+  `0` turns it off). The client must send that start byte for byte the same each time.
 
 Runs Llama 2/3, Mistral, Mixtral, Qwen 2/3 and Qwen3-MoE in F32, F16, BF16, Q4_0,
 Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, TQ1_0 and TQ2_0. Kernels:
