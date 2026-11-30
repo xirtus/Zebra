@@ -288,8 +288,9 @@ pub struct State {
     a_q: Act,
     a_ff: Act,
     /// Keys and values, `[layer][pos][kv_dim]`.
-    kc: Vec<f32>,
-    vc: Vec<f32>,
+    /// Keys and values as halves.
+    kc: Vec<u16>,
+    vc: Vec<u16>,
     pub logits: Vec<f32>,
     /// How often each `[layer][expert]` was picked: the tiering planner's input.
     pub expert_hits: Vec<u32>,
@@ -317,8 +318,8 @@ impl State {
             a_dim: Act::new(c.dim),
             a_q: Act::new(qd),
             a_ff: Act::new(ff),
-            kc: vec![0.0; c.layers * ctx * kvd],
-            vc: vec![0.0; c.layers * ctx * kvd],
+            kc: vec![0; c.layers * ctx * kvd],
+            vc: vec![0; c.layers * ctx * kvd],
             logits: vec![0.0; c.vocab],
             expert_hits: vec![0; c.layers * c.experts],
         }
@@ -365,6 +366,11 @@ struct P(*mut f32);
 unsafe impl Send for P {}
 unsafe impl Sync for P {}
 
+#[derive(Clone, Copy)]
+struct PH(*mut u16);
+unsafe impl Send for PH {}
+unsafe impl Sync for PH {}
+
 fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
     if let Some(b) = b {
         for (v, b) in x.iter_mut().zip(b) {
@@ -405,8 +411,8 @@ impl Model<'_> {
             ops::rope(&mut s.q, c.heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
             ops::rope(&mut s.k, c.kv_heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
             let base = li * s.ctx * kvd;
-            s.kc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.k);
-            s.vc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.v);
+            ops::to_f16(&mut s.kc[base + pos * kvd..base + (pos + 1) * kvd], &s.k);
+            ops::to_f16(&mut s.vc[base + pos * kvd..base + (pos + 1) * kvd], &s.v);
             {
                 let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &s.q);
                 let scores = P(s.scores.as_mut_ptr());
@@ -539,7 +545,7 @@ impl Model<'_> {
             let base = li * s.ctx * kvd;
             {
                 let (qp, kp, vp) = (P(q.as_mut_ptr()), P(k.as_mut_ptr()), P(v.as_mut_ptr()));
-                let (kcp, vcp) = (P(s.kc.as_mut_ptr()), P(s.vc.as_mut_ptr()));
+                let (kcp, vcp) = (PH(s.kc.as_mut_ptr()), PH(s.vc.as_mut_ptr()));
                 let tok = |t: usize| {
                     let (qp, kp, vp, kcp, vcp) = (&qp, &kp, &vp, &kcp, &vcp);
                     // SAFETY: token `t` owns its rows of q, k, v and its KV cache slot.
@@ -563,8 +569,8 @@ impl Model<'_> {
                     ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
                     let at = base + (p0 + t) * kvd;
                     unsafe {
-                        core::slice::from_raw_parts_mut(kcp.0.add(at), kvd).copy_from_slice(kt);
-                        core::slice::from_raw_parts_mut(vcp.0.add(at), kvd).copy_from_slice(vt);
+                        ops::to_f16(core::slice::from_raw_parts_mut(kcp.0.add(at), kvd), kt);
+                        ops::to_f16(core::slice::from_raw_parts_mut(vcp.0.add(at), kvd), vt);
                     }
                 };
                 if pool.threads() > 1 { pool.for_each(n, &tok) } else { (0..n).for_each(tok) }

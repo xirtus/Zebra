@@ -322,7 +322,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// Causal attention for `nq` consecutive queries of one head at positions
 /// `pos0..pos0+nq` (prompt reading): query `i` at `q[i*qs..]`, output at `o[i*os..]`,
 /// keys/values as in [`attend`]. `sc` is scratch for the one-query path.
-pub fn attend_many(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: &mut [f32], os: usize) {
+pub fn attend_many(q: &[f32], qs: usize, k: &[u16], v: &[u16], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: &mut [f32], os: usize) {
     assert!(nq >= 1 && o.len() >= (nq - 1) * os + hd);
     // SAFETY: `o` covers every row written, and is exclusively ours.
     unsafe { attend_many_raw(q, qs, k, v, stride, nq, pos0, hd, scale, sc, o.as_mut_ptr(), os) }
@@ -334,12 +334,12 @@ pub fn attend_many(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq
 /// # Safety
 /// `o.add(i*os + d)` for `i < nq`, `d < hd` must be valid for writes and not be
 /// accessed by anyone else during the call.
-pub unsafe fn attend_many_raw(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: *mut f32, os: usize) {
+pub unsafe fn attend_many_raw(q: &[f32], qs: usize, k: &[u16], v: &[u16], stride: usize, nq: usize, pos0: usize, hd: usize, scale: f32, sc: &mut [f32], o: *mut f32, os: usize) {
     assert!(nq >= 1 && q.len() >= (nq - 1) * qs + hd);
     let nk = pos0 + nq;
     assert!(k.len() >= (nk - 1) * stride + hd && v.len() >= (nk - 1) * stride + hd);
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::features().avx512 && (hd == 64 || hd == 128) {
+    if crate::cpu::features().avx512 && crate::cpu::features().f16c && (hd == 64 || hd == 128) {
         let mut i = 0;
         while i < nq {
             let n = (nq - i).min(16);
@@ -363,14 +363,16 @@ pub unsafe fn attend_many_raw(q: &[f32], qs: usize, k: &[f32], v: &[f32], stride
 }
 
 /// One attention head: `sc[j] = scale·q·k_j` for `n` keys (key j at `k[j*stride..]`),
-/// softmax over them, and `o = Σ sc[j]·v_j`. `sc` keeps the probabilities.
-pub fn attend(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+/// softmax over them, and `o = Σ sc[j]·v_j`. `sc` keeps the probabilities. Keys and
+/// values are halves (the KV cache stores f16: half the memory and half the reading
+/// per token, the same as llama.cpp's default).
+pub fn attend(q: &[f32], k: &[u16], v: &[u16], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
     let hd = q.len();
     assert!(n >= 1 && sc.len() >= n && o.len() >= hd);
     assert!(k.len() >= (n - 1) * stride + hd && v.len() >= (n - 1) * stride + hd);
     #[cfg(target_arch = "x86_64")]
-    if crate::cpu::features().avx2_fma && hd % 8 == 0 {
-        // SAFETY: AVX2+FMA checked; the asserts above bound every load and store.
+    if crate::cpu::features().avx2_fma && crate::cpu::features().f16c && hd % 8 == 0 {
+        // SAFETY: AVX2+FMA+F16C checked; the asserts above bound every load and store.
         unsafe {
             match hd / 8 {
                 8 => return crate::cpu::avx2::attend::<8>(q, k, v, stride, n, scale, sc, o),
@@ -390,13 +392,40 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f
             }
         }
     }
+    let h = crate::f16::f16_to_f32;
     for j in 0..n {
-        sc[j] = dot(q, &k[j * stride..j * stride + hd]) * scale;
+        let kj = &k[j * stride..j * stride + hd];
+        sc[j] = q.iter().zip(kj).map(|(&a, &b)| a * h(b)).sum::<f32>() * scale;
     }
     softmax(&mut sc[..n]);
     o[..hd].fill(0.0);
     for j in 0..n {
-        axpy(&mut o[..hd], sc[j], &v[j * stride..j * stride + hd]);
+        for (o, &b) in o[..hd].iter_mut().zip(&v[j * stride..j * stride + hd]) {
+            *o += sc[j] * h(b);
+        }
+    }
+}
+
+/// `dst = src` as halves, rounded to nearest even (bit-identical on every path).
+pub fn to_f16(dst: &mut [u16], src: &[f32]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::features().f16c {
+        // SAFETY: F16C checked; every access is below `n`.
+        unsafe { i = crate::cpu::avx2::to_f16(dst.as_mut_ptr(), src.as_ptr(), n) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: half conversion is baseline on AArch64; every access is below `n`.
+    unsafe {
+        while i + 4 <= n {
+            crate::cpu::neon::sth(dst.as_mut_ptr().add(i), core::arch::aarch64::vld1q_f32(src.as_ptr().add(i)));
+            i += 4;
+        }
+    }
+    while i < n {
+        dst[i] = crate::f16::f32_to_f16(src[i]);
+        i += 1;
     }
 }
 

@@ -416,7 +416,7 @@ unsafe fn exp16(x: __m512) -> __m512 {
 /// # Safety
 /// AVX-512 F; `1 <= nq <= 16`; every index above is in bounds.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
-pub unsafe fn attend_tile<const HD: usize>(q: *const f32, qs: usize, k: *const f32, v: *const f32, kvs: usize, nq: usize, pos0: usize, scale: f32, o: *mut f32, os: usize) {
+pub unsafe fn attend_tile<const HD: usize>(q: *const f32, qs: usize, k: *const u16, v: *const u16, kvs: usize, nq: usize, pos0: usize, scale: f32, o: *mut f32, os: usize) {
     let lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     let live: __mmask16 = if nq >= 16 { 0xffff } else { ((1u32 << nq) - 1) as __mmask16 };
     let qidx = _mm512_mullo_epi32(lanes, _mm512_set1_epi32(qs as i32));
@@ -432,17 +432,29 @@ pub unsafe fn attend_tile<const HD: usize>(q: *const f32, qs: usize, k: *const f
     let mut m = ninf;
     let mut l = _mm512_setzero_ps();
     let nk = pos0 + nq;
+    // This block's keys and values, widened from the cached halves once.
+    let mut kb = [[0f32; HD]; 16];
+    let mut vb = [[0f32; HD]; 16];
+    let widen = |src: *const u16, dst: &mut [f32; HD]| {
+        for d in (0..HD).step_by(16) {
+            _mm512_storeu_ps(dst.as_mut_ptr().add(d), _mm512_cvtph_ps(_mm256_loadu_si256(src.add(d) as *const __m256i)));
+        }
+    };
     let mut j0 = 0;
     while j0 < nk {
         let jn = (nk - j0).min(16);
         let key = |kk: usize| (j0 + kk).min(nk - 1);
+        for kk in 0..jn {
+            widen(k.add(key(kk) * kvs), &mut kb[kk]);
+            widen(v.add(key(kk) * kvs), &mut vb[kk]);
+        }
         let mut s = [ninf; 16];
         for g in 0..2 {
             if 8 * g >= jn {
                 break;
             }
             let mut acc = [_mm512_setzero_ps(); 8];
-            let rows: [*const f32; 8] = core::array::from_fn(|kk| k.add(key(8 * g + kk) * kvs));
+            let rows: [*const f32; 8] = core::array::from_fn(|kk| kb[(8 * g + kk).min(jn - 1)].as_ptr());
             for d in 0..HD {
                 let qd = qt[d];
                 for kk in 0..8 {
@@ -477,7 +489,7 @@ pub unsafe fn attend_tile<const HD: usize>(q: *const f32, qs: usize, k: *const f
             psum = _mm512_add_ps(psum, *sk);
         }
         l = _mm512_fmadd_ps(l, corr, psum);
-        let vrows: [*const f32; 16] = core::array::from_fn(|kk| v.add(key(kk) * kvs));
+        let vrows: [*const f32; 16] = core::array::from_fn(|kk| vb[kk.min(jn - 1)].as_ptr());
         let mut d0 = 0;
         while d0 < HD {
             let mut a: [__m512; 8] = core::array::from_fn(|dd| _mm512_mul_ps(ot[d0 + dd], corr));
