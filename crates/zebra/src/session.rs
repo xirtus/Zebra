@@ -74,7 +74,14 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// Generates a reply to `prompt` (already templated). `on_text` gets each new
     /// piece of visible text as it is decided; returning `false` cancels.
-    pub fn complete(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool) -> Outcome {
+    pub fn complete(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, on_text: impl FnMut(&str) -> bool) -> Outcome {
+        self.complete_while(pool, prompt, p, on_text, &mut || true)
+    }
+
+    /// Like `complete`, but also asks `alive` between prompt chunks (64 tokens), so a
+    /// long prompt can be given up part way (the reply is then `Cancelled` and empty;
+    /// the part already read stays cached for the next request).
+    pub fn complete_while(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool, alive: &mut dyn FnMut() -> bool) -> Outcome {
         let mut ids = self.tok.encode(prompt, true);
         let ctx = self.state.ctx;
         if ids.len() >= ctx {
@@ -91,8 +98,17 @@ impl<'m, 'a> Session<'m, 'a> {
         same = same.min(ids.len().saturating_sub(1));
         self.history.truncate(same);
         self.state.pos = same;
-        let mut logits = self.model.prefill(pool, &mut self.state, &ids[same..]).to_vec();
-        self.history.extend_from_slice(&ids[same..]);
+        let mut logits = Vec::new();
+        for chunk in ids[same..].chunks(64) {
+            if !alive() {
+                return self.done(String::new(), Finish::Cancelled, prompt_tokens, same, 0, SpecStats::default());
+            }
+            logits = self.model.prefill(pool, &mut self.state, chunk).to_vec();
+            self.history.extend_from_slice(chunk);
+        }
+        if logits.is_empty() {
+            logits = self.model.prefill(pool, &mut self.state, &[]).to_vec();
+        }
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
