@@ -71,7 +71,10 @@ pub fn supported(ty: GgmlType) -> bool {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && crate::cpu::features().dotprod
+        // With SME the matrix unit reads prompts straight from the file layout and
+        // is far faster than these panels, so they are not built there.
+        let f = crate::cpu::features();
+        matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && f.dotprod && !f.sme
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {

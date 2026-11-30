@@ -458,22 +458,29 @@ impl Model<'_> {
     /// reading each weight once per chunk instead of once per token. Leaves the last
     /// token's logits in `s.logits`; same results as calling `forward` per token.
     pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
-        const BATCH: usize = 64;
         if tokens.is_empty() {
             return &s.logits;
         }
-        let last = (tokens.len() - 1) / BATCH;
-        for (i, chunk) in tokens.chunks(BATCH).enumerate() {
+        let batch = Self::batch();
+        let last = (tokens.len() - 1) / batch;
+        for (i, chunk) in tokens.chunks(batch).enumerate() {
             self.prefill_chunk(pool, s, chunk, None, i == last);
         }
         &s.logits
+    }
+
+    /// Prompt tokens read per pass. The matrix unit (SME) dequantises each weight
+    /// block once per chunk, so it wants long chunks; the integer tiles stay
+    /// cache-sized.
+    pub fn batch() -> usize {
+        if crate::cpu::features().sme && !crate::cpu::exact() { 512 } else { 64 }
     }
 
     /// Like `prefill` but leaves `s.logits` alone: for prompt parts whose next-token
     /// guess nobody reads (all but the last), it skips the output layer, which on
     /// small models is a large share of the weights.
     pub fn prefill_part(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
-        for chunk in tokens.chunks(64) {
+        for chunk in tokens.chunks(Self::batch()) {
             self.prefill_chunk(pool, s, chunk, None, false);
         }
     }

@@ -99,8 +99,9 @@ impl<'m, 'a> Session<'m, 'a> {
         self.history.truncate(same);
         self.state.pos = same;
         let rest = &ids[same..];
-        let chunks = rest.len().div_ceil(64);
-        for (i, chunk) in rest.chunks(64).enumerate() {
+        let batch = Model::batch();
+        let chunks = rest.len().div_ceil(batch);
+        for (i, chunk) in rest.chunks(batch).enumerate() {
             if !alive() {
                 return self.done(String::new(), Finish::Cancelled, prompt_tokens, same, 0, SpecStats::default());
             }
