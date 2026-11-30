@@ -128,6 +128,11 @@ impl<'m, 'a> Session<'m, 'a> {
         // time), so text the guesser cannot predict costs almost nothing extra.
         let (mut rest, mut cool) = (0usize, 1usize);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
+            // Asked every step, so a cancel lands even while the emitter holds text back.
+            if !alive() {
+                finish = Finish::Cancelled;
+                break;
+            }
             let next = match pending.take() {
                 Some(t) => t,
                 None => sampler.sample(&logits, &self.history),

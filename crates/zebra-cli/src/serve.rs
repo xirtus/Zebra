@@ -33,18 +33,43 @@ pub struct Server {
     pub served: AtomicUsize,
 }
 
-/// True once the client has closed its end. Looks without blocking or taking data.
-fn gone(s: &TcpStream) -> bool {
-    if s.set_nonblocking(true).is_err() {
-        return true;
+/// Watches whether the client is still there, without blocking or taking data.
+///
+/// A read EOF alone is not proof: a client may half-close (shut down its sending side)
+/// and still wait for the reply. So on EOF we write something harmless — a
+/// `102 Processing` interim response before the reply's headers, an SSE comment after
+/// them — at most once a second; a client that really left answers with a reset, and
+/// the write or the next look fails.
+struct Probe {
+    s: TcpStream,
+    headers_sent: std::cell::Cell<bool>,
+    last_ping: std::cell::Cell<Option<Instant>>,
+}
+
+impl Probe {
+    fn new(s: &TcpStream) -> Option<Probe> {
+        Some(Probe { s: s.try_clone().ok()?, headers_sent: std::cell::Cell::new(false), last_ping: std::cell::Cell::new(None) })
     }
-    let mut b = [0u8; 1];
-    let r = s.peek(&mut b);
-    let _ = s.set_nonblocking(false);
-    match r {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+
+    fn gone(&self) -> bool {
+        if self.s.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut b = [0u8; 1];
+        let r = self.s.peek(&mut b);
+        let _ = self.s.set_nonblocking(false);
+        match r {
+            Ok(0) => {
+                if self.last_ping.get().is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    return false;
+                }
+                self.last_ping.set(Some(Instant::now()));
+                let ping: &[u8] = if self.headers_sent.get() { b": ping\n\n" } else { b"HTTP/1.1 102 Processing\r\n\r\n" };
+                (&self.s).write_all(ping).is_err()
+            }
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+        }
     }
 }
 
@@ -275,13 +300,14 @@ impl Server {
         let (object, chunk_object) = if is_chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
         // Wait our turn, but not for a client that has left or past the time limit.
         let deadline = start + self.timeout;
+        let Some(probe) = Probe::new(stream) else { return };
         let mut session = loop {
             match self.session.try_lock() {
                 Ok(g) => break g,
                 Err(TryLockError::Poisoned(e)) => break e.into_inner(),
                 Err(TryLockError::WouldBlock) => {}
             }
-            if gone(stream) {
+            if probe.gone() {
                 note.status = 499;
                 note.finish = "client left while queued";
                 return;
@@ -296,10 +322,8 @@ impl Server {
         note.queued_ms = start.elapsed().as_millis();
         note.status = 200;
         let why = std::cell::Cell::new("");
-        // A second handle to the socket, so checking it doesn't borrow `stream`.
-        let Ok(probe) = stream.try_clone() else { return };
         let alive = || {
-            if gone(&probe) {
+            if probe.gone() {
                 why.set("client left");
                 false
             } else if Instant::now() >= deadline {
@@ -313,21 +337,22 @@ impl Server {
             note.prompt = o.prompt_tokens;
             note.cached = o.cached_tokens;
             note.made = o.completion_tokens;
-            note.finish = match o.finish {
-                Finish::Cancelled if !why.get().is_empty() => {
-                    if why.get() == "client left" {
+            // A cancel noticed only in the final flush still counts as one.
+            note.finish = match why.get() {
+                "" if o.finish == Finish::Cancelled => "cancelled",
+                "" => finish_str(o.finish, false),
+                w => {
+                    if w == "client left" {
                         note.status = 499;
                     }
-                    why.get()
+                    w
                 }
-                Finish::Cancelled => "cancelled",
-                f => finish_str(f, false),
             };
         };
         if !streaming {
             let o = session.complete_while(&self.pool, &prompt, &p, |_| alive(), &mut || alive());
             record(&o);
-            if o.finish == Finish::Cancelled && why.get() == "client left" {
+            if why.get() == "client left" {
                 return;
             }
             let choice = if is_chat {
@@ -354,6 +379,7 @@ impl Server {
             ]);
             return respond(stream, 200, &out.to_string());
         }
+        probe.headers_sent.set(true);
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         let created = now();
         let model_id = self.model_id.clone();
@@ -426,7 +452,7 @@ impl Server {
             true
         }, &mut || alive());
         record(&o);
-        if o.finish == Finish::Cancelled && why.get() == "client left" {
+        if why.get() == "client left" {
             return;
         }
         let r = chat::parse_reply(&o.text, offered);
