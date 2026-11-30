@@ -7,12 +7,17 @@
 //!                                max_tokens / max_completion_tokens, stop, seed)
 //!   POST /v1/completions        (prompt, same sampling fields)
 //! One model, one generation at a time (requests queue); the KV cache is reused when
-//! a request extends the previous conversation.
+//! a request extends the previous conversation. Every connection has its own thread.
+//! A client that hangs up (while queued, while its prompt is read, or while the reply
+//! is made) is noticed and its work is dropped, so it never holds up the next one;
+//! each request also has a time limit (`--timeout SECS`, default 600). One log line
+//! per request goes to stderr.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zebra::chat::{self, Family, Message};
 use zebra::host::Threads;
 use zebra::json::Json;
@@ -23,6 +28,60 @@ pub struct Server {
     pub pool: Threads,
     pub family: Family,
     pub model_id: String,
+    /// Longest a request may take, queueing included.
+    pub timeout: Duration,
+    pub served: AtomicUsize,
+}
+
+/// Watches whether the client is still there, without blocking or taking data.
+///
+/// A read EOF alone is not proof: a client may half-close (shut down its sending side)
+/// and still wait for the reply. So on EOF we write something harmless — a
+/// `102 Processing` interim response before the reply's headers, an SSE comment after
+/// them — at most once a second; a client that really left answers with a reset, and
+/// the write or the next look fails.
+struct Probe {
+    s: TcpStream,
+    headers_sent: std::cell::Cell<bool>,
+    last_ping: std::cell::Cell<Option<Instant>>,
+}
+
+impl Probe {
+    fn new(s: &TcpStream) -> Option<Probe> {
+        Some(Probe { s: s.try_clone().ok()?, headers_sent: std::cell::Cell::new(false), last_ping: std::cell::Cell::new(None) })
+    }
+
+    fn gone(&self) -> bool {
+        if self.s.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut b = [0u8; 1];
+        let r = self.s.peek(&mut b);
+        let _ = self.s.set_nonblocking(false);
+        match r {
+            Ok(0) => {
+                if self.last_ping.get().is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    return false;
+                }
+                self.last_ping.set(Some(Instant::now()));
+                let ping: &[u8] = if self.headers_sent.get() { b": ping\n\n" } else { b"HTTP/1.1 102 Processing\r\n\r\n" };
+                (&self.s).write_all(ping).is_err()
+            }
+            Ok(_) => false,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+        }
+    }
+}
+
+/// What one request did, for its log line.
+#[derive(Default)]
+struct Note {
+    status: u16,
+    prompt: usize,
+    cached: usize,
+    made: usize,
+    finish: &'static str,
+    queued_ms: u128,
 }
 
 struct Request {
@@ -67,6 +126,7 @@ fn respond(s: &mut TcpStream, code: u16, body: &str) {
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let _ = write!(
@@ -123,7 +183,8 @@ fn params(b: &Json) -> Params {
 
 fn finish_str(f: Finish, tools: bool) -> &'static str {
     match f {
-        Finish::Length => "length",
+        // Cancelled here means the time limit ran out: the reply was cut short.
+        Finish::Length | Finish::Cancelled => "length",
         _ if tools => "tool_calls",
         _ => "stop",
     }
@@ -160,12 +221,25 @@ fn tool_calls_json(calls: &[chat::ToolCall], with_index: bool) -> Json {
 
 impl Server {
     fn handle(&self, mut stream: TcpStream) {
+        let n = self.served.fetch_add(1, Ordering::Relaxed) + 1;
+        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_nodelay(true);
         let Ok(clone) = stream.try_clone() else { return };
         let mut reader = BufReader::new(clone);
-        let Some(req) = read_request(&mut reader) else { return };
-        let path = req.path.split('?').next().unwrap_or("");
-        match (req.method.as_str(), path) {
-            ("OPTIONS", _) => respond(&mut stream, 204, ""),
+        let Some(req) = read_request(&mut reader) else {
+            eprintln!("[zebra] #{n} {peer} unreadable request, closed");
+            return;
+        };
+        let start = Instant::now();
+        let path = req.path.split('?').next().unwrap_or("").to_string();
+        let mut note = Note { status: 200, finish: "", ..Note::default() };
+        match (req.method.as_str(), path.as_str()) {
+            ("OPTIONS", _) => {
+                note.status = 204;
+                respond(&mut stream, 204, "")
+            }
             ("GET", "/health") => respond(&mut stream, 200, "{\"status\":\"ok\"}"),
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let m = Json::obj(vec![
@@ -174,13 +248,34 @@ impl Server {
                 ]);
                 respond(&mut stream, 200, &m.to_string());
             }
-            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true),
-            ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false),
-            _ => error(&mut stream, 404, "no such endpoint"),
+            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true, start, &mut note),
+            ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false, start, &mut note),
+            _ => {
+                note.status = 404;
+                error(&mut stream, 404, "no such endpoint")
+            }
+        }
+        let ms = start.elapsed().as_millis();
+        if note.finish.is_empty() {
+            eprintln!("[zebra] #{n} {peer} {} {path} -> {} in {ms} ms", req.method, note.status);
+        } else {
+            let gen_ms = ms.saturating_sub(note.queued_ms).max(1);
+            eprintln!(
+                "[zebra] #{n} {peer} {} {path} -> {} {}: prompt {} (cached {}), reply {} tokens, queued {} ms, total {ms} ms ({:.1} tok/s)",
+                req.method,
+                note.status,
+                note.finish,
+                note.prompt,
+                note.cached,
+                note.made,
+                note.queued_ms,
+                note.made as f64 * 1000.0 / gen_ms as f64
+            );
         }
     }
 
-    fn chat(&self, stream: &mut TcpStream, body: &[u8], is_chat: bool) {
+    fn chat(&self, stream: &mut TcpStream, body: &[u8], is_chat: bool, start: Instant, note: &mut Note) {
+        note.status = 400;
         let Ok(text) = std::str::from_utf8(body) else { return error(stream, 400, "body is not UTF-8") };
         let b = match Json::parse(text) {
             Ok(b) => b,
@@ -203,9 +298,63 @@ impl Server {
         let streaming = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
         let id = format!("chatcmpl-{}", now());
         let (object, chunk_object) = if is_chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
-        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        // Wait our turn, but not for a client that has left or past the time limit.
+        let deadline = start + self.timeout;
+        let Some(probe) = Probe::new(stream) else { return };
+        let mut session = loop {
+            match self.session.try_lock() {
+                Ok(g) => break g,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if probe.gone() {
+                note.status = 499;
+                note.finish = "client left while queued";
+                return;
+            }
+            if Instant::now() >= deadline {
+                note.status = 503;
+                note.finish = "timed out while queued";
+                return error(stream, 503, "server busy: timed out waiting for the model");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        note.queued_ms = start.elapsed().as_millis();
+        note.status = 200;
+        let why = std::cell::Cell::new("");
+        let alive = || {
+            if probe.gone() {
+                why.set("client left");
+                false
+            } else if Instant::now() >= deadline {
+                why.set("timed out");
+                false
+            } else {
+                true
+            }
+        };
+        let mut record = |o: &zebra::session::Outcome| {
+            note.prompt = o.prompt_tokens;
+            note.cached = o.cached_tokens;
+            note.made = o.completion_tokens;
+            // A cancel noticed only in the final flush still counts as one.
+            note.finish = match why.get() {
+                "" if o.finish == Finish::Cancelled => "cancelled",
+                "" => finish_str(o.finish, false),
+                w => {
+                    if w == "client left" {
+                        note.status = 499;
+                    }
+                    w
+                }
+            };
+        };
         if !streaming {
-            let o = session.complete(&self.pool, &prompt, &p, |_| true);
+            let o = session.complete_while(&self.pool, &prompt, &p, |_| alive(), &mut || alive());
+            record(&o);
+            if why.get() == "client left" {
+                return;
+            }
             let choice = if is_chat {
                 let r = chat::parse_reply(&o.text, !tools.is_empty());
                 let mut msg = vec![("role", Json::s("assistant")), ("content", if r.content.is_empty() && !r.tool_calls.is_empty() { Json::Null } else { Json::s(&r.content) })];
@@ -230,6 +379,7 @@ impl Server {
             ]);
             return respond(stream, 200, &out.to_string());
         }
+        probe.headers_sent.set(true);
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         let created = now();
         let model_id = self.model_id.clone();
@@ -254,7 +404,10 @@ impl Server {
         let mut so_far = String::new();
         let mut streamed = 0usize;
         let mut think = false;
-        let o = session.complete(&self.pool, &prompt, &p, |piece| {
+        let o = session.complete_while(&self.pool, &prompt, &p, |piece| {
+            if !alive() {
+                return false;
+            }
             so_far.push_str(piece);
             let t = so_far.trim_start();
             if offered && (t.is_empty() || t.starts_with('{') || "<tool_call>".starts_with(t) || t.starts_with("<tool_call>")) {
@@ -292,8 +445,16 @@ impl Server {
             if text.is_empty() {
                 return true;
             }
-            stream.write_all(chunk(Json::obj(vec![(key, Json::s(&text))]), None, None).as_bytes()).is_ok()
-        });
+            if stream.write_all(chunk(Json::obj(vec![(key, Json::s(&text))]), None, None).as_bytes()).is_err() {
+                why.set("client left");
+                return false;
+            }
+            true
+        }, &mut || alive());
+        record(&o);
+        if why.get() == "client left" {
+            return;
+        }
         let r = chat::parse_reply(&o.text, offered);
         let has_calls = !r.tool_calls.is_empty();
         if has_calls {

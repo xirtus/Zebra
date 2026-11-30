@@ -25,7 +25,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
     std::process::exit(2)
 }
 
@@ -41,6 +41,7 @@ struct Opts {
     port: u16,
     draft: usize,
     pack: bool,
+    timeout: u64,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -60,7 +61,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true, timeout: 600 };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -74,6 +75,7 @@ fn opts(args: &[String]) -> Opts {
             "--host" => o.host = v,
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
+            "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--no-pack" => {
                 o.pack = false;
                 i += 1;
@@ -298,6 +300,8 @@ fn serve_cmd(path: &str, o: Opts) {
         pool,
         family,
         model_id,
+        timeout: std::time::Duration::from_secs(o.timeout),
+        served: std::sync::atomic::AtomicUsize::new(0),
     }));
     serve::serve(server, &o.host, o.port);
 }
