@@ -23,6 +23,8 @@ pub struct Server {
     pub pool: Threads,
     pub family: Family,
     pub model_id: String,
+    /// Tokens of context (prompt plus answer), reported in /v1/models.
+    pub ctx: usize,
 }
 
 struct Request {
@@ -170,7 +172,7 @@ impl Server {
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let m = Json::obj(vec![
                     ("object", Json::s("list")),
-                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra"))])])),
+                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into())])])),
                 ]);
                 respond(&mut stream, 200, &m.to_string());
             }

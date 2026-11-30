@@ -60,7 +60,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 4096, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -291,15 +291,29 @@ fn serve_cmd(path: &str, o: Opts) {
     let tok: &'static Tokenizer<'static> = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap_or_else(|e| fail(e))));
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let family = zebra::chat::Family::detect(template, &m.cfg.arch);
-    let model_id = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("zebra").to_string();
+    let model_id = model_id(path, g.get("general.name").and_then(|v| v.as_str()));
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
         session: std::sync::Mutex::new(zebra::session::Session::new(m, tok, ctx)),
         pool,
         family,
         model_id,
+        ctx,
     }));
     serve::serve(server, &o.host, o.port);
+}
+
+/// The model's name for clients: the file's name, unless it is only a hash (Ollama
+/// keeps models as `sha256-<hex>` blobs); then the GGUF's own `general.name`.
+fn model_id(path: &str, general_name: Option<&str>) -> String {
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("zebra");
+    let hex = stem.strip_prefix("sha256-").unwrap_or(stem);
+    let hashed = hex.len() >= 32 && hex.chars().all(|c| c.is_ascii_hexdigit());
+    match general_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if hashed => n.to_string(),
+        _ if hashed => "zebra".into(),
+        _ => stem.to_string(),
+    }
 }
 
 /// The whole command line tool: reads `std::env::args()` and runs one command.

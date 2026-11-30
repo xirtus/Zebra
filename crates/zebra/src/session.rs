@@ -77,10 +77,13 @@ impl<'m, 'a> Session<'m, 'a> {
     pub fn complete(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool) -> Outcome {
         let mut ids = self.tok.encode(prompt, true);
         let ctx = self.state.ctx;
-        if ids.len() >= ctx {
-            // Keep the start (system prompt) and the newest end.
-            let keep_tail = ctx / 2;
-            let head = ctx - keep_tail - 1;
+        // Room to answer: what was asked for, at most a quarter of the context.
+        let room = p.max_tokens.clamp(1, (ctx / 4).max(1));
+        if ids.len() + room > ctx {
+            // Keep the start (system prompt) and the newest end, and room to answer.
+            let fit = ctx.saturating_sub(room).max(2);
+            let keep_tail = fit / 2;
+            let head = fit - keep_tail;
             let tail = ids.split_off(ids.len() - keep_tail);
             ids.truncate(head);
             ids.extend(tail);
