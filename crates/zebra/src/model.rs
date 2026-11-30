@@ -462,10 +462,20 @@ impl Model<'_> {
         if tokens.is_empty() {
             return &s.logits;
         }
-        for chunk in tokens.chunks(BATCH) {
-            self.prefill_chunk(pool, s, chunk, None);
+        let last = (tokens.len() - 1) / BATCH;
+        for (i, chunk) in tokens.chunks(BATCH).enumerate() {
+            self.prefill_chunk(pool, s, chunk, None, i == last);
         }
         &s.logits
+    }
+
+    /// Like `prefill` but leaves `s.logits` alone: for prompt parts whose next-token
+    /// guess nobody reads (all but the last), it skips the output layer, which on
+    /// small models is a large share of the weights.
+    pub fn prefill_part(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
+        for chunk in tokens.chunks(64) {
+            self.prefill_chunk(pool, s, chunk, None, false);
+        }
     }
 
     /// Runs `tokens` like `prefill` but returns the logits after every one of them
@@ -473,11 +483,11 @@ impl Model<'_> {
     /// check pass of speculative decoding. The caller rolls back by lowering `s.pos`.
     pub fn verify(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Vec<f32> {
         let mut all = vec![0f32; tokens.len() * self.cfg.vocab];
-        self.prefill_chunk(pool, s, tokens, Some(&mut all));
+        self.prefill_chunk(pool, s, tokens, Some(&mut all), true);
         all
     }
 
-    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>) {
+    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool) {
         let c = &self.cfg;
         let n = tokens.len();
         if n == 1 {
@@ -613,7 +623,7 @@ impl Model<'_> {
             set(&mut acts, &xb, d);
             ops::matmat(pool, &self.output, &mut acts, all, c.vocab);
             s.logits.copy_from_slice(&all[(n - 1) * c.vocab..]);
-        } else {
+        } else if logits {
             let last = &x[(n - 1) * d..n * d];
             ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
             s.a_dim.set(&s.xb);

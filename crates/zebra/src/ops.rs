@@ -256,6 +256,32 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: AVX2+FMA checked; the byte view covers exactly `n` floats of `a`.
         return unsafe { crate::cpu::avx2::f32_dot(core::slice::from_raw_parts(a.as_ptr() as *const u8, n * 4), &b[..n]) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64; loads stay inside both slices.
+    unsafe {
+        use core::arch::aarch64::*;
+        let n = a.len().min(b.len());
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        while i + 16 <= n {
+            for (k, acc) in acc.iter_mut().enumerate() {
+                *acc = vfmaq_f32(*acc, vld1q_f32(pa.add(i + 4 * k)), vld1q_f32(pb.add(i + 4 * k)));
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            acc[0] = vfmaq_f32(acc[0], vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            i += 4;
+        }
+        let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])));
+        while i < n {
+            s += a[i] * b[i];
+            i += 1;
+        }
+        s
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -337,6 +363,24 @@ pub fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
         // SAFETY: AVX2+FMA checked.
         return unsafe { crate::cpu::avx2::axpy(o, w, v) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64; loads and stores stay inside the slices.
+    unsafe {
+        use core::arch::aarch64::*;
+        let n = o.len().min(v.len());
+        let (po, pv) = (o.as_mut_ptr(), v.as_ptr());
+        let wv = vdupq_n_f32(w);
+        let mut i = 0;
+        while i + 4 <= n {
+            vst1q_f32(po.add(i), vfmaq_f32(vld1q_f32(po.add(i)), vld1q_f32(pv.add(i)), wv));
+            i += 4;
+        }
+        while i < n {
+            o[i] += w * v[i];
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (o, v) in o.iter_mut().zip(v) {
         *o += w * v;
     }
@@ -429,7 +473,13 @@ pub fn libm_sqrt(x: f32) -> f32 {
         use core::arch::x86_64::*;
         _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64.
+    unsafe {
+        use core::arch::aarch64::*;
+        vget_lane_f32::<0>(vsqrt_f32(vdup_n_f32(x)))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut g = x;
         for _ in 0..20 {
