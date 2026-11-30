@@ -12,6 +12,7 @@
 //! mapping instead).
 
 mod pull;
+mod blob;
 mod serve;
 
 use std::io::Write;
@@ -93,13 +94,14 @@ fn opts(args: &[String]) -> Opts {
     o
 }
 
-fn load(path: &str) -> Vec<u8> {
+fn load(path: &str) -> blob::Blob {
     let t = Instant::now();
-    let bytes = std::fs::read(path).unwrap_or_else(|e| {
+    let bytes = blob::Blob::open(path).unwrap_or_else(|e| {
         eprintln!("zebra: {path}: {e}");
         std::process::exit(1)
     });
-    eprintln!("[zebra] read {path}: {} MiB in {:.1} s", bytes.len() >> 20, t.elapsed().as_secs_f64());
+    let how = if bytes.mapped() { "mapped" } else { "read" };
+    eprintln!("[zebra] {how} {path}: {} MiB in {:.1} s", bytes.len() >> 20, t.elapsed().as_secs_f64());
     bytes
 }
 
@@ -129,14 +131,15 @@ fn info(path: &str) {
 }
 
 /// Packs the weights for fast prompt reading unless `--no-pack`.
-fn pack(m: &mut Model<'_>, pool: &Threads, on: bool) {
+fn pack(m: &mut Model<'_>, pool: &Threads, on: bool, file: &blob::Blob) {
     if !on {
         return;
     }
     let t = Instant::now();
     let bytes = m.pack(pool);
     if bytes > 0 {
-        eprintln!("[zebra] packed {} MiB for prompt reading in {:.2}s", bytes >> 20, t.elapsed().as_secs_f32());
+        let freed = file.release(&m.packed_file_views());
+        eprintln!("[zebra] packed {} MiB in {:.2}s; {} MiB of the file layout handed back", bytes >> 20, t.elapsed().as_secs_f32(), freed >> 20);
     }
 }
 
@@ -153,7 +156,7 @@ fn run(path: &str, o: Opts) {
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    pack(&mut m, &pool, o.pack);
+    pack(&mut m, &pool, o.pack, &bytes);
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
@@ -253,6 +256,19 @@ fn bench(o: Opts) {
         }
         zebra::cpu::force_scalar(false);
         zebra::cpu::no_avx512(false);
+        if let Some(pk) = zebra::pack::pack(ty, &data, rows, cols) {
+            let m = Mat { pack: Some(std::sync::Arc::new(pk)), ..w.clone() };
+            a.set(&x);
+            ops::matvec(&pool, &m, &mut a, &mut out);
+            let reps = 20;
+            let t = Instant::now();
+            for _ in 0..reps {
+                a.set(&x);
+                ops::matvec(&pool, &m, &mut a, &mut out);
+            }
+            let dt = t.elapsed().as_secs_f64() / reps as f64;
+            println!("  {:>5} packed: {:7.3} ms  {:6.1} GB/s of weights", format!("{ty:?}"), dt * 1e3, data.len() as f64 / dt / 1e9);
+        }
         // Batched (prompt reading): 64 tokens, file layout and packed.
         if matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) {
             let n = 64;
@@ -284,11 +300,12 @@ fn bench(o: Opts) {
 
 fn serve_cmd(path: &str, o: Opts) {
     // The server lives for the whole process, so the model is leaked to 'static.
-    let bytes: &'static [u8] = Box::leak(load(path).into_boxed_slice());
+    let file: &'static blob::Blob = Box::leak(Box::new(load(path)));
+    let bytes: &'static [u8] = file;
     let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
     let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    pack(&mut model, &pool, o.pack);
+    pack(&mut model, &pool, o.pack, file);
     let m: &'static Model<'static> = Box::leak(Box::new(model));
     let tok: &'static Tokenizer<'static> = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap_or_else(|e| fail(e))));
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());

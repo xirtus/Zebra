@@ -98,17 +98,22 @@ impl<'m, 'a> Session<'m, 'a> {
         same = same.min(ids.len().saturating_sub(1));
         self.history.truncate(same);
         self.state.pos = same;
-        let mut logits = Vec::new();
-        for chunk in ids[same..].chunks(64) {
+        let rest = &ids[same..];
+        let batch = Model::batch();
+        let chunks = rest.len().div_ceil(batch);
+        for (i, chunk) in rest.chunks(batch).enumerate() {
             if !alive() {
                 return self.done(String::new(), Finish::Cancelled, prompt_tokens, same, 0, SpecStats::default());
             }
-            logits = self.model.prefill(pool, &mut self.state, chunk).to_vec();
+            // Only the last chunk's logits are read.
+            if i + 1 < chunks {
+                self.model.prefill_part(pool, &mut self.state, chunk);
+            } else {
+                self.model.prefill(pool, &mut self.state, chunk);
+            }
             self.history.extend_from_slice(chunk);
         }
-        if logits.is_empty() {
-            logits = self.model.prefill(pool, &mut self.state, &[]).to_vec();
-        }
+        let mut logits = self.state.logits.to_vec();
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;

@@ -82,6 +82,17 @@ fn prefetch_row(w: &Mat<'_>, r: usize) {
             o += 64;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if r < w.rows {
+        let rb = w.row_bytes();
+        let p = w.data.as_ptr().wrapping_add(r * rb);
+        let mut o = 0;
+        while o < rb {
+            // SAFETY: a prefetch is only a hint; the address is inside `w.data`.
+            unsafe { core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p.wrapping_add(o), options(nostack, readonly, preserves_flags)) };
+            o += 64;
+        }
+    }
 }
 
 /// `out = W x`. `a` must hold `x` (`Act::set`); it is prepared here for `W`'s type.
@@ -91,11 +102,35 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     a.prepare(w.ty.act());
     let a: &Act = a;
     let p = SendPtr(out.as_mut_ptr());
+    // Packed weights serve one token too, so the file copy need not stay in memory.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
+        return matvec_packed(pool, pk, a, p);
+    }
     let tasks = w.rows.div_ceil(CHUNK);
     let f = |t: usize| {
         let p = p;
         let end = ((t + 1) * CHUNK).min(w.rows);
-        for r in t * CHUNK..end {
+        #[cfg(target_arch = "aarch64")]
+        let start = {
+            // Four rows per pass share each activation load and its block sums.
+            let mut r = t * CHUNK;
+            while r + 4 <= end && !crate::cpu::exact() {
+                let Some([v0, v1, v2, v3]) = crate::cpu::neon::tile::<4, 1>(w.ty, [w.row(r), w.row(r + 1), w.row(r + 2), w.row(r + 3)], [a]) else { break };
+                // SAFETY: each task writes only its own rows, inside `out`.
+                unsafe {
+                    *p.0.add(r) = v0[0];
+                    *p.0.add(r + 1) = v1[0];
+                    *p.0.add(r + 2) = v2[0];
+                    *p.0.add(r + 3) = v3[0];
+                }
+                r += 4;
+            }
+            r
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let start = t * CHUNK;
+        for r in start..end {
             prefetch_row(w, r + 2);
             let v = quant::vec_dot(w.ty, w.row(r), a);
             // SAFETY: each task writes only its own rows, inside `out`.
@@ -111,12 +146,51 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn matvec_packed(pool: &dyn Pool, pk: &crate::pack::Packed, a: &Act, p: SendPtr) {
+    let (panels, nb) = (pk.panels(), pk.blocks());
+    let acts = core::slice::from_ref(a);
+    let f = |pi: usize| {
+        let p = p;
+        if pi + 1 < panels {
+            prefetch_bytes(&pk.panel(pi + 1)[..(nb * pk.block).min(4096)]);
+        }
+        let mut res = [[0f32; 16]; 8];
+        crate::pack::run(pk.ty, pk.panel(pi), nb, acts, &mut res);
+        for (r, &v) in res[0].iter().enumerate().take((pk.rows - pi * 16).min(16)) {
+            // SAFETY: panel `pi` writes only its own rows, inside `out`.
+            unsafe { *p.0.add(pi * 16 + r) = v };
+        }
+    };
+    if panels == 1 || pool.threads() == 1 { (0..panels).for_each(f) } else { pool.for_each(panels, &f) }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn prefetch_bytes(b: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut o = 0;
+        while o < b.len() {
+            // SAFETY: a prefetch is only a hint; the address is inside `b`.
+            unsafe { core::arch::x86_64::_mm_prefetch(b.as_ptr().add(o) as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+            o += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = b;
+}
+
 /// `outs[t] = W xs[t]` for a batch of activations (prompt prefill). Each weight row is
 /// read once and used for every token while it is still in cache. `outs` is
 /// `acts.len()` rows of `stride` floats.
 pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], stride: usize) {
     for a in acts.iter() {
         assert_eq!(a.f.len(), w.cols, "matmat: activation length");
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !crate::cpu::exact() && crate::cpu::features().sme && acts.len() >= 8 {
+        return crate::cpu::sme::matmat(pool, w, acts, outs, stride);
     }
     // Quantising the activations is per token: spread it over the pool too.
     let kind = w.ty.act();
@@ -133,7 +207,7 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     }
     assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
     let acts: &[Act] = acts;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     // Exact mode wants dequantised weights against f32 activations: file layout only.
     if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
         return matmat_packed(pool, pk, acts, outs, stride);
@@ -178,7 +252,7 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
 }
 
 /// `matmat` on packed weights: sixteen rows by up to eight tokens per kernel call.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn matmat_packed(pool: &dyn Pool, pk: &crate::pack::Packed, acts: &[Act], outs: &mut [f32], stride: usize) {
     let (panels, nb) = (pk.panels(), pk.blocks());
     let p = SendPtr(outs.as_mut_ptr());
@@ -216,6 +290,32 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: AVX2+FMA checked; the byte view covers exactly `n` floats of `a`.
         return unsafe { crate::cpu::avx2::f32_dot(core::slice::from_raw_parts(a.as_ptr() as *const u8, n * 4), &b[..n]) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64; loads stay inside both slices.
+    unsafe {
+        use core::arch::aarch64::*;
+        let n = a.len().min(b.len());
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        let mut acc = [vdupq_n_f32(0.0); 4];
+        let mut i = 0;
+        while i + 16 <= n {
+            for (k, acc) in acc.iter_mut().enumerate() {
+                *acc = vfmaq_f32(*acc, vld1q_f32(pa.add(i + 4 * k)), vld1q_f32(pb.add(i + 4 * k)));
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            acc[0] = vfmaq_f32(acc[0], vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            i += 4;
+        }
+        let mut s = vaddvq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])));
+        while i < n {
+            s += a[i] * b[i];
+            i += 1;
+        }
+        s
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -279,6 +379,17 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if hd % 4 == 0 {
+        // SAFETY: NEON is baseline on AArch64; the asserts above bound every access.
+        unsafe {
+            match hd / 4 {
+                16 => return crate::cpu::neon::attend::<16>(q, k, v, stride, n, scale, sc, o),
+                32 => return crate::cpu::neon::attend::<32>(q, k, v, stride, n, scale, sc, o),
+                _ => {}
+            }
+        }
+    }
     for j in 0..n {
         sc[j] = dot(q, &k[j * stride..j * stride + hd]) * scale;
     }
@@ -297,6 +408,24 @@ pub fn axpy(o: &mut [f32], w: f32, v: &[f32]) {
         // SAFETY: AVX2+FMA checked.
         return unsafe { crate::cpu::avx2::axpy(o, w, v) };
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64; loads and stores stay inside the slices.
+    unsafe {
+        use core::arch::aarch64::*;
+        let n = o.len().min(v.len());
+        let (po, pv) = (o.as_mut_ptr(), v.as_ptr());
+        let wv = vdupq_n_f32(w);
+        let mut i = 0;
+        while i + 4 <= n {
+            vst1q_f32(po.add(i), vfmaq_f32(vld1q_f32(po.add(i)), vld1q_f32(pv.add(i)), wv));
+            i += 4;
+        }
+        while i < n {
+            o[i] += w * v[i];
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (o, v) in o.iter_mut().zip(v) {
         *o += w * v;
     }
@@ -389,7 +518,13 @@ pub fn libm_sqrt(x: f32) -> f32 {
         use core::arch::x86_64::*;
         _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on AArch64.
+    unsafe {
+        use core::arch::aarch64::*;
+        vget_lane_f32::<0>(vsqrt_f32(vdup_n_f32(x)))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut g = x;
         for _ in 0..20 {
