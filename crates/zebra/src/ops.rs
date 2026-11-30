@@ -92,6 +92,7 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     let a: &Act = a;
     let p = SendPtr(out.as_mut_ptr());
     // Packed weights serve one token too, so the file copy need not stay in memory.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
         return matvec_packed(pool, pk, a, p);
     }
@@ -115,6 +116,7 @@ pub fn matvec(pool: &dyn Pool, w: &Mat<'_>, a: &mut Act, out: &mut [f32]) {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn matvec_packed(pool: &dyn Pool, pk: &crate::pack::Packed, a: &Act, p: SendPtr) {
     let (panels, nb) = (pk.panels(), pk.blocks());
     let acts = core::slice::from_ref(a);
@@ -133,6 +135,7 @@ fn matvec_packed(pool: &dyn Pool, pk: &crate::pack::Packed, a: &Act, p: SendPtr)
     if panels == 1 || pool.threads() == 1 { (0..panels).for_each(f) } else { pool.for_each(panels, &f) }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn prefetch_bytes(b: &[u8]) {
     #[cfg(target_arch = "x86_64")]
@@ -170,7 +173,7 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
     }
     assert!(stride >= w.rows && outs.len() >= acts.len() * stride);
     let acts: &[Act] = acts;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     // Exact mode wants dequantised weights against f32 activations: file layout only.
     if let Some(pk) = w.pack.as_ref().filter(|_| !crate::cpu::exact()) {
         return matmat_packed(pool, pk, acts, outs, stride);
@@ -215,7 +218,7 @@ pub fn matmat(pool: &dyn Pool, w: &Mat<'_>, acts: &mut [Act], outs: &mut [f32], 
 }
 
 /// `matmat` on packed weights: sixteen rows by up to eight tokens per kernel call.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn matmat_packed(pool: &dyn Pool, pk: &crate::pack::Packed, acts: &[Act], outs: &mut [f32], stride: usize) {
     let (panels, nb) = (pk.panels(), pk.blocks());
     let p = SendPtr(outs.as_mut_ptr());

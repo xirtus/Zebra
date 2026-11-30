@@ -118,6 +118,10 @@ fn detect() -> u32 {
 #[path = "cpu_avx512.rs"]
 pub mod avx512;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "cpu_neon_panel.rs"]
+pub mod neon_panel;
+
 #[cfg(target_arch = "x86_64")]
 pub mod avx2 {
     //! AVX2 + FMA dot products for the formats real models are mostly made of.
