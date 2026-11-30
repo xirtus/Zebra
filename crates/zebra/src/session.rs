@@ -74,7 +74,14 @@ impl<'m, 'a> Session<'m, 'a> {
 
     /// Generates a reply to `prompt` (already templated). `on_text` gets each new
     /// piece of visible text as it is decided; returning `false` cancels.
-    pub fn complete(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool) -> Outcome {
+    pub fn complete(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, on_text: impl FnMut(&str) -> bool) -> Outcome {
+        self.complete_while(pool, prompt, p, on_text, &mut || true)
+    }
+
+    /// Like `complete`, but also asks `alive` between prompt chunks (64 tokens), so a
+    /// long prompt can be given up part way (the reply is then `Cancelled` and empty;
+    /// the part already read stays cached for the next request).
+    pub fn complete_while(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool, alive: &mut dyn FnMut() -> bool) -> Outcome {
         let mut ids = self.tok.encode(prompt, true);
         let ctx = self.state.ctx;
         // Room to answer: what was asked for, at most a quarter of the context.
@@ -94,8 +101,22 @@ impl<'m, 'a> Session<'m, 'a> {
         same = same.min(ids.len().saturating_sub(1));
         self.history.truncate(same);
         self.state.pos = same;
-        let mut logits = self.model.prefill(pool, &mut self.state, &ids[same..]).to_vec();
-        self.history.extend_from_slice(&ids[same..]);
+        let rest = &ids[same..];
+        let batch = Model::batch();
+        let chunks = rest.len().div_ceil(batch);
+        for (i, chunk) in rest.chunks(batch).enumerate() {
+            if !alive() {
+                return self.done(String::new(), Finish::Cancelled, prompt_tokens, same, 0, SpecStats::default());
+            }
+            // Only the last chunk's logits are read.
+            if i + 1 < chunks {
+                self.model.prefill_part(pool, &mut self.state, chunk);
+            } else {
+                self.model.prefill(pool, &mut self.state, chunk);
+            }
+            self.history.extend_from_slice(chunk);
+        }
+        let mut logits = self.state.logits.to_vec();
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
@@ -115,6 +136,11 @@ impl<'m, 'a> Session<'m, 'a> {
         // time), so text the guesser cannot predict costs almost nothing extra.
         let (mut rest, mut cool) = (0usize, 1usize);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
+            // Asked every step, so a cancel lands even while the emitter holds text back.
+            if !alive() {
+                finish = Finish::Cancelled;
+                break;
+            }
             let next = match pending.take() {
                 Some(t) => t,
                 None => sampler.sample(&logits, &self.history),

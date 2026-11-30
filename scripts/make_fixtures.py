@@ -197,8 +197,9 @@ def forward(m, tokens):
                 k = np.concatenate([rms(kh, L["k_norm"], c["eps"]) for kh in k.reshape(-1, hd)])
             q = rope(q, c["heads"], hd, pos, c["base"], c["neox"])
             k = rope(k, c["kv"], hd, pos, c["base"], c["neox"])
-            kc[li].append(k)
-            vc[li].append(v)
+            # The KV cache holds halves (as in Zebra and llama.cpp's default).
+            kc[li].append(k.astype(np.float16).astype(np.float32))
+            vc[li].append(v.astype(np.float16).astype(np.float32))
             K, V = np.stack(kc[li]), np.stack(vc[li])
             att = np.zeros(c["heads"] * hd)
             g = c["heads"] // c["kv"]

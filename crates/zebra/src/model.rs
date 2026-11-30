@@ -193,8 +193,9 @@ impl<'a> Model<'a> {
     }
 
     /// Rearranges the dense matrices for batched reading (prompts, speculative
-    /// checks) where this CPU has a kernel for it. Costs a second copy of those
-    /// weights in memory; returns its size in bytes.
+    /// checks) and for single tokens, where this CPU has a kernel for it. The file
+    /// copy is then unused (see [`Model::packed_file_views`]); returns the packed size
+    /// in bytes.
     pub fn pack(&mut self, pool: &dyn Pool) -> usize {
         let mut mats: Vec<&mut Mat<'a>> = Vec::new();
         for l in self.layers.iter_mut() {
@@ -222,6 +223,33 @@ impl<'a> Model<'a> {
             }
         }
         bytes
+    }
+
+    /// The file bytes of every packed matrix, which nothing reads any more (both one
+    /// token and batches use the packed copy). A host that mapped the file can drop
+    /// these pages so the weights are in memory once. The token embedding is left
+    /// out even when the output layer shares it, since lookups read its rows.
+    pub fn packed_file_views(&self) -> Vec<&'a [u8]> {
+        let mut v = Vec::new();
+        let mut take = |m: &Mat<'a>| {
+            let e = self.embed.data.as_ptr_range();
+            let d = m.data.as_ptr_range();
+            if m.pack.is_some() && (d.end <= e.start || d.start >= e.end) {
+                v.push(m.data);
+            }
+        };
+        for l in &self.layers {
+            for m in [&l.wq, &l.wk, &l.wv, &l.wo] {
+                take(m);
+            }
+            if let Ffn::Dense { gate, up, down } = &l.ffn {
+                for m in [gate, up, down] {
+                    take(m);
+                }
+            }
+        }
+        take(&self.output);
+        v
     }
 
     /// Bytes of weights the model views (what a full residency would cost).
@@ -260,8 +288,9 @@ pub struct State {
     a_q: Act,
     a_ff: Act,
     /// Keys and values, `[layer][pos][kv_dim]`.
-    kc: Vec<f32>,
-    vc: Vec<f32>,
+    /// Keys and values as halves.
+    kc: Vec<u16>,
+    vc: Vec<u16>,
     pub logits: Vec<f32>,
     /// How often each `[layer][expert]` was picked: the tiering planner's input.
     pub expert_hits: Vec<u32>,
@@ -289,8 +318,8 @@ impl State {
             a_dim: Act::new(c.dim),
             a_q: Act::new(qd),
             a_ff: Act::new(ff),
-            kc: vec![0.0; c.layers * ctx * kvd],
-            vc: vec![0.0; c.layers * ctx * kvd],
+            kc: vec![0; c.layers * ctx * kvd],
+            vc: vec![0; c.layers * ctx * kvd],
             logits: vec![0.0; c.vocab],
             expert_hits: vec![0; c.layers * c.experts],
         }
@@ -337,6 +366,11 @@ struct P(*mut f32);
 unsafe impl Send for P {}
 unsafe impl Sync for P {}
 
+#[derive(Clone, Copy)]
+struct PH(*mut u16);
+unsafe impl Send for PH {}
+unsafe impl Sync for PH {}
+
 fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
     if let Some(b) = b {
         for (v, b) in x.iter_mut().zip(b) {
@@ -377,8 +411,8 @@ impl Model<'_> {
             ops::rope(&mut s.q, c.heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
             ops::rope(&mut s.k, c.kv_heads, hd, c.rope_dim, pos, &self.freqs, c.rope);
             let base = li * s.ctx * kvd;
-            s.kc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.k);
-            s.vc[base + pos * kvd..base + (pos + 1) * kvd].copy_from_slice(&s.v);
+            ops::to_f16(&mut s.kc[base + pos * kvd..base + (pos + 1) * kvd], &s.k);
+            ops::to_f16(&mut s.vc[base + pos * kvd..base + (pos + 1) * kvd], &s.v);
             {
                 let (kc, vc, q) = (&s.kc[base..], &s.vc[base..], &s.q);
                 let scores = P(s.scores.as_mut_ptr());
@@ -430,14 +464,31 @@ impl Model<'_> {
     /// reading each weight once per chunk instead of once per token. Leaves the last
     /// token's logits in `s.logits`; same results as calling `forward` per token.
     pub fn prefill<'s>(&self, pool: &dyn Pool, s: &'s mut State, tokens: &[u32]) -> &'s [f32] {
-        const BATCH: usize = 64;
         if tokens.is_empty() {
             return &s.logits;
         }
-        for chunk in tokens.chunks(BATCH) {
-            self.prefill_chunk(pool, s, chunk, None);
+        let batch = Self::batch();
+        let last = (tokens.len() - 1) / batch;
+        for (i, chunk) in tokens.chunks(batch).enumerate() {
+            self.prefill_chunk(pool, s, chunk, None, i == last);
         }
         &s.logits
+    }
+
+    /// Prompt tokens read per pass. The matrix unit (SME) dequantises each weight
+    /// block once per chunk, so it wants long chunks; the integer tiles stay
+    /// cache-sized.
+    pub fn batch() -> usize {
+        if crate::cpu::features().sme && !crate::cpu::exact() { 512 } else { 64 }
+    }
+
+    /// Like `prefill` but leaves `s.logits` alone: for prompt parts whose next-token
+    /// guess nobody reads (all but the last), it skips the output layer, which on
+    /// small models is a large share of the weights.
+    pub fn prefill_part(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
+        for chunk in tokens.chunks(Self::batch()) {
+            self.prefill_chunk(pool, s, chunk, None, false);
+        }
     }
 
     /// Runs `tokens` like `prefill` but returns the logits after every one of them
@@ -445,11 +496,11 @@ impl Model<'_> {
     /// check pass of speculative decoding. The caller rolls back by lowering `s.pos`.
     pub fn verify(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Vec<f32> {
         let mut all = vec![0f32; tokens.len() * self.cfg.vocab];
-        self.prefill_chunk(pool, s, tokens, Some(&mut all));
+        self.prefill_chunk(pool, s, tokens, Some(&mut all), true);
         all
     }
 
-    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>) {
+    fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool) {
         let c = &self.cfg;
         let n = tokens.len();
         if n == 1 {
@@ -494,7 +545,7 @@ impl Model<'_> {
             let base = li * s.ctx * kvd;
             {
                 let (qp, kp, vp) = (P(q.as_mut_ptr()), P(k.as_mut_ptr()), P(v.as_mut_ptr()));
-                let (kcp, vcp) = (P(s.kc.as_mut_ptr()), P(s.vc.as_mut_ptr()));
+                let (kcp, vcp) = (PH(s.kc.as_mut_ptr()), PH(s.vc.as_mut_ptr()));
                 let tok = |t: usize| {
                     let (qp, kp, vp, kcp, vcp) = (&qp, &kp, &vp, &kcp, &vcp);
                     // SAFETY: token `t` owns its rows of q, k, v and its KV cache slot.
@@ -518,8 +569,8 @@ impl Model<'_> {
                     ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
                     let at = base + (p0 + t) * kvd;
                     unsafe {
-                        core::slice::from_raw_parts_mut(kcp.0.add(at), kvd).copy_from_slice(kt);
-                        core::slice::from_raw_parts_mut(vcp.0.add(at), kvd).copy_from_slice(vt);
+                        ops::to_f16(core::slice::from_raw_parts_mut(kcp.0.add(at), kvd), kt);
+                        ops::to_f16(core::slice::from_raw_parts_mut(vcp.0.add(at), kvd), vt);
                     }
                 };
                 if pool.threads() > 1 { pool.for_each(n, &tok) } else { (0..n).for_each(tok) }
@@ -585,7 +636,7 @@ impl Model<'_> {
             set(&mut acts, &xb, d);
             ops::matmat(pool, &self.output, &mut acts, all, c.vocab);
             s.logits.copy_from_slice(&all[(n - 1) * c.vocab..]);
-        } else {
+        } else if logits {
             let last = &x[(n - 1) * d..n * d];
             ops::rmsnorm(&mut s.xb, last, &self.out_norm, c.eps);
             s.a_dim.set(&s.xb);

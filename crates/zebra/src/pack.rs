@@ -69,7 +69,14 @@ pub fn supported(ty: GgmlType) -> bool {
     {
         matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && crate::cpu::features().avx512_vnni
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // With SME the matrix unit reads prompts straight from the file layout and
+        // is far faster than these panels, so they are not built there.
+        let f = crate::cpu::features();
+        matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K) && f.dotprod && !f.sme
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = ty;
         false
@@ -189,9 +196,12 @@ pub fn pack(ty: GgmlType, data: &[u8], rows: usize, cols: usize) -> Option<Packe
 }
 
 /// One panel against up to eight prepared (Q8_K) activations; row results per token.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn run(ty: GgmlType, panel: &[u8], nb: usize, acts: &[crate::quant::Act], res: &mut [[f32; 16]; 8]) {
+    #[cfg(target_arch = "x86_64")]
     use crate::cpu::avx512::{q4k_panel, q6k_panel};
+    #[cfg(target_arch = "aarch64")]
+    use crate::cpu::neon_panel::{q4k_panel, q6k_panel};
     let six = ty == GgmlType::Q6_K;
     assert!(panel.len() >= nb * if six { Q6_PANEL_BLOCK } else { PANEL_BLOCK } && !acts.is_empty() && acts.len() <= 8);
     for a in acts {
@@ -200,7 +210,8 @@ pub fn run(ty: GgmlType, panel: &[u8], nb: usize, acts: &[crate::quant::Act], re
     macro_rules! go {
         ($n:literal) => {{
             let a: [&crate::quant::Act; $n] = core::array::from_fn(|i| &acts[i]);
-            // SAFETY: a panel exists only where `supported` saw AVX-512 VNNI; sizes checked above.
+            // SAFETY: a panel exists only where `supported` saw AVX-512 VNNI (x86-64) or
+            // SDOT (AArch64); sizes checked above.
             let r = unsafe { if six { q6k_panel::<$n>(panel, nb, &a) } else { q4k_panel::<$n>(panel, nb, &a) } };
             res[..$n].copy_from_slice(&r);
         }};

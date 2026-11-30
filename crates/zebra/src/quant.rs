@@ -445,6 +445,12 @@ pub fn vec_dot4(ty: GgmlType, row: &[u8], a: [&Act; 4]) -> [f32; 4] {
             return v;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if !cpu::exact() {
+        if let Some([v]) = cpu::neon::tile::<1, 4>(ty, [row], a) {
+            return v;
+        }
+    }
     a.map(|a| vec_dot(ty, row, a))
 }
 
@@ -455,6 +461,12 @@ pub fn tile_2x4(ty: GgmlType, rows: [&[u8]; 2], a: [&Act; 4]) -> [[f32; 4]; 2] {
     #[cfg(target_arch = "x86_64")]
     if !cpu::exact() && cpu::features().avx512_vnni && rows[0].len() == rows[1].len() {
         if let Some(v) = unsafe { cpu::avx512::tile_2x4(ty, rows, a) } {
+            return v;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !cpu::exact() && rows[0].len() == rows[1].len() {
+        if let Some(v) = cpu::neon::tile::<2, 4>(ty, rows, a) {
             return v;
         }
     }
