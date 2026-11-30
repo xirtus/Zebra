@@ -5,7 +5,7 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
-use crate::model::{Model, State};
+use crate::model::{Model, Saved, State};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -61,15 +61,47 @@ pub struct Session<'m, 'a> {
     /// The tokens whose keys and values are in `state` (positions 0..len).
     history: Vec<u32>,
     last_spec: SpecStats,
+    /// The start that requests share (a client's system prompt and tools), kept apart
+    /// so that a request starting with it reads it from here even after another
+    /// conversation took the cache.
+    kept: Option<(Vec<u32>, Saved)>,
+    /// The previous request's prompt, to find what requests share.
+    last_prompt: Vec<u32>,
+    /// Shortest shared start worth keeping, in tokens (0 keeps nothing).
+    pub keep_min: usize,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default() }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64 }
     }
 
     pub fn ctx(&self) -> usize {
         self.state.ctx
+    }
+
+    /// Tokens of the kept shared start (0 when none).
+    pub fn kept(&self) -> usize {
+        self.kept.as_ref().map_or(0, |k| k.0.len())
+    }
+
+    /// After a prompt was read: keeps the start it shares with the previous request,
+    /// unless the start kept already begins this prompt. Within one conversation the
+    /// shared part grows every turn, and the cache holds it anyway; what is worth
+    /// keeping apart is the part that different conversations share, which is what
+    /// survives here.
+    fn keep_shared(&mut self, ids: &[u32]) {
+        let shared = common(&self.last_prompt, ids).min(self.state.pos).min(self.state.ctx * 3 / 4);
+        self.last_prompt.clear();
+        self.last_prompt.extend_from_slice(ids);
+        if self.keep_min == 0 || shared < self.keep_min {
+            return;
+        }
+        if self.kept.as_ref().is_some_and(|(toks, _)| ids.starts_with(toks)) {
+            return;
+        }
+        let saved = self.state.save(shared);
+        self.kept = Some((ids[..shared].to_vec(), saved));
     }
 
     /// Generates a reply to `prompt` (already templated). `on_text` gets each new
@@ -94,7 +126,15 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         let prompt_tokens = ids.len();
         // Reuse the cached prefix; always recompute at least the last prompt token.
-        let mut same = self.history.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        let mut same = common(&self.history, &ids);
+        if let Some((toks, saved)) = &self.kept {
+            if toks.len() > same && ids.len() > toks.len() && ids.starts_with(toks) {
+                self.state.restore(saved);
+                self.history.clear();
+                self.history.extend_from_slice(toks);
+                same = toks.len();
+            }
+        }
         same = same.min(ids.len().saturating_sub(1));
         self.history.truncate(same);
         self.state.pos = same;
@@ -114,6 +154,7 @@ impl<'m, 'a> Session<'m, 'a> {
             self.history.extend_from_slice(chunk);
         }
         let mut logits = self.state.logits.to_vec();
+        self.keep_shared(&ids);
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
@@ -362,6 +403,12 @@ impl Emitter {
         }
         self.text
     }
+}
+
+
+/// How many leading tokens `a` and `b` share.
+fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 #[cfg(test)]
