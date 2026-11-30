@@ -454,16 +454,21 @@ pub mod avx2 {
     /// (one `q` load serves four keys, one horizontal reduction serves four scores);
     /// the output stays in registers, eight floats per register, while every value
     /// row is added in.
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn attend<const C: usize>(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn attend<const C: usize>(q: &[f32], k: &[u16], v: &[u16], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
         let (qp, kp, vp) = (q.as_ptr(), k.as_ptr(), v.as_ptr());
+        // Keys and values are cached as halves.
+        #[inline(always)]
+        unsafe fn ldh(p: *const u16) -> __m256 {
+            _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i))
+        }
         let mut j = 0;
         while j + 4 <= n {
             let mut a = [_mm256_setzero_ps(); 4];
             for c in 0..C {
                 let qv = _mm256_loadu_ps(qp.add(8 * c));
                 for (r, a) in a.iter_mut().enumerate() {
-                    *a = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kp.add((j + r) * stride + 8 * c)), *a);
+                    *a = _mm256_fmadd_ps(qv, ldh(kp.add((j + r) * stride + 8 * c)), *a);
                 }
             }
             let h01 = _mm256_hadd_ps(a[0], a[1]);
@@ -476,7 +481,7 @@ pub mod avx2 {
         while j < n {
             let mut a = _mm256_setzero_ps();
             for c in 0..C {
-                a = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(8 * c)), _mm256_loadu_ps(kp.add(j * stride + 8 * c)), a);
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(8 * c)), ldh(kp.add(j * stride + 8 * c)), a);
             }
             sc[j] = hsum(a) * scale;
             j += 1;
@@ -491,7 +496,7 @@ pub mod avx2 {
                 let s = _mm256_set1_ps(*sc.get_unchecked(j));
                 let row = vp.add(j * stride + 8 * c0);
                 for (c, acc) in acc.iter_mut().enumerate().take(w) {
-                    *acc = _mm256_fmadd_ps(s, _mm256_loadu_ps(row.add(8 * c)), *acc);
+                    *acc = _mm256_fmadd_ps(s, ldh(row.add(8 * c)), *acc);
                 }
             }
             for (c, acc) in acc.iter().enumerate().take(w) {
@@ -499,6 +504,18 @@ pub mod avx2 {
             }
             c0 += w;
         }
+    }
+
+    /// Converts the first multiple of eight of `n` floats to halves (round to
+    /// nearest even); returns how many were done.
+    #[target_feature(enable = "avx2,f16c")]
+    pub unsafe fn to_f16(dst: *mut u16, src: *const f32, n: usize) -> usize {
+        let mut i = 0;
+        while i + 8 <= n {
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(_mm256_loadu_ps(src.add(i))));
+            i += 8;
+        }
+        i
     }
 
     /// `o += w * v` (attention's weighted sum of values).
@@ -898,12 +915,29 @@ pub mod neon {
         out
     }
 
+    /// Four cached halves as f32 (`fcvtl`; half conversion is baseline on AArch64).
+    #[inline(always)]
+    pub unsafe fn ldh(p: *const u16) -> float32x4_t {
+        let raw = vld1_u16(p);
+        let out: float32x4_t;
+        core::arch::asm!("fcvtl {0:v}.4s, {1:v}.4h", out(vreg) out, in(vreg) raw, options(pure, nomem, nostack));
+        out
+    }
+
+    /// Four f32 to halves, round to nearest even (`fcvtn`).
+    #[inline(always)]
+    pub unsafe fn sth(p: *mut u16, x: float32x4_t) {
+        let out: uint16x4_t;
+        core::arch::asm!("fcvtn {0:v}.4h, {1:v}.4s", out(vreg) out, in(vreg) x, options(pure, nomem, nostack));
+        vst1_u16(p, out);
+    }
+
     /// One attention head (see [`crate::ops::attend`]) for `hd = 4 * C`: scores four
     /// keys per pass, softmax, then the weighted sum of values held in registers.
     ///
     /// # Safety
     /// The caller's asserts bound every access (`ops::attend`).
-    pub unsafe fn attend<const C: usize>(q: &[f32], k: &[f32], v: &[f32], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+    pub unsafe fn attend<const C: usize>(q: &[f32], k: &[u16], v: &[u16], stride: usize, n: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
         let (qp, kp, vp) = (q.as_ptr(), k.as_ptr(), v.as_ptr());
         let mut j = 0;
         while j + 4 <= n {
@@ -911,7 +945,7 @@ pub mod neon {
             for c in 0..C {
                 let qv = vld1q_f32(qp.add(4 * c));
                 for (r, a) in a.iter_mut().enumerate() {
-                    *a = vfmaq_f32(*a, qv, vld1q_f32(kp.add((j + r) * stride + 4 * c)));
+                    *a = vfmaq_f32(*a, qv, ldh(kp.add((j + r) * stride + 4 * c)));
                 }
             }
             for (r, a) in a.iter().enumerate() {
@@ -922,7 +956,7 @@ pub mod neon {
         while j < n {
             let mut a = vdupq_n_f32(0.0);
             for c in 0..C {
-                a = vfmaq_f32(a, vld1q_f32(qp.add(4 * c)), vld1q_f32(kp.add(j * stride + 4 * c)));
+                a = vfmaq_f32(a, vld1q_f32(qp.add(4 * c)), ldh(kp.add(j * stride + 4 * c)));
             }
             *sc.get_unchecked_mut(j) = vaddvq_f32(a) * scale;
             j += 1;
@@ -936,7 +970,7 @@ pub mod neon {
                 let s = *sc.get_unchecked(j);
                 let row = vp.add(j * stride + 4 * c0);
                 for (c, acc) in acc.iter_mut().enumerate().take(w) {
-                    *acc = vfmaq_n_f32(*acc, vld1q_f32(row.add(4 * c)), s);
+                    *acc = vfmaq_n_f32(*acc, ldh(row.add(4 * c)), s);
                 }
             }
             for (c, acc) in acc.iter().enumerate().take(w) {
