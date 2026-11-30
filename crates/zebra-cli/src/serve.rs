@@ -46,14 +46,27 @@ struct Probe {
     s: TcpStream,
     headers_sent: std::cell::Cell<bool>,
     last_ping: std::cell::Cell<Option<Instant>>,
+    /// The last keep-alive comment on a stream (see `gone`).
+    last_keep: std::cell::Cell<Instant>,
 }
+
+/// How often a stream says something while the model reads the prompt or holds back
+/// text that may be a tool call. Some network stacks drop a connection that hears
+/// nothing for 30 s (SexOS's does, and so do many proxies); a comment line keeps it.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 impl Probe {
     fn new(s: &TcpStream) -> Option<Probe> {
-        Some(Probe { s: s.try_clone().ok()?, headers_sent: std::cell::Cell::new(false), last_ping: std::cell::Cell::new(None) })
+        Some(Probe { s: s.try_clone().ok()?, headers_sent: std::cell::Cell::new(false), last_ping: std::cell::Cell::new(None), last_keep: std::cell::Cell::new(Instant::now()) })
     }
 
     fn gone(&self) -> bool {
+        if self.headers_sent.get() && self.last_keep.get().elapsed() >= KEEP_ALIVE {
+            self.last_keep.set(Instant::now());
+            if (&self.s).write_all(b": keep-alive\n\n").is_err() {
+                return true;
+            }
+        }
         if self.s.set_nonblocking(true).is_err() {
             return true;
         }
@@ -382,6 +395,7 @@ impl Server {
             return respond(stream, 200, &out.to_string());
         }
         probe.headers_sent.set(true);
+        probe.last_keep.set(Instant::now());
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         let created = now();
         let model_id = self.model_id.clone();
@@ -482,5 +496,31 @@ pub fn serve(server: &'static Server, host: &str, port: u16) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         std::thread::spawn(move || server.handle(conn));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    #[test]
+    fn stream_keep_alive() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        let p = Probe::new(&server).unwrap();
+        // Before the reply's headers nothing is written (a status line has to come first).
+        p.last_keep.set(Instant::now() - KEEP_ALIVE);
+        assert!(!p.gone());
+        // On a stream, a quiet 10 s draws one comment line, and the next look stays quiet.
+        p.headers_sent.set(true);
+        assert!(!p.gone());
+        assert!(!p.gone());
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 64];
+        let n = client.read(&mut b).unwrap();
+        assert_eq!(&b[..n], b": keep-alive\n\n");
     }
 }
