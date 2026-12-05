@@ -24,7 +24,8 @@ use zebra::json::Json;
 use zebra::session::{Finish, Params, Session};
 
 pub struct Server {
-    pub session: Mutex<Session<'static, 'static>>,
+    /// One session per request that may run at the same time (--parallel).
+    pub sessions: Vec<Mutex<Session<'static, 'static>>>,
     pub pool: Threads,
     pub family: Family,
     pub model_id: String,
@@ -316,11 +317,13 @@ impl Server {
         // Wait our turn, but not for a client that has left or past the time limit.
         let deadline = start + self.timeout;
         let Some(probe) = Probe::new(stream) else { return };
-        let mut session = loop {
-            match self.session.try_lock() {
-                Ok(g) => break g,
-                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(TryLockError::WouldBlock) => {}
+        let mut session = 'got: loop {
+            for slot in &self.sessions {
+                match slot.try_lock() {
+                    Ok(g) => break 'got g,
+                    Err(TryLockError::Poisoned(e)) => break 'got e.into_inner(),
+                    Err(TryLockError::WouldBlock) => {}
+                }
             }
             if probe.gone() {
                 note.status = 499;

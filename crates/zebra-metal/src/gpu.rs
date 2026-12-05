@@ -595,6 +595,12 @@ struct StepQueue {
     /// Sequences generating now (they come back for their next token soon).
     active: usize,
     reqs: Vec<StepReq>,
+    /// A shared pass is running: the next one waits for it, so steps never overlap
+    /// (overlapping steps split the sequences into smaller groups for good).
+    running: bool,
+    /// When the last shared pass ended: the 2 ms wait for the others counts from
+    /// then, so a request that queued during a pass does not go alone right after it.
+    ended: Option<Instant>,
 }
 
 /// A pass committed before it was asked for (greedy chain).
@@ -959,6 +965,16 @@ impl MetalSeq {
         e.dispatch((1, 1, 1), (1024, 1, 1));
     }
 
+    /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
+    /// and what its key/value cache takes at its full context.
+    pub fn bytes(&self) -> (usize, usize) {
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+            .iter()
+            .map(|b| b.len)
+            .sum();
+        (now, self.m.layers.len() * self.ctx * self.m.kv_heads * self.m.hd * 2 * 2)
+    }
+
     /// One token at `pos` in a step shared with the other generating sequences.
     fn run_step(&mut self, pos: usize, x: &[f32], last: &mut [f32]) {
         use std::sync::atomic::Ordering::{Acquire, Release};
@@ -979,18 +995,24 @@ impl MetalSeq {
                 return;
             }
             let mine = q.reqs.iter().any(|r| Arc::ptr_eq(&r.done, &done));
-            if mine && (q.reqs.len() >= q.active || start.elapsed() >= wait) {
+            let since = q.ended.map_or(start, |e| e.max(start));
+            if mine && !q.running && (q.reqs.len() >= q.active || since.elapsed() >= wait) {
                 let reqs = std::mem::take(&mut q.reqs);
+                q.running = true;
                 drop(q);
                 self.step_all(&reqs);
                 for r in &reqs {
                     r.done.store(true, Release);
                 }
-                let _g = m.steps.q.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = m.steps.q.lock().unwrap_or_else(|e| e.into_inner());
+                g.running = false;
+                g.ended = Some(Instant::now());
+                drop(g);
                 m.steps.cv.notify_all();
                 return;
             }
-            let left = wait.saturating_sub(start.elapsed()).max(std::time::Duration::from_micros(100));
+            let since = q.ended.map_or(start, |e| e.max(start));
+            let left = wait.saturating_sub(since.elapsed()).max(std::time::Duration::from_micros(100));
             q = m.steps.cv.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }

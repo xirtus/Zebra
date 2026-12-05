@@ -63,7 +63,12 @@ inline void store(device float* y, constant MatArgs& a, thread float* acc, uint 
 //               columns of each 64, high nibbles = the next 32)
 // QW words a lane: one token reads 4 (a quarter SIMD group a block), several 1 (2
 // ran out of registers with 4 tokens: the check pass of drafting got 40% slower).
-template <int NT, int QWV = (NT == 1 ? 4 : 1)>
+// Words a lane in the one- and two-token kernels of each block format (the two-token
+// ones must match the one-token ones to keep shared steps bit-exact).
+#define Q4QW 2
+#define Q6QW 2
+
+template <int NT, int QWV = (NT == 1 ? Q4QW : 1)>
 inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     #pragma clang fp contract(off)
     constexpr uint QW = QWV;
@@ -185,7 +190,7 @@ inline void q6k_impl(const device uint* w, const device float* x, const device f
 template <int NT>
 inline void q6k_wide(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     #pragma clang fp contract(off)
-    constexpr uint QW = 4;
+    constexpr uint QW = Q6QW;
     constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
@@ -283,7 +288,7 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
 // bias halves, words 1..8 the nibbles (weight i at bits 4 * (i % 8) of word 1 + i / 8);
 // a weight is scale * q + bias. QW words a lane (8 consecutive columns each): one
 // token reads 4 (two lanes a block, 16 blocks a SIMD group at once), several 1.
-#define A4QW 4
+#define A4QW 2
 
 template <int NT, int QWV = (NT == 1 ? A4QW : 1)>
 inline void a4_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
@@ -357,7 +362,7 @@ MAT_KERNEL(mat_a4_4, uint, a4_impl<4>)
 // Two tokens with exactly the one-token arithmetic (same lanes, same order): the
 // check passes of exact drafting, whose results must equal plain decoding's.
 inline void q4k_x2(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    q4k_impl<2, 4>(w, x, x2, y, a, tg, sg, lid);
+    q4k_impl<2, Q4QW>(w, x, x2, y, a, tg, sg, lid);
 }
 inline void a4_x2(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     a4_impl<2, A4QW>(w, x, x2, y, a, tg, sg, lid);
