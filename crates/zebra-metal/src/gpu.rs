@@ -118,6 +118,8 @@ struct Pipes {
 /// (ROWS * SGS and SGS in the kernel source).
 const MV_ROWS: usize = 8;
 const MV_SGS: usize = 4;
+/// The same for the several-token kernels (ROWS_MULTI * SGS).
+const MV_ROWS_MULTI: usize = 8;
 
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
 const DCH: usize = 64;
@@ -125,6 +127,23 @@ const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 128;
 /// Tokens a tile of the short-pass kernels (`mpp_*_s`).
 const MPP_SMALL_TOKENS: usize = 16;
+
+/// Top-1 minus top-2 logit under which a shared step's faster products are not
+/// trusted (the same bound as drafting's check passes in the session).
+const NEAR_TIE: f32 = 0.05;
+
+fn top2_margin(l: &[f32]) -> f32 {
+    let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &v in l {
+        if v > a {
+            b = a;
+            a = v;
+        } else if v > b {
+            b = v;
+        }
+    }
+    a - b
+}
 
 impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
@@ -185,6 +204,10 @@ pub struct MetalModel {
     /// Exact drafting: check passes (passes that return every token's logits) use
     /// the one-token arithmetic, so drafted text always equals plain decoding's.
     exact: std::sync::atomic::AtomicBool,
+    /// Sequences that may generate at the same time (zebra serve --parallel); above 1
+    /// their single-token passes are shared (`Steps`).
+    parallel: std::sync::atomic::AtomicUsize,
+    steps: Steps,
     /// The output matrix is the embedding table (Q6_K or A4), so the GPU can look
     /// up the next token's embedding itself (greedy chain).
     tied: bool,
@@ -340,6 +363,8 @@ impl MetalModel {
                 }
                 Ok(Arc::new(MetalModel {
                     tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
+                    parallel: std::sync::atomic::AtomicUsize::new(1),
+                    steps: Steps::default(),
                     exact: std::sync::atomic::AtomicBool::new(std::env::var("ZEBRA_DRAFT_EXACT").as_deref() == Ok("1")),
                     dev,
                     queue,
@@ -378,6 +403,12 @@ impl MetalModel {
     /// Exact drafting on or off (ZEBRA_DRAFT_EXACT=1 at start-up turns it on): check
     /// passes then run the one-token kernels' arithmetic, two tokens a dispatch,
     /// instead of the faster half-precision matrix units.
+    /// How many sequences may generate at the same time; above 1 their one-token
+    /// passes are run together (see `Steps`) and the greedy chain is off.
+    pub fn set_parallel(&self, n: usize) {
+        self.parallel.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_exact_drafting(&self, on: bool) {
         self.exact.store(on, std::sync::atomic::Ordering::Relaxed);
     }
@@ -499,6 +530,12 @@ pub struct MetalSeq {
     triple: bool,
     /// This pass is an exact-drafting check pass.
     exact_now: bool,
+    /// Shared-step tokens this sequence (as the stepping one) redid alone.
+    rechecks: usize,
+    /// While a pass for several sequences is encoded: each token's sequence.
+    members: Vec<Member>,
+    /// This sequence is generating in a shared step (see `Steps`).
+    stepping: bool,
     /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
     profile: Option<Box<Profile>>,
     x: Buf,
@@ -535,6 +572,56 @@ pub struct MetalSeq {
     /// `logits`, 1 `tab2` and `logits2` (greedy chain: by parity of the position, so
     /// two passes in flight and the logits being read never share one).
     set: usize,
+}
+
+/// One token's sequence in a pass for several: its cache, scratch and position.
+#[derive(Clone, Copy)]
+struct Member {
+    kc: Id,
+    vc: Id,
+    scores: Id,
+    cap: usize,
+    pos: usize,
+}
+
+// SAFETY: plain handles of buffers their sequences keep alive during the pass.
+unsafe impl Send for Member {}
+
+/// A sequence's request to generate one token in a shared step.
+struct StepReq {
+    seq: *mut MetalSeq,
+    pos: usize,
+    x: *const f32,
+    out: *mut f32,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// SAFETY: the requesting thread blocks until `done`, so its sequence and slices are
+// used by the stepping thread alone meanwhile.
+unsafe impl Send for StepReq {}
+
+/// Several sequences generating at the same moment (zebra serve --parallel) share
+/// one pass: their next tokens go through the matrices together, so the weights
+/// are read once for all of them. A sequence that asks for one token joins the
+/// queue; when every generating sequence has asked (or 2 ms have passed) the one
+/// that completes the queue runs the pass for all.
+#[derive(Default)]
+pub struct Steps {
+    q: std::sync::Mutex<StepQueue>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct StepQueue {
+    /// Sequences generating now (they come back for their next token soon).
+    active: usize,
+    reqs: Vec<StepReq>,
+    /// A shared pass is running: the next one waits for it, so steps never overlap
+    /// (overlapping steps split the sequences into smaller groups for good).
+    running: bool,
+    /// When the last shared pass ended: the 2 ms wait for the others counts from
+    /// then, so a request that queued during a pass does not go alone right after it.
+    ended: Option<Instant>,
 }
 
 /// A pass committed before it was asked for (greedy chain).
@@ -656,6 +743,11 @@ impl<'a> Enc<'a> {
         // SAFETY: a live encoder and pipeline state.
         unsafe { msg!((); self.enc.get(), self.s.set_pipeline, Id: p.0) }
     }
+    fn buf_id(&self, index: usize, obj: Id, offset: usize) {
+        // SAFETY: a live encoder and a buffer kept alive by its owner for this pass.
+        unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: obj, usize: offset, usize: index) }
+    }
+
     fn buf(&self, index: usize, b: &Buf, offset: usize) {
         debug_assert!(offset < b.len && offset % 4 == 0);
         // SAFETY: a live encoder and buffer; the offset is inside the buffer.
@@ -712,6 +804,9 @@ impl MetalSeq {
             split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
             triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
             exact_now: false,
+            rechecks: 0,
+            members: Vec::new(),
+            stepping: false,
             chain: false,
             chaining: false,
             tab2: f(batch * m.hd)?,
@@ -728,7 +823,9 @@ impl MetalSeq {
 
     /// Whether `n` tokens through `w` take the tiled prompt kernels.
     fn tiled(&self, w: &Wt, n: usize) -> bool {
-        !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+        // Shared steps keep to the four-token kernels: on an M5 a four-sequence step took
+        // 24.9 ms on them against 32.6 ms on the matrix units' small tiles.
+        self.members.is_empty() && !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
@@ -794,7 +891,7 @@ impl MetalSeq {
         if tiled {
             e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
         } else {
-            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
+            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
         }
     }
 
@@ -890,6 +987,139 @@ impl MetalSeq {
         e.buf(1, &self.tok, 0);
         e.args(2, &(self.m.vocab as u32));
         e.dispatch((1, 1, 1), (1024, 1, 1));
+    }
+
+    /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
+    /// and what its key/value cache takes at its full context.
+    pub fn bytes(&self) -> (usize, usize) {
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+            .iter()
+            .map(|b| b.len)
+            .sum();
+        (now, self.m.layers.len() * self.ctx * self.m.kv_heads * self.m.hd * 2 * 2)
+    }
+
+    /// One token at `pos` in a step shared with the other generating sequences.
+    fn run_step(&mut self, pos: usize, x: &[f32], last: &mut [f32]) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        self.settle();
+        self.reserve(pos + 1, pos);
+        let m = self.m.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = Instant::now();
+        let wait = std::time::Duration::from_millis(2);
+        let mut q = m.steps.q.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stepping {
+            self.stepping = true;
+            q.active += 1;
+        }
+        q.reqs.push(StepReq { seq: self as *mut MetalSeq, pos, x: x.as_ptr(), out: last.as_mut_ptr(), done: done.clone() });
+        loop {
+            if done.load(Acquire) {
+                return;
+            }
+            let mine = q.reqs.iter().any(|r| Arc::ptr_eq(&r.done, &done));
+            let since = q.ended.map_or(start, |e| e.max(start));
+            if mine && !q.running && (q.reqs.len() >= q.active || since.elapsed() >= wait) {
+                let reqs = std::mem::take(&mut q.reqs);
+                q.running = true;
+                drop(q);
+                self.step_all(&reqs);
+                for r in &reqs {
+                    r.done.store(true, Release);
+                }
+                let mut g = m.steps.q.lock().unwrap_or_else(|e| e.into_inner());
+                g.running = false;
+                g.ended = Some(Instant::now());
+                drop(g);
+                m.steps.cv.notify_all();
+                return;
+            }
+            let since = q.ended.map_or(start, |e| e.max(start));
+            let left = wait.saturating_sub(since.elapsed()).max(std::time::Duration::from_micros(100));
+            q = m.steps.cv.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Runs one pass for every request: token t is request t's, through the matrices
+    /// together (the two-token kernels with the one-token arithmetic, so each text is
+    /// the one its sequence makes alone), rope, cache and attention each against its
+    /// own sequence.
+    fn step_all(&mut self, reqs: &[StepReq]) {
+        let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
+        let me = self as *mut MetalSeq;
+        let k = reqs.len();
+        self.members = reqs
+            .iter()
+            .map(|r| {
+                // SAFETY: the other requesters are blocked until `done`; `me` is self.
+                let sq: &MetalSeq = if r.seq == me { &*self } else { unsafe { &*r.seq } };
+                Member { kc: sq.kc.obj.0, vc: sq.vc.obj.0, scores: sq.scores.obj.0, cap: sq.cap, pos: r.pos }
+            })
+            .collect();
+        for (t, r) in reqs.iter().enumerate() {
+            // SAFETY: `x` is the requester's embedding, alive while it waits.
+            let src = unsafe { std::slice::from_raw_parts(r.x, d) };
+            self.x.f32s_mut()[t * d..(t + 1) * d].copy_from_slice(src);
+        }
+        {
+            let (rot, freqs) = (self.m.rot, &self.m.freqs);
+            let tab = self.tab.f32s_mut();
+            for (t, r) in reqs.iter().enumerate() {
+                for p in 0..rot / 2 {
+                    let a = r.pos as f32 * freqs[p];
+                    tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
+                    tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
+                }
+            }
+        }
+        if self.logits.len < k * vocab * 4 {
+            self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
+        }
+        self.set = 0;
+        // Steps of one or two sequences, and every step with exact arithmetic on, use
+        // the kernels whose results equal a sequence's solo run; three or four take the
+        // faster products (matrix units in halves), like drafting's check passes.
+        let exact = k <= 2 || self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
+        self.exact_now = exact;
+        objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            // `pos` matters only for one token (its attention); several use `members`.
+            self.encode(&e, reqs[0].pos, k, true, false);
+            e.finish();
+        });
+        self.exact_now = false;
+        self.members.clear();
+        let mut redo = Vec::new();
+        for (t, r) in reqs.iter().enumerate() {
+            // SAFETY: `out` is the requester's logits, alive while it waits.
+            let dst = unsafe { std::slice::from_raw_parts_mut(r.out, vocab) };
+            dst.copy_from_slice(&self.logits.f32s()[t * vocab..(t + 1) * vocab]);
+            // Near-tie guard: where the two best tokens are this close, the faster
+            // products might pick the other one; that sequence's token is redone alone
+            // with the exact arithmetic (its key and value are rewritten too).
+            if !exact && top2_margin(dst) < NEAR_TIE {
+                redo.push(t);
+            }
+        }
+        for t in redo {
+            let r = &reqs[t];
+            let one = [StepReq { seq: r.seq, pos: r.pos, x: r.x, out: r.out, done: r.done.clone() }];
+            self.step_all(&one);
+            self.rechecks += 1;
+        }
+    }
+
+    /// This sequence stops generating in shared steps (its completion ended).
+    fn leave_steps(&mut self) {
+        if self.stepping {
+            self.stepping = false;
+            let mut q = self.m.steps.q.lock().unwrap_or_else(|e| e.into_inner());
+            q.active = q.active.saturating_sub(1);
+            drop(q);
+            self.m.steps.cv.notify_all();
+        }
     }
 
     fn logits_now(&self) -> &Buf {
@@ -1000,6 +1230,21 @@ impl MetalSeq {
 
             e.class(2);
             e.pipeline(&m.pipes.rope_store);
+            if !self.members.is_empty() {
+                // Several sequences in one pass: each token's keys and values go to its
+                // own sequence's cache at its own position.
+                for (t, mb) in self.members.iter().enumerate() {
+                    let lb = mb.cap * kvd * 2;
+                    e.buf(0, &self.q, t * m.heads * hd * 4);
+                    e.buf(1, &self.kt, t * kvd * 4);
+                    e.buf(2, &self.vt, t * kvd * 4);
+                    e.buf_id(3, mb.kc, li * lb);
+                    e.buf_id(4, mb.vc, li * lb);
+                    e.buf(5, &self.tab, t * hd * 4);
+                    e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: mb.pos as u32, kvd: kvd as u32, pad: 0 });
+                    e.dispatch(((m.heads * hd / 2).div_ceil(32), 1, 1), (32, 1, 1));
+                }
+            } else {
             e.buf(0, &self.q, 0);
             e.buf(1, &self.kt, 0);
             e.buf(2, &self.vt, 0);
@@ -1008,6 +1253,7 @@ impl MetalSeq {
             e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, 0);
             e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
             e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
+            }
 
             e.class(3);
             e.pipeline(&m.pipes.attend);
@@ -1021,12 +1267,22 @@ impl MetalSeq {
             match &m.pipes.attend_tile {
                 // Exact drafting's check pass: each token exactly as a one-token pass at
                 // its position would do it.
-                _ if self.exact_now && n > 1 => {
+                _ if (self.exact_now && n > 1) || !self.members.is_empty() => {
                     for t in 0..n {
-                        let p = pos + t;
+                        let mut p = pos + t;
+                        let mut a1 = AttArgs { pos0: p as u32, ntok: 1, ..att };
+                        if let Some(mb) = self.members.get(t) {
+                            // Several sequences: this token's own keys, values and scratch.
+                            p = mb.pos;
+                            let lb = mb.cap * kvd * 2;
+                            e.buf_id(1, mb.kc, li * lb);
+                            e.buf_id(2, mb.vc, li * lb);
+                            e.buf_id(3, mb.scores, 0);
+                            a1 = AttArgs { pos0: p as u32, ctx: mb.cap as u32, ntok: 1, ..att };
+                        }
                         e.buf(0, &self.q, t * m.heads * hd * 4);
                         e.buf(4, &self.att, t * m.heads * hd * 4);
-                        e.args(5, &AttArgs { pos0: p as u32, ntok: 1, ..att });
+                        e.args(5, &a1);
                         if p + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split {
                             e.pipeline(&m.pipes.attend_part);
                             e.dispatch((m.heads, (p + 1).div_ceil(DCH), 1), (256, 1, 1));
@@ -1062,7 +1318,7 @@ impl MetalSeq {
             e.class(5);
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             e.class(6);
-            if self.tiled(&l.down, n) && m.pipes.mpp.is_none() {
+            if (self.tiled(&l.down, n) && m.pipes.mpp.is_none()) || (n >= 3 && !self.exact_now && !self.tiled(&l.down, n)) {
                 // The tiled kernels would redo silu for every tile of rows: do it once.
                 let len = (n * m.ff) as u32;
                 e.pipeline(&m.pipes.silu_mul);
@@ -1092,6 +1348,11 @@ impl Accel for MetalSeq {
         let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
+        if self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) > 1 && n == 1 && all.is_none() && self.profile.is_none() {
+            if let Some(last) = last {
+                return self.run_step(pos, x, last);
+            }
+        }
         let pending = matches!(self.ahead.get_mut(), Some(a) if a.pos == pos);
         if (self.chain || pending) && n == 1 && all.is_none() && self.profile.is_none() {
             if let Some(last) = last {
@@ -1145,7 +1406,10 @@ impl Accel for MetalSeq {
     }
 
     fn chain_greedy(&mut self, on: bool) {
-        self.chaining = on && self.m.tied && self.profile.is_none();
+        self.chaining = on && self.m.tied && self.profile.is_none() && self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) <= 1;
+        if !on {
+            self.leave_steps();
+        }
         self.chain = self.chaining;
         if !on {
             self.settle();
@@ -1235,7 +1499,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             if tiled {
                 e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
             } else {
-                e.dispatch((n.div_ceil(nt), rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
+                e.dispatch((n.div_ceil(nt), rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
             }
             e.finish();
             Ok(y.f32s()[..n * rows].to_vec())
@@ -1245,6 +1509,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
 
 impl Drop for MetalSeq {
     fn drop(&mut self) {
+        self.leave_steps();
         self.settle();
         if let Some(p) = &self.profile {
             let total: f64 = p.secs.iter().sum();

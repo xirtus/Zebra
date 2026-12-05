@@ -212,3 +212,69 @@ fn exact_check_passes_equal_one_token_passes() {
     let worst = all.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     assert!(all == want, "check pass differs from one-token passes by up to {worst}");
 }
+
+/// zebra serve --parallel: sequences generating at the same time share one pass per
+/// token. With exact arithmetic each gets bit for bit the logits it gets alone; by
+/// default steps of three or more use the faster products and stay within the
+/// kernels' tolerance (a near-tie is redone exactly).
+#[test]
+fn shared_steps_equal_solo_steps() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let pool = zebra::host::Threads::new(1);
+    let prompts: [&[u32]; 3] = [&[1, 300, 301, 7, 42], &[1, 5, 17, 290, 11, 12, 299, 3], &[1, 260]];
+    let gen = [3u32, 9, 27, 81, 100, 200, 250, 6, 8, 10];
+    let run = |p: &[u32]| {
+        let mut s = State::with_accel(&m, 48, Box::new(gm.seq(48).unwrap()));
+        m.prefill(&pool, &mut s, p);
+        let mut rows = Vec::new();
+        for &t in &gen {
+            rows.extend_from_slice(m.forward(&pool, &mut s, t));
+        }
+        s.chain_greedy(false);
+        rows
+    };
+    let solo: Vec<Vec<f32>> = prompts.iter().map(|p| run(p)).collect();
+    let together = |exact: bool| -> Vec<Vec<f32>> {
+        gm.set_exact_drafting(exact);
+        gm.set_parallel(3);
+        let out = std::thread::scope(|sc| {
+            let hs: Vec<_> = prompts
+                .iter()
+                .map(|p| {
+                    let (m, gm) = (&m, &gm);
+                    sc.spawn(move || {
+                        let pool = zebra::host::Threads::new(1);
+                        let mut s = State::with_accel(m, 48, Box::new(gm.seq(48).unwrap()));
+                        m.prefill(&pool, &mut s, p);
+                        let mut rows = Vec::new();
+                        for &t in &gen {
+                            rows.extend_from_slice(m.forward(&pool, &mut s, t));
+                        }
+                        s.chain_greedy(false);
+                        rows
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        gm.set_parallel(1);
+        gm.set_exact_drafting(false);
+        out
+    };
+    for (i, (a, b)) in solo.iter().zip(&together(true)).enumerate() {
+        let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(a == b, "exact: sequence {i}: shared steps differ from solo by up to {worst}");
+    }
+    for (i, (a, b)) in solo.iter().zip(&together(false)).enumerate() {
+        let peak = a.iter().fold(0f32, |x, y| x.max(y.abs())).max(1.0);
+        let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(worst < 5e-3 * peak, "fast: sequence {i}: shared steps differ from solo by {worst} (tolerance {})", 5e-3 * peak);
+    }
+}

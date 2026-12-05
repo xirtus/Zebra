@@ -27,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--draft-exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--draft-exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -49,9 +49,11 @@ struct Opts {
     keep: usize,
     /// Use the GPU when this machine and model can (`--cpu` or ZEBRA_GPU=0 turn it off).
     gpu: bool,
-    /// Drafting whose check passes use the one-token arithmetic on the GPU, so the
-    /// text always equals plain decoding's (slower than the default).
+    /// Exact arithmetic for draft checks and shared steps on the GPU (--exact, or
+    /// --draft-exact): drafted and side-by-side replies always equal plain solo ones.
     draft_exact: bool,
+    /// zebra serve: requests that may run at the same time (one session each).
+    parallel: usize,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -73,7 +75,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1 };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -89,12 +91,13 @@ fn opts(args: &[String]) -> Opts {
             "--draft" => o.draft = Some(v.parse().unwrap_or_else(|_| usage())),
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
+            "--parallel" => o.parallel = v.parse::<usize>().unwrap_or_else(|_| usage()).clamp(1, 4),
             "--no-pack" => {
                 o.pack = false;
                 i += 1;
                 continue;
             }
-            "--draft-exact" => {
+            "--draft-exact" | "--exact" => {
                 o.draft_exact = true;
                 i += 1;
                 continue;
@@ -392,12 +395,25 @@ fn serve_cmd(path: &str, o: Opts) {
     let family = zebra::chat::Family::detect(template, &m.cfg.arch);
     let model_id = model_id(path, g.get("general.name").and_then(|v| v.as_str()));
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    // Several requests at once share each token's pass over the weights on the GPU;
+    // on the CPU they would only take turns, so there it stays one.
+    let parallel = if gpu.is_some() { o.parallel } else { 1 };
+    #[cfg(target_os = "macos")]
+    if let Some(g) = &gpu {
+        g.set_parallel(parallel);
+        if let Ok(s) = g.seq(ctx) {
+            let (now, kv) = s.bytes();
+            eprintln!("[zebra] {parallel} request slot(s); each holds {} MiB on the GPU now, its key/value cache growing to {} MiB at {ctx} tokens", now >> 20, kv >> 20);
+        }
+    }
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
-        session: std::sync::Mutex::new({
-            let mut s = session(m, tok, ctx, &gpu);
-            s.keep_min = o.keep;
-            s
-        }),
+        sessions: (0..parallel)
+            .map(|_| {
+                let mut s = session(m, tok, ctx, &gpu);
+                s.keep_min = o.keep;
+                std::sync::Mutex::new(s)
+            })
+            .collect(),
         pool,
         family,
         model_id,
