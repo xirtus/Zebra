@@ -242,7 +242,7 @@ fn run(path: &str, o: Opts) {
     let _ = writeln!(out);
     let st = session.spec_stats();
     eprintln!(
-        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s) · guesses {}/{} accepted in {} checks",
+        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s) · guesses {}/{} accepted in {} checks, {} near-ties redone",
         ids.len(),
         prompt_s,
         ids.len() as f32 / prompt_s.max(1e-6),
@@ -251,7 +251,8 @@ fn run(path: &str, o: Opts) {
         made as f32 / gen_s.max(1e-6),
         st.accepted,
         st.drafted,
-        st.checks
+        st.checks,
+        st.rechecks
     );
 }
 
