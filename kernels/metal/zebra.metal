@@ -770,4 +770,64 @@ MPP_KERNEL(mpp_q4k, gemm_load_q4k, MPP_TOKS)
 MPP_KERNEL(mpp_q4k_s, gemm_load_q4k, 16)
 MPP_KERNEL(mpp_q6k, gemm_load_q6k, MPP_TOKS)
 MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
+
+// Long passes: the same product with the unpacking overlapped (eight SIMD groups).
+#define MPPW_KERNEL(NAME, LOAD)                                                                                      \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
+                     device float* y [[buffer(3)]],                                                                  \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {         \
+        threadgroup half B[2][MK * MN];                                                                              \
+        uint row0 = tg.x * MN;                                                                                       \
+        uint tok0 = tg.y * MPP_TOKS;                                                                                 \
+        uint steps = a.cols / 64;                                                                                    \
+        /* SIMD groups 4..7 unpack step s + 1 while 0..3 multiply step s, a quarter of */                            \
+        /* the tokens each; one barrier a step. */                                                                   \
+        if (sg >= 4) {                                                                                               \
+            LOAD<half, MN, true>(w, a, row0, 0, 0, tix - 128, B[0]);                                                 \
+        }                                                                                                            \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+        constexpr uint QT = MPP_TOKS / 4;                                                                            \
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
+            QT, MN, MK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);        \
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;                                                     \
+        using BTensor = tensor<threadgroup half, extents<int32_t, MK, MN>, tensor_inline>;                           \
+        using ATensor = tensor<device half, extents<int32_t, MK, QT>, tensor_inline>;                                \
+        BTensor tb0(B[0], extents<int32_t, MK, MN>());                                                               \
+        BTensor tb1(B[1], extents<int32_t, MK, MN>());                                                               \
+        auto c = op.get_destination_cooperative_tensor<ATensor, BTensor, float>();                                   \
+        uint t0 = tok0 + (sg & 3) * QT;                                                                              \
+        const device half* xt = x + t0 * a.cols;                                                                     \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            c[i] = 0.0f;                                                                                             \
+        }                                                                                                            \
+        for (uint s = 0; s < steps; s++) {                                                                           \
+            if (sg < 4) {                                                                                            \
+                ATensor ta((device half*)(xt + s * 64), extents<int32_t, MK, QT>(), array<int32_t, 2>{1, int32_t(a.cols)});\
+                if ((s & 1) == 0) {                                                                                  \
+                    op.run(ta, tb0, c);                                                                              \
+                } else {                                                                                             \
+                    op.run(ta, tb1, c);                                                                              \
+                }                                                                                                    \
+            } else if (s + 1 < steps) {                                                                              \
+                LOAD<half, MN, true>(w, a, row0, (s + 1) / 4, (s + 1) % 4, tix - 128, B[(s + 1) & 1]);               \
+            }                                                                                                        \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
+        }                                                                                                            \
+        if (sg < 4) {                                                                                                \
+            for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                        \
+                if (c.is_valid_element(i)) {                                                                         \
+                    auto ix = c.get_multidimensional_index(i);                                                       \
+                    uint row = row0 + uint(ix[0]), t = t0 + uint(ix[1]);                                             \
+                    if (row < a.rows && t < a.n_tok) {                                                               \
+                        uint o = t * a.rows + row;                                                                   \
+                        y[o] = a.acc != 0 ? y[o] + c[i] : c[i];                                                      \
+                    }                                                                                                \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+    }
+
+MPPW_KERNEL(mppw_q4k, gemm_load_q4k)
+MPPW_KERNEL(mppw_q6k, gemm_load_q6k)
 #endif

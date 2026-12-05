@@ -89,6 +89,8 @@ struct Pipes {
     mpp: Option<[Obj; 2]>,
     /// The same with 16-token tiles, for short passes (drafting's check pass).
     mpp_small: Option<[Obj; 2]>,
+    /// The long-pass Metal 4 kernels with the unpacking overlapped: eight SIMD groups.
+    mppw: Option<[Obj; 2]>,
     rmsnorm: Obj,
     rope_store: Obj,
     silu_mul: Obj,
@@ -107,11 +109,13 @@ const MPP_SMALL_TOKENS: usize = 16;
 impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
     /// groups (128 threads) owns.
-    fn tiled(&self, kind: Kind, n: usize) -> (&Obj, usize, usize) {
-        match (&self.mpp, &self.mpp_small) {
-            (Some(_), Some(p)) if n <= MPP_SMALL_TOKENS => (&p[kind_index(kind)], MPP_ROWS, MPP_SMALL_TOKENS),
-            (Some(p), _) => (&p[kind_index(kind)], MPP_ROWS, MPP_TOKENS),
-            _ => (&self.gemm[kind_index(kind)], 32, 32),
+    /// ... and the SIMD groups of a thread group.
+    fn tiled(&self, kind: Kind, n: usize) -> (&Obj, (usize, usize, usize)) {
+        match (&self.mpp, &self.mpp_small, &self.mppw) {
+            (Some(_), Some(p), _) if n <= MPP_SMALL_TOKENS => (&p[kind_index(kind)], (MPP_ROWS, MPP_SMALL_TOKENS, 4)),
+            (Some(_), _, Some(p)) => (&p[kind_index(kind)], (MPP_ROWS, MPP_TOKENS, 8)),
+            (Some(p), _, _) => (&p[kind_index(kind)], (MPP_ROWS, MPP_TOKENS, 4)),
+            _ => (&self.gemm[kind_index(kind)], (32, 32, 4)),
         }
     }
 
@@ -391,6 +395,10 @@ impl Pipes {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
             },
+            mppw: match (std::env::var("ZEBRA_METAL_MPPW").as_deref() != Ok("0"), pipe("mppw_q4k"), pipe("mppw_q6k")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
             mpp_small: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k_s"), pipe("mpp_q6k_s")) {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
@@ -602,12 +610,12 @@ impl MetalSeq {
             to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
         }
         let tile_rows = if tiled {
-            let (tile, rows, toks) = m.pipes.tiled(w.kind, n);
+            let (tile, shape) = m.pipes.tiled(w.kind, n);
             e.pipeline(tile);
-            (rows, toks)
+            shape
         } else {
             e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
-            (0, 0)
+            (0, 0, 0)
         };
         e.buf(0, &w.buf, 0);
         // With a gate the input is silu(gate) * x (the feed-forward's middle).
@@ -625,7 +633,7 @@ impl MetalSeq {
         e.buf(3, y, 0);
         e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
         if tiled {
-            e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
+            e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
         } else {
             e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
         }
@@ -859,12 +867,12 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 }
             }
             let tile_rows = if tiled {
-                let (tile, rows, toks) = pipes.tiled(kind, n);
+                let (tile, shape) = pipes.tiled(kind, n);
                 e.pipeline(tile);
-                (rows, toks)
+                shape
             } else {
                 e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
-                (0, 0)
+                (0, 0, 0)
             };
             e.buf(0, &w, 0);
             e.buf(1, if halves { &xh } else { &xb }, 0);
@@ -872,7 +880,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             e.buf(3, &y, 0);
             e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
             if tiled {
-                e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
+                e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
             } else {
                 e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
             }
