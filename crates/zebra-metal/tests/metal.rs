@@ -3,7 +3,9 @@
 //! hosted macOS runners have one). Elsewhere this file is empty.
 #![cfg(target_os = "macos")]
 
+use std::sync::Arc;
 use zebra::gguf::Gguf;
+use zebra::lora::{Adapter, Delta, Mount, Target};
 use zebra::model::{Model, State};
 use zebra::quant::GgmlType;
 use zebra_metal::repack::{self, Kind};
@@ -283,5 +285,275 @@ fn check_shared(m: &Model, gm: &std::sync::Arc<MetalModel>, prompts: &[Vec<u32>]
         let peak = a.iter().fold(0f32, |x, y| x.max(y.abs())).max(1.0);
         let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         assert!(worst < 5e-3 * peak, "fast: sequence {i}: shared steps differ from solo by {worst} (tolerance {})", 5e-3 * peak);
+    }
+}
+
+/// The `lora` kernel alone against the same sums in f64: ranks on both sides of its
+/// reduction rounds (16 a round) up to the most it takes, widths that are and are
+/// not whole strides of its threads, one token and several, plain and gated input.
+#[test]
+fn lora_kernel_matches_the_reference() {
+    let mut seed = 0x0ddb_a11c_0ffe_e123u64;
+    let mut vals = |n: usize, amp: f32| -> Vec<f32> { (0..n).map(|_| ((rng(&mut seed) % 20001) as f32 / 10000.0 - 1.0) * amp).collect() };
+    for (rank, cols, rows, n, gated) in [(1, 256, 256, 1, false), (4, 256, 512, 5, false), (16, 3072, 1024, 1, false), (17, 3072, 3072, 3, false), (40, 8192, 3072, 2, true), (8, 3000, 1100, 4, true), (256, 512, 300, 2, false), (33, 100, 70, 7, true)] {
+        let (a, b) = (vals(rank * cols, 0.1), vals(rows * rank, 0.1));
+        let (x, g, y) = (vals(n * cols, 2.0), vals(n * cols, 2.0), vals(n * rows, 1.0));
+        let scale = 1.75f32;
+        let got = match zebra_metal::probe_lora(rank, cols, rows, &a, &b, scale, &x, gated.then_some(&g[..]), &y) {
+            Ok(v) => v,
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        for t in 0..n {
+            // The passes give the kernel the silu side first: silu(g) * x.
+            let input: Vec<f64> = (0..cols)
+                .map(|c| {
+                    let (xv, gv) = (x[t * cols + c] as f64, g[t * cols + c] as f64);
+                    if gated { gv / (1.0 + (-gv).exp()) * xv } else { xv }
+                })
+                .collect();
+            let z: Vec<f64> = (0..rank).map(|r| scale as f64 * (0..cols).map(|c| a[r * cols + c] as f64 * input[c]).sum::<f64>()).collect();
+            for o in 0..rows {
+                let term: f64 = (0..rank).map(|r| b[o * rank + r] as f64 * z[r]).sum();
+                let want = y[t * rows + o] as f64 + term;
+                let got = got[t * rows + o] as f64;
+                assert!((got - want).abs() <= 2e-5 * want.abs().max(term.abs()).max(1.0), "rank {rank} {rows}x{cols} n={n} gated={gated}: token {t} row {o}: got {got}, want {want}");
+            }
+        }
+    }
+}
+
+/// The fixture's mlx-lm adapter (rank 4, twelve matrices) and one made here: rank
+/// 40 on every matrix of every layer, so the kernel's ranks go through several of
+/// its reduction rounds. Its strength is modest on purpose: on this tiny random
+/// model the distance between the GPU's and the CPU's logits jumps at some token
+/// sequences, with or without adapters (the bare model is at four times the
+/// tolerance on tokens 11, 48, 85, 122), and a stronger random adapter moves such
+/// a jump onto the tokens used here. The kernel's own arithmetic is checked far
+/// more tightly in `lora_kernel_matches_the_reference`.
+fn adapters(m: &Model) -> Option<(Arc<Adapter>, Arc<Adapter>)> {
+    let weights = fixture("tiny-llama.lora.safetensors")?;
+    let config = String::from_utf8(fixture("tiny-llama.lora.json")?).unwrap();
+    let small = Arc::new(Adapter::from_mlx("fixture", &weights, Some(&config), m).unwrap());
+    let c = &m.cfg;
+    let (d, qd, kvd, ff) = (c.dim, c.heads * c.head_dim, c.kv_heads * c.head_dim, c.ff);
+    let mut seed = 0x51ed_2701_89ab_cdefu64;
+    let mut vals = |n: usize, amp: f32| -> Vec<f32> { (0..n).map(|_| ((rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * amp).collect() };
+    let (rank, amp) = (40, 0.02);
+    let mut wide = Adapter::empty("wide", 0.5, c.layers);
+    for l in 0..c.layers {
+        for (t, cols, rows) in [(Target::Q, d, qd), (Target::K, d, kvd), (Target::V, d, kvd), (Target::O, qd, d), (Target::Gate, d, ff), (Target::Up, d, ff), (Target::Down, ff, d)] {
+            wide.set(l, t, Delta::new(rank, cols, rows, vals(rank * cols, amp), vals(rows * rank, amp)));
+        }
+    }
+    Some((small, Arc::new(wide)))
+}
+
+fn on(set: &[(&Arc<Adapter>, f32)]) -> Vec<Mount> {
+    set.iter().map(|(a, s)| Mount { adapter: (*a).clone(), scale: *s }).collect()
+}
+
+/// With adapters mounted the GPU gives the CPU's logits (float reference mode)
+/// within the tolerance it keeps without them: token by token, a prompt at once,
+/// the every-token check pass, a roll back, the tiled prompt kernels, and the
+/// greedy chain. Unmounting gives the bare model back.
+#[test]
+fn adapters_match_the_cpu() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    zebra::cpu::set_exact(true);
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let Some((small, wide)) = adapters(&m) else { return };
+    let pool = zebra::host::Threads::new(2);
+    let v = m.cfg.vocab;
+    let toks = [1u32, 300, 301, 7, 42, 299, 3, 260, 5, 17, 290];
+    let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();
+    let cpu_rows = |set: Vec<Mount>, toks: &[u32]| {
+        let mut cpu = State::new(&m, 64);
+        cpu.mount(set).unwrap();
+        let mut rows = Vec::new();
+        for &t in toks {
+            rows.extend_from_slice(m.forward(&pool, &mut cpu, t));
+        }
+        rows
+    };
+    let bare = cpu_rows(Vec::new(), &toks);
+    let sets: [(&str, Vec<(&Arc<Adapter>, f32)>); 4] = [("fixture", vec![(&small, 1.0)]), ("wide", vec![(&wide, 1.0)]), ("fixture at 0.5", vec![(&small, 0.5)]), ("both", vec![(&small, 1.0), (&wide, 0.7)])];
+    for (name, set) in &sets {
+        let rows = cpu_rows(on(set), &toks);
+        let peak = rows.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+        let tol = 5e-3 * peak;
+        assert!(diff(&rows, &bare) > 10.0 * tol, "{name}: the adapters must change the logits for this test to mean anything");
+
+        // Token by token.
+        let mut a = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+        a.mount(on(set)).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            let d = diff(m.forward(&pool, &mut a, t), &rows[i * v..(i + 1) * v]);
+            assert!(d < tol, "{name}: token {i}: GPU differs from CPU by {d} (tolerance {tol})");
+        }
+        // The same sequence without them is the bare model again, and with them
+        // again what it was.
+        a.mount(Vec::new()).unwrap();
+        a.reset();
+        for (i, &t) in toks.iter().enumerate().take(3) {
+            let d = diff(m.forward(&pool, &mut a, t), &bare[i * v..(i + 1) * v]);
+            assert!(d < tol, "{name}: unmounted, token {i}: differs from the bare model by {d}");
+        }
+        a.mount(on(set)).unwrap();
+        a.reset();
+        let d = diff(m.forward(&pool, &mut a, toks[0]), &rows[..v]);
+        assert!(d < tol, "{name}: mounted again: differs by {d}");
+
+        // A batch, then the check pass over the rest, then a roll back.
+        let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+        b.mount(on(set)).unwrap();
+        let l = m.prefill(&pool, &mut b, &toks[..6]).to_vec();
+        assert!(diff(&l, &rows[5 * v..6 * v]) < tol, "{name}: batch: differs by {}", diff(&l, &rows[5 * v..6 * v]));
+        let all = m.verify(&pool, &mut b, &toks[6..]);
+        assert!(diff(&all, &rows[6 * v..]) < tol, "{name}: check pass: differs by {}", diff(&all, &rows[6 * v..]));
+        b.pos -= 2;
+        let again = m.verify(&pool, &mut b, &toks[9..]);
+        assert!(diff(&again, &rows[9 * v..]) < tol, "{name}: roll back: differs by {}", diff(&again, &rows[9 * v..]));
+
+        // A long prompt (the tiled kernels).
+        let want = cpu_rows(on(set), &long);
+        let want = &want[49 * v..];
+        let mut d = State::with_accel(&m, 64, Box::new(gm.seq_sized(64, 8).unwrap()));
+        d.mount(on(set)).unwrap();
+        let got = m.prefill(&pool, &mut d, &long).to_vec();
+        let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+        assert!(diff(&got, want) < 5e-3 * peak, "{name}: long prompt: differs by {}", diff(&got, want));
+
+        // Greedy chain: the GPU picks each next token and starts its pass ahead; the
+        // logits are bit for bit those of the same passes run one at a time.
+        let first = |l: &[f32]| l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+        let mut plain = State::with_accel(&m, 64, Box::new(gm.seq(64).unwrap()));
+        plain.mount(on(set)).unwrap();
+        let mut c = State::with_accel(&m, 64, Box::new(gm.seq(64).unwrap()));
+        c.mount(on(set)).unwrap();
+        m.prefill(&pool, &mut plain, &toks[..4]);
+        m.prefill(&pool, &mut c, &toks[..4]);
+        c.chain_greedy(true);
+        let mut t = toks[4];
+        for i in 0..20 {
+            let want = m.forward(&pool, &mut plain, t).to_vec();
+            let got = m.forward(&pool, &mut c, t);
+            assert!(got == &want[..], "{name}: chained token {i}: differs from the plain pass by {}", diff(got, &want));
+            t = first(got);
+        }
+        c.chain_greedy(false);
+    }
+    // A pass the chain started ahead under one set does not answer for the next set.
+    let mut c = State::with_accel(&m, 64, Box::new(gm.seq(64).unwrap()));
+    c.chain_greedy(true);
+    m.forward(&pool, &mut c, toks[0]);
+    c.mount(on(&[(&wide, 1.0)])).unwrap();
+    c.reset();
+    let rows = cpu_rows(on(&[(&wide, 1.0)]), &toks[..2]);
+    let peak = rows.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+    for (i, &t) in toks[..2].iter().enumerate() {
+        let d = diff(m.forward(&pool, &mut c, t), &rows[i * v..(i + 1) * v]);
+        assert!(d < 5e-3 * peak, "after a change of set, chained token {i}: differs by {d}");
+    }
+    c.chain_greedy(false);
+    assert!(gm.adapter_bytes() > 0);
+}
+
+/// Exact drafting with adapters: the check pass still gives bit for bit the logits
+/// of the one-token passes.
+#[test]
+fn exact_check_passes_with_adapters_equal_one_token_passes() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let Some((small, wide)) = adapters(&m) else { return };
+    gm.set_exact_drafting(true);
+    let pool = zebra::host::Threads::new(2);
+    let toks = [1u32, 300, 301, 7, 42, 299, 3, 260, 5, 17, 290, 11, 12];
+    let set = [(&small, 1.0), (&wide, 0.7)];
+    let mut one = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    one.mount(on(&set)).unwrap();
+    m.prefill(&pool, &mut one, &toks[..4]);
+    let mut rows = Vec::new();
+    for &t in &toks[4..] {
+        rows.extend_from_slice(m.forward(&pool, &mut one, t));
+    }
+    let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    b.mount(on(&set)).unwrap();
+    m.prefill(&pool, &mut b, &toks[..4]);
+    let all = m.verify(&pool, &mut b, &toks[4..]);
+    let worst = all.iter().zip(&rows).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(all == rows, "check pass differs from one-token passes by up to {worst}");
+}
+
+/// Shared steps whose sequences run different adapters (or none): with exact
+/// arithmetic each gets bit for bit the logits it gets alone, by default it stays
+/// within the kernels' tolerance.
+#[test]
+fn shared_steps_with_different_adapters_equal_solo_steps() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let Some((small, wide)) = adapters(&m) else { return };
+    let long = |n: u32, s: u32| -> Vec<u32> { (0..n).map(|i| 1 + (i * 37 + s) % 290).collect() };
+    let sets: [Vec<(&Arc<Adapter>, f32)>; 4] = [vec![(&small, 1.0)], vec![], vec![(&wide, 1.0), (&small, 0.5)], vec![(&wide, 0.3)]];
+    for prompts in [vec![vec![1, 300, 301, 7, 42], vec![1, 5, 17, 290, 11, 12, 299, 3]], vec![vec![1, 300, 301, 7, 42], vec![1, 5, 17, 290, 11, 12, 299, 3], vec![1, 260]], vec![long(70, 1), long(66, 2), long(90, 3), long(64, 4)]] {
+        let (m, gm, sets) = (&m, &gm, &sets);
+        let ctx = 128;
+        let gen = [3u32, 9, 27, 81, 100, 200, 250, 6, 8, 10];
+        let run = move |i: usize, p: &[u32]| {
+            let pool = zebra::host::Threads::new(1);
+            let mut s = State::with_accel(m, ctx, Box::new(gm.seq(ctx).unwrap()));
+            s.mount(on(&sets[i])).unwrap();
+            m.prefill(&pool, &mut s, p);
+            let mut rows = Vec::new();
+            for &t in &gen {
+                rows.extend_from_slice(m.forward(&pool, &mut s, t));
+            }
+            s.chain_greedy(false);
+            rows
+        };
+        let solo: Vec<Vec<f32>> = prompts.iter().enumerate().map(|(i, p)| run(i, p)).collect();
+        // The sets differ: so do the logits of the two sequences that share a prompt.
+        if prompts.len() == 2 {
+            let other = run(1, &prompts[0]);
+            assert!(diff(&solo[0], &other) > 0.05, "the adapter changed nothing");
+        }
+        let together = |exact: bool| -> Vec<Vec<f32>> {
+            gm.set_exact_drafting(exact);
+            gm.set_parallel(prompts.len());
+            let out = std::thread::scope(|sc| {
+                let hs: Vec<_> = prompts.iter().enumerate().map(|(i, p)| sc.spawn(move || run(i, p))).collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            gm.set_parallel(1);
+            gm.set_exact_drafting(false);
+            out
+        };
+        for (i, (a, b)) in solo.iter().zip(&together(true)).enumerate() {
+            let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(a == b, "exact: sequence {i} of {}: shared steps differ from solo by up to {worst}", prompts.len());
+        }
+        for (i, (a, b)) in solo.iter().zip(&together(false)).enumerate() {
+            let peak = a.iter().fold(0f32, |x, y| x.max(y.abs())).max(1.0);
+            let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(worst < 5e-3 * peak, "fast: sequence {i} of {}: shared steps differ from solo by {worst} (tolerance {})", prompts.len(), 5e-3 * peak);
+        }
     }
 }
