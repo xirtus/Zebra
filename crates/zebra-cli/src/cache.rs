@@ -26,6 +26,8 @@ const MAGIC: &[u8; 4] = b"ZKV1";
 const HEADER: u64 = 20;
 /// A file is used when it gives at least this many tokens more than the cache has.
 const MIN_GAIN: usize = 64;
+/// A held start is written again, longer, only when this many tokens or more follow it.
+const MIN_REWRITE: usize = 512;
 
 struct Entry {
     path: PathBuf,
@@ -213,6 +215,12 @@ impl PrefixStore for DiskStore {
         if toks.is_empty() || self.entries.iter().any(|e| e.toks.starts_with(toks)) {
             return;
         }
+        // A held file that lacks only a short end (a conversation's last reply, say)
+        // is good enough: reading that end again costs about what writing it all
+        // again would, and the write would come right before another request.
+        if self.entries.iter().any(|e| toks.starts_with(&e.toks) && toks.len() - e.toks.len() < MIN_REWRITE) {
+            return;
+        }
         let t0 = std::time::Instant::now();
         let saved = save(toks.len());
         let t_save = t0.elapsed().as_secs_f32();
@@ -348,8 +356,9 @@ mod tests {
         let mut a2 = a.clone();
         a2.extend(100..150);
         s.offer(&a, &mut |n| saved(n, 1));
-        s.offer(&a2, &mut |n| saved(n, 1));
-        assert_eq!(s.len(), 1, "the longer prompt holds its start");
+        s.offer(&a2, &mut |_| panic!("only a short end more than a held file"));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.find(&a2, 0).unwrap().0, 100);
         let b: Vec<u32> = (1000..1100).collect();
         let c: Vec<u32> = (2000..2100).collect();
         s.offer(&b, &mut |n| saved(n, 2));
@@ -357,6 +366,20 @@ mod tests {
         assert!(s.bytes() <= one * 2 + 1000);
         assert!(s.find(&c, 0).is_some(), "the newest stays");
         assert!(s.find(&a2, 0).is_none(), "the oldest went");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_continuation_replaces_its_start() {
+        let dir = tmp("longer");
+        let mut s = DiskStore::open(&dir, 1 << 30).unwrap();
+        let a: Vec<u32> = (0..100).collect();
+        let mut a2 = a.clone();
+        a2.extend(1000..1000 + MIN_REWRITE as u32);
+        s.offer(&a, &mut |n| saved(n, 1));
+        s.offer(&a2, &mut |n| saved(n, 1));
+        assert_eq!(s.len(), 1, "the longer prompt holds its start");
+        assert_eq!(s.find(&a2, 0).unwrap().0, a2.len() - 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
