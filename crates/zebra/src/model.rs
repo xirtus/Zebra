@@ -721,7 +721,30 @@ impl Model<'_> {
         all
     }
 
+    /// Runs `tokens` like `prefill` and returns what the last layer leaves for every
+    /// one of them, after the output norm (`tokens.len() * dim`): the vectors text
+    /// embeddings are pooled from. The output layer is not run, so `s.logits` keeps
+    /// what it had. On the CPU only: `None` for a state that runs on a device, which
+    /// hands out logits and nothing before them.
+    pub fn hidden(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Option<Vec<f32>> {
+        if s.accel.is_some() {
+            return None;
+        }
+        let d = self.cfg.dim;
+        let mut out = vec![0f32; tokens.len() * d];
+        for (toks, o) in tokens.chunks(Model::batch()).zip(out.chunks_mut(Model::batch() * d)) {
+            self.chunk(pool, s, toks, None, false, Some(o));
+        }
+        Some(out)
+    }
+
     fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool) {
+        self.chunk(pool, s, tokens, all, logits, None)
+    }
+
+    /// One pass over `tokens`. `all`: every token's logits; `logits`: the last
+    /// token's, in `s.logits`; `hidden`: every token's normed last-layer vector (CPU).
+    fn chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool, hidden: Option<&mut [f32]>) {
         let c = &self.cfg;
         let n = tokens.len();
         if let Some(a) = s.accel.as_mut() {
@@ -741,7 +764,7 @@ impl Model<'_> {
             s.pos += n;
             return;
         }
-        if n == 1 {
+        if n == 1 && hidden.is_none() {
             self.forward(pool, s, tokens[0]);
             if let Some(all) = all {
                 all.copy_from_slice(&s.logits);
@@ -865,6 +888,11 @@ impl Model<'_> {
                         }
                     }
                 }
+            }
+        }
+        if let Some(h) = hidden {
+            for t in 0..n {
+                ops::rmsnorm(&mut h[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
             }
         }
         if let Some(all) = all {

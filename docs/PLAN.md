@@ -59,7 +59,8 @@ that matters.
 | Z9 | llama.cpp parity in CI: build llama.cpp (MIT) in CI only and compare logits on real small models | CI |
 
 Also on the list: Gemma / Phi-3 / DeepSeek architectures, IQ quant formats, speculative
-decoding, LoRA, embeddings endpoint, grammar-constrained sampling.
+decoding, LoRA, grammar-constrained sampling, embeddings read on the GPU (the
+endpoint and log-probabilities are in: `crates/zebra/src/logprob.rs`).
 
 ## GPU ABI (with the Satin/Bobbin thread)
 
