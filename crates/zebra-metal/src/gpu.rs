@@ -100,9 +100,14 @@ struct Pipes {
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
+    /// One token's attention in chunks of keys, then the chunks added.
+    attend_part: Obj,
+    attend_join: Obj,
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
+/// Keys a thread group of `attend_part` takes (DCH in the kernel source).
+const DCH: usize = 64;
 const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 64;
 /// Tokens a tile of the short-pass kernels (`mpp_*_s`).
@@ -425,6 +430,8 @@ impl Pipes {
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?],
             attend: pipe("attend")?,
+            attend_part: pipe("attend_part")?,
+            attend_join: pipe("attend_join")?,
             attend_tile: match (std::env::var("ZEBRA_METAL_ATT_TILE").as_deref() != Ok("0"), pipe("attend_tile_64"), pipe("attend_tile_128")) {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
@@ -443,6 +450,8 @@ pub struct MetalSeq {
     batch: usize,
     /// Fewest tokens a pass needs to use the tiled prompt kernels.
     gemm_min: usize,
+    /// Whether one token's attention runs in chunks of keys (attend_part/join).
+    split: bool,
     /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
     profile: Option<Box<Profile>>,
     x: Buf,
@@ -608,6 +617,7 @@ impl MetalSeq {
             cap,
             batch,
             gemm_min: m.pipes.gemm_min(),
+            split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -749,6 +759,15 @@ impl MetalSeq {
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
                     e.dispatch((m.heads, n.div_ceil(32), 1), (32, 4, 1));
+                }
+                // One token after a long context: chunks of DCH keys on many thread
+                // groups. The parts (heads * chunks * (hd + 2) floats) fit the scores'
+                // scratch (heads * cap). ZEBRA_METAL_SPLIT=0 keeps one group a head.
+                _ if n == 1 && pos + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split => {
+                    e.pipeline(&m.pipes.attend_part);
+                    e.dispatch((m.heads, (pos + 1).div_ceil(DCH), 1), (256, 1, 1));
+                    e.pipeline(&m.pipes.attend_join);
+                    e.dispatch((m.heads, 1, 1), (256, 1, 1));
                 }
                 _ => e.dispatch((m.heads, n, 1), (256, 1, 1)),
             }

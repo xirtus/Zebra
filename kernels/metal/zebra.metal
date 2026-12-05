@@ -571,6 +571,120 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
     }
 }
 
+// One generated token's attention split over chunks of DCH keys, so that a long
+// context keeps the whole GPU busy (one thread group a head used 24 of them):
+// attend_part takes one (head, chunk), four threads a key for the scores and 4
+// dimensions x 1/8 of the chunk a thread for the values, and leaves the chunk's
+// unnormalised output, its largest score and its sum of exponentials in `part`
+// ([head][chunk][hd], then [head][chunk] maxima, then sums); attend_join adds the
+// chunks of a head. Heads up to 256 wide, a multiple of 32.
+#define DCH 64
+
+kernel void attend_part(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                        const device half* vc [[buffer(2)]], device float* part [[buffer(3)]],
+                        constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                        uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[256];
+    threadgroup float sc[DCH];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    uint h = tg.x, c = tg.y;
+    uint n = a.pos0 + 1;
+    uint chunks = (n + DCH - 1) / DCH;
+    uint j0 = c * DCH, j1 = min(n, j0 + DCH);
+    uint ko = (h / a.group) * a.hd;
+    for (uint i = tix; i < a.hd; i += 256) {
+        qs[i] = q[h * a.hd + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Scores: key j0 + tix / 4, a quarter of the dimensions a thread.
+    uint kk = tix >> 2, qq = tix & 3;
+    uint j = j0 + kk;
+    float d = 0.0f;
+    if (j < j1) {
+        uint w = a.hd / 4;
+        const device half* kj = kc + j * a.kvd + ko + qq * w;
+        for (uint i = 0; i < w; i += 4) {
+            d += dot(float4(qs[qq * w + i], qs[qq * w + i + 1], qs[qq * w + i + 2], qs[qq * w + i + 3]), float4(*(const device half4*)(kj + i)));
+        }
+    }
+    d += simd_shuffle_xor(d, 1);
+    d += simd_shuffle_xor(d, 2);
+    float s = j < j1 ? d * a.scale : -3.0e38f;
+    if (qq == 0) {
+        sc[kk] = s;
+    }
+    float mx = simd_max(s);
+    if (lid == 0) {
+        red[sgi] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (uint i = 1; i < 8; i++) {
+        mx = max(mx, red[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float e = (qq == 0 && j < j1) ? exp(s - mx) : 0.0f;
+    if (qq == 0) {
+        sc[kk] = e;
+    }
+    float sum = simd_sum(e);
+    if (lid == 0) {
+        red[sgi] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+    for (uint i = 0; i < 8; i++) {
+        sum += red[i];
+    }
+    // Values: 4 dimensions and every slices-th key of the chunk a thread.
+    uint groups = a.hd / 4, slices = 256 / groups;
+    uint g = tix % groups, k = tix / groups;
+    const device half* vp = vc + ko + g * 4;
+    float4 o = 0.0f;
+    for (uint jj = j0 + k; jj < j1; jj += slices) {
+        o += sc[jj - j0] * float4(*(const device half4*)(vp + jj * a.kvd));
+    }
+    acc[tix] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k == 0) {
+        for (uint i = 1; i < slices; i++) {
+            o += acc[i * groups + g];
+        }
+        *(device float4*)(part + (h * chunks + c) * a.hd + g * 4) = o;
+    }
+    if (tix == 0) {
+        part[a.heads * chunks * a.hd + h * chunks + c] = mx;
+        part[a.heads * chunks * (a.hd + 1) + h * chunks + c] = sum;
+    }
+}
+
+kernel void attend_join(const device float* part [[buffer(3)]], device float* out [[buffer(4)]],
+                        constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint tix [[thread_index_in_threadgroup]]) {
+    uint h = tg.x;
+    uint n = a.pos0 + 1;
+    uint chunks = (n + DCH - 1) / DCH;
+    const device float* m = part + a.heads * chunks * a.hd + h * chunks;
+    const device float* l = part + a.heads * chunks * (a.hd + 1) + h * chunks;
+    float mx = -3.0e38f;
+    for (uint c = 0; c < chunks; c++) {
+        mx = max(mx, m[c]);
+    }
+    float sum = 0.0f;
+    for (uint c = 0; c < chunks; c++) {
+        sum += exp(m[c] - mx) * l[c];
+    }
+    for (uint e = tix; e < a.hd; e += 256) {
+        float o = 0.0f;
+        for (uint c = 0; c < chunks; c++) {
+            o += exp(m[c] - mx) * part[(h * chunks + c) * a.hd + e];
+        }
+        out[h * a.hd + e] = o / sum;
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Prompt reading: Y[token][row] = sum over columns of X[token][col] * W[row][col] as a
 // tiled matrix product (the shape of MLX's "steel" kernels). A thread group of four
