@@ -11,6 +11,9 @@
 //! Log-probabilities in OpenAI's two shapes: `logprobs: true` with `top_logprobs: N`
 //! on chat, `logprobs: N` on completions (N up to 20), where `echo: true` also scores
 //! the prompt's own tokens (with `max_tokens: 0`: scoring only).
+//! Both take `"crafts": ["ID", {"id": "ID", "scale": 0.5}]`: the LoRA adapters,
+//! of those the server was started with (`--craft ID=DIR`, `--crafts DIR`), that
+//! this request runs with. A request without the field runs the bare model.
 //! One model, one generation at a time (requests queue); the KV cache is reused when
 //! a request extends the previous conversation. Every connection has its own thread.
 //! A client that hangs up (while queued, while its prompt is read, or while the reply
@@ -28,6 +31,7 @@ use zebra::host::Threads;
 use zebra::json::Json;
 use zebra::logprob::{self, Pooling, TokenLogprob};
 use zebra::model::{Model, State};
+use zebra::lora::{Adapter, Mount};
 use zebra::session::{Finish, Params, Session};
 use zebra::tokenizer::Tokenizer;
 
@@ -47,6 +51,8 @@ pub struct Server {
     /// The CPU state embeddings are read with, made at the first request for one and
     /// as long as the longest text asked for so far.
     pub embed: Mutex<Option<State>>,
+    /// The adapters requests may mount, by id.
+    pub crafts: Vec<std::sync::Arc<Adapter>>,
 }
 
 /// Most rivals reported per token (OpenAI's own limit on chat).
@@ -353,6 +359,33 @@ fn tool_calls_json(calls: &[chat::ToolCall], with_index: bool) -> Json {
 }
 
 impl Server {
+    /// The adapters a request asks for: `"crafts"` is a list of ids, or of
+    /// `{"id", "scale"}` (scale 1 = as trained). An id the server does not hold
+    /// is an error, never the bare model in its place.
+    fn mounts(&self, b: &Json) -> Result<Vec<Mount>, String> {
+        let list = match b.get("crafts") {
+            None | Some(Json::Null) => return Ok(Vec::new()),
+            Some(Json::Arr(a)) => a,
+            Some(_) => return Err("crafts must be a list".into()),
+        };
+        let mut out: Vec<Mount> = Vec::new();
+        for c in list {
+            let (id, scale) = match c {
+                Json::Str(s) => (s.as_str(), 1.0),
+                _ => (c.get("id").and_then(|v| v.str()).ok_or("each craft is an id or {\"id\", \"scale\"}")?, c.get("scale").and_then(|v| v.num()).unwrap_or(1.0) as f32),
+            };
+            let adapter = self.crafts.iter().find(|a| a.id == id).ok_or_else(|| format!("craft {id} is not loaded on this server"))?;
+            if out.iter().any(|m| m.adapter.id == id) {
+                return Err(format!("craft {id} is listed twice"));
+            }
+            if !scale.is_finite() {
+                return Err(format!("craft {id}: scale must be a number"));
+            }
+            out.push(Mount { adapter: adapter.clone(), scale });
+        }
+        Ok(out)
+    }
+
     fn handle(&self, mut stream: TcpStream) {
         let n = self.served.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
@@ -377,7 +410,7 @@ impl Server {
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let m = Json::obj(vec![
                     ("object", Json::s("list")),
-                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into())])])),
+                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into()), ("crafts", Json::Arr(self.crafts.iter().map(|c| Json::s(&c.id)).collect()))])])),
                 ]);
                 respond(&mut stream, 200, &m.to_string());
             }
@@ -444,6 +477,10 @@ impl Server {
             Some(_) if is_chat => chat_logprobs(self.tok, &o.logprobs),
             Some(k) => text_logprobs(self.tok, &o.logprobs, k > 0),
         };
+        let mounts = match self.mounts(&b) {
+            Ok(m) => m,
+            Err(e) => return error(stream, 400, &e),
+        };
         let streaming = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
         let id = format!("chatcmpl-{}", now());
         let (object, chunk_object) = if is_chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
@@ -471,6 +508,9 @@ impl Server {
             std::thread::sleep(Duration::from_millis(20));
         };
         note.queued_ms = start.elapsed().as_millis();
+        if let Err(e) = session.mount(mounts) {
+            return error(stream, 400, e);
+        }
         note.status = 200;
         let why = std::cell::Cell::new("");
         let alive = || {

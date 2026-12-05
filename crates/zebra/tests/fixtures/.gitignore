@@ -2,3 +2,5 @@
 *.logits
 *.logprobs
 *.embed
+*.safetensors
+*.json

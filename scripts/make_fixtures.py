@@ -15,8 +15,12 @@ Outputs (crates/zebra/tests/fixtures/):
   *.logits         f32 LE [len(TOKENS), vocab] reference logits
   *.logprobs       f32 LE [len(TOKENS), vocab] log-softmax of the f64 logits
   *.embed          f32 LE [2, dim] unit-length embeddings of TOKENS: mean-pooled, last token
+  *.lora.safetensors, *.lora.json   an mlx-lm style LoRA adapter for each model
+  *.lora.logits    reference logits with the adapter folded into the weights
 """
+import json
 import os
+import struct
 import sys
 
 import numpy as np
@@ -302,7 +306,55 @@ def model(path, arch, moe, extras=None):
     np.stack([unit(hidden.mean(axis=0)), unit(hidden[-1])]).astype(np.float32).tofile(path.replace(".gguf", ".embed"))
     W.exact = False
     forward(m, TOKENS).tofile(path.replace(".gguf", ".q8.logits"))
+    W.exact = True
+    lora(path, m, moe)
     return logits
+
+
+LORA_SCALE = 2.5
+LORA_RNG = np.random.RandomState(4321)  # its own stream: the models' weights stay as they were
+
+
+def lora(path, m, moe):
+    """An adapter as mlx-lm saves it (lora_a [in, rank], lora_b [rank, out], rows in
+    the checkpoint's order) and the logits of the model with it folded in.
+
+    A GGUF `llama` file has each head's query and key rows rearranged so that
+    neighbours rotate (llama.cpp's convert script: reshape(heads, 2, hd/2, ...)
+    .swapaxes(1, 2)); the fold applies that to the adapter's rows too."""
+    c = m["cfg"]
+    names = {"wq": "self_attn.q_proj", "wk": "self_attn.k_proj", "wv": "self_attn.v_proj", "wo": "self_attn.o_proj"}
+    if not moe:
+        names.update({"gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj"})
+    tensors = {}
+    for li, L in enumerate(m["layers"]):
+        for i, (key, mod) in enumerate(names.items()):
+            if li == 1 and key in ("wv", "up"):
+                continue  # an adapter need not cover every matrix
+            rows, cols = L[key].deq.shape
+            rank = 3 + (i + li) % 3
+            half = (i + li) % 2 == 0
+            a = (LORA_RNG.standard_normal((cols, rank)) * 0.08).astype(np.float16 if half else np.float32)
+            b = (LORA_RNG.standard_normal((rank, rows)) * 0.08).astype(np.float32 if half else np.float16)
+            tensors[f"model.layers.{li}.{mod}.lora_a"] = a
+            tensors[f"model.layers.{li}.{mod}.lora_b"] = b
+            delta = LORA_SCALE * (a.astype(np.float64) @ b.astype(np.float64)).T
+            if key in ("wq", "wk") and not c["neox"]:
+                heads = c["heads"] if key == "wq" else c["kv"]
+                delta = delta.reshape(heads, 2, rows // heads // 2, cols).swapaxes(1, 2).reshape(rows, cols)
+            L[key] = W(L[key].deq + delta, L[key].qtype)
+    head, blob = {"__metadata__": {"format": "mlx"}}, b""
+    for name, t in tensors.items():
+        raw = t.tobytes()
+        head[name] = {"dtype": "F16" if t.dtype == np.float16 else "F32", "shape": list(t.shape), "data_offsets": [len(blob), len(blob) + len(raw)]}
+        blob += raw
+    hj = json.dumps(head).encode()
+    hj += b" " * (-len(hj) % 8)
+    with open(path.replace(".gguf", ".lora.safetensors"), "wb") as f:
+        f.write(struct.pack("<Q", len(hj)) + hj + blob)
+    with open(path.replace(".gguf", ".lora.json"), "w") as f:
+        json.dump({"fine_tune_type": "lora", "num_layers": len(m["layers"]), "lora_parameters": {"rank": 4, "scale": LORA_SCALE, "dropout": 0.0}}, f)
+    forward(m, TOKENS).tofile(path.replace(".gguf", ".lora.logits"))
 
 
 def quants(path):

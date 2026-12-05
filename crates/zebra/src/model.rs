@@ -6,6 +6,7 @@
 //! only the small norm vectors are copied out as f32.
 
 use crate::gguf::Gguf;
+use crate::lora::{self, Mount, Target};
 use crate::ops::{self, Mat, Pool, RopeKind};
 use crate::quant::{self, Act, GgmlType};
 use crate::{Error, Result};
@@ -314,6 +315,14 @@ pub trait Accel: Send {
     /// While greedy chaining is on: whether the next token's pass may be started
     /// ahead (`false` when the caller may check guesses next instead).
     fn chain_next(&mut self, _on: bool) {}
+    /// Runs the passes that follow with `set` of adapters (empty: the bare model):
+    /// after every corrected matrix's product the device adds
+    /// `adapter.scale * mount.scale * B (A x)`, as the CPU passes do. The keys and
+    /// values the device holds came from the set before; the caller starts the
+    /// sequence again. A device without a side path refuses a set that is not empty.
+    fn mount(&mut self, set: &[Mount]) -> core::result::Result<(), &'static str> {
+        if set.is_empty() { Ok(()) } else { Err("this device takes no adapters (start with --cpu)") }
+    }
 }
 
 /// Everything one sequence's decoding needs between tokens.
@@ -343,6 +352,10 @@ pub struct State {
     pub expert_hits: Vec<u32>,
     /// Set by [`State::with_accel`]: the device that runs this sequence.
     accel: Option<Box<dyn Accel>>,
+    /// The adapters this sequence runs with (see [`State::mount`]).
+    lora: Vec<Mount>,
+    /// Scratch for the adapters' side path.
+    lora_z: Vec<f32>,
 }
 
 impl State {
@@ -405,7 +418,28 @@ impl State {
             logits: vec![0.0; c.vocab],
             expert_hits: vec![0; c.layers * c.experts],
             accel,
+            lora: Vec::new(),
+            lora_z: Vec::new(),
         }
+    }
+
+    /// Runs this sequence with `set` (empty: the bare model) from the next token
+    /// on. Keys and values computed under another set are another model's: the
+    /// caller starts the sequence again (`reset`) when the set changes, as
+    /// [`crate::session::Session::mount`] does. A sequence that runs on a device
+    /// hands the set to it; `Err` (the set before stays) when the device cannot
+    /// run it.
+    pub fn mount(&mut self, set: Vec<Mount>) -> core::result::Result<(), &'static str> {
+        if let Some(a) = self.accel.as_mut() {
+            a.mount(&set)?;
+        }
+        self.lora = set;
+        Ok(())
+    }
+
+    /// The adapters this sequence runs with.
+    pub fn mounted(&self) -> &[Mount] {
+        &self.lora
     }
 
     pub fn reset(&mut self) {
@@ -608,6 +642,11 @@ impl Model<'_> {
             ops::matvec(pool, &l.wq, &mut s.a_dim, &mut s.q);
             ops::matvec(pool, &l.wk, &mut s.a_dim, &mut s.k);
             ops::matvec(pool, &l.wv, &mut s.a_dim, &mut s.v);
+            if !s.lora.is_empty() {
+                lora::add(&s.lora, li, Target::Q, &s.a_dim.f, &mut s.q, &mut s.lora_z);
+                lora::add(&s.lora, li, Target::K, &s.a_dim.f, &mut s.k, &mut s.lora_z);
+                lora::add(&s.lora, li, Target::V, &s.a_dim.f, &mut s.v, &mut s.lora_z);
+            }
             add_bias(&mut s.q, &l.bq);
             add_bias(&mut s.k, &l.bk);
             add_bias(&mut s.v, &l.bv);
@@ -645,6 +684,7 @@ impl Model<'_> {
             }
             s.a_q.set(&s.att_out);
             ops::matvec(pool, &l.wo, &mut s.a_q, &mut s.xb);
+            lora::add(&s.lora, li, Target::O, &s.a_q.f, &mut s.xb, &mut s.lora_z);
             for i in 0..c.dim {
                 s.x[i] += s.xb[i];
             }
@@ -653,7 +693,7 @@ impl Model<'_> {
             s.a_dim.set(&s.xb);
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    self.swiglu(pool, s, gate, up, down, c.ff);
+                    self.swiglu(pool, s, gate, up, down, c.ff, Some(li));
                     for i in 0..c.dim {
                         s.x[i] += s.xb[i];
                     }
@@ -803,6 +843,9 @@ impl Model<'_> {
             ops::matmat(pool, &l.wq, &mut acts, &mut q, qd);
             ops::matmat(pool, &l.wk, &mut acts, &mut k, kvd);
             ops::matmat(pool, &l.wv, &mut acts, &mut v, kvd);
+            lora::add_rows(pool, &s.lora, li, Target::Q, &acts, &mut q, qd);
+            lora::add_rows(pool, &s.lora, li, Target::K, &acts, &mut k, kvd);
+            lora::add_rows(pool, &s.lora, li, Target::V, &acts, &mut v, kvd);
             let base = li * s.ctx * kvd;
             {
                 let (qp, kp, vp) = (P(q.as_mut_ptr()), P(k.as_mut_ptr()), P(v.as_mut_ptr()));
@@ -855,6 +898,7 @@ impl Model<'_> {
             }
             set(&mut acts_q, &att, qd);
             ops::matmat(pool, &l.wo, &mut acts_q, &mut xb, d);
+            lora::add_rows(pool, &s.lora, li, Target::O, &acts_q, &mut xb, d);
             add_rows(pool, &mut x, &xb, d);
             norm_rows(pool, &mut xb, &x, d, &l.ffn_norm, c.eps);
             match &l.ffn {
@@ -862,6 +906,8 @@ impl Model<'_> {
                     set(&mut acts, &xb, d);
                     ops::matmat(pool, gate, &mut acts, &mut hb, ff);
                     ops::matmat(pool, up, &mut acts, &mut hb2, ff);
+                    lora::add_rows(pool, &s.lora, li, Target::Gate, &acts, &mut hb, ff);
+                    lora::add_rows(pool, &s.lora, li, Target::Up, &acts, &mut hb2, ff);
                     {
                         // Per token, across the pool.
                         let hp = P(hb.as_mut_ptr());
@@ -876,6 +922,7 @@ impl Model<'_> {
                     }
                     set(&mut acts_ff, &hb, ff);
                     ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
+                    lora::add_rows(pool, &s.lora, li, Target::Down, &acts_ff, &mut xb, d);
                     add_rows(pool, &mut x, &xb, d);
                 }
                 Ffn::Moe { .. } => {
@@ -933,7 +980,7 @@ impl Model<'_> {
         for &(e, w) in &picked {
             s.expert_hits[li * c.experts + e] += 1;
             let w = if c.expert_norm { w / total } else { w };
-            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff);
+            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff, None);
             for i in 0..c.dim {
                 s.moe_acc[i] += w * s.xb[i];
             }
@@ -941,12 +988,21 @@ impl Model<'_> {
         &s.moe_acc
     }
 
-    /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`.
-    fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize) {
+    /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`; `layer` is the dense
+    /// layer whose mounted adapters apply (experts take none).
+    fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize, layer: Option<usize>) {
+        let li = layer.filter(|_| !s.lora.is_empty());
         ops::matvec(pool, gate, &mut s.a_dim, &mut s.hb[..ff]);
         ops::matvec(pool, up, &mut s.a_dim, &mut s.hb2[..ff]);
+        if let Some(li) = li {
+            lora::add(&s.lora, li, Target::Gate, &s.a_dim.f, &mut s.hb[..ff], &mut s.lora_z);
+            lora::add(&s.lora, li, Target::Up, &s.a_dim.f, &mut s.hb2[..ff], &mut s.lora_z);
+        }
         ops::silu_mul(&mut s.hb[..ff], &s.hb2[..ff]);
         s.a_ff.set(&s.hb[..ff]);
         ops::matvec(pool, down, &mut s.a_ff, &mut s.xb);
+        if let Some(li) = li {
+            lora::add(&s.lora, li, Target::Down, &s.a_ff.f, &mut s.xb, &mut s.lora_z);
+        }
     }
 }

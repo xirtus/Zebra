@@ -62,6 +62,9 @@ Also on the list: Gemma / Phi-3 / DeepSeek architectures, IQ quant formats, spec
 decoding, LoRA, grammar-constrained sampling, embeddings read on the GPU (the
 endpoint and log-probabilities are in: `crates/zebra/src/logprob.rs`).
 
+LoRA: adapters stay apart from the weights (`crates/zebra/src/lora.rs`) and are picked per
+request (`"crafts"`). Done on the CPU; the Metal passes are next.
+
 ## GPU ABI (with the Satin/Bobbin thread)
 
 Kernels are SPIR-V compute with set 0 storage buffers and one push-constant block of at
