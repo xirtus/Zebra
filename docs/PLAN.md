@@ -61,6 +61,9 @@ that matters.
 Also on the list: Gemma / Phi-3 / DeepSeek architectures, IQ quant formats, speculative
 decoding, LoRA, embeddings endpoint, grammar-constrained sampling.
 
+LoRA: adapters stay apart from the weights (`crates/zebra/src/lora.rs`) and are picked per
+request (`"crafts"`). Done on the CPU; the Metal passes are next.
+
 ## GPU ABI (with the Satin/Bobbin thread)
 
 Kernels are SPIR-V compute with set 0 storage buffers and one push-constant block of at

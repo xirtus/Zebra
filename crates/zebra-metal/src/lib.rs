@@ -16,7 +16,7 @@ mod objc;
 mod gpu;
 
 #[cfg(target_os = "macos")]
-pub use gpu::{probe_mat, MetalModel, MetalSeq};
+pub use gpu::{probe_lora, probe_mat, MetalModel, MetalSeq};
 
 /// The kernels' source text.
 pub const KERNELS: &str = include_str!("../../../kernels/metal/zebra.metal");

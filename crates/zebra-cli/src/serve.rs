@@ -6,6 +6,9 @@
 //!   POST /v1/chat/completions   (messages, tools, stream, temperature, top_p, top_k,
 //!                                max_tokens / max_completion_tokens, stop, seed)
 //!   POST /v1/completions        (prompt, same sampling fields)
+//! Both take `"crafts": ["ID", {"id": "ID", "scale": 0.5}]`: the LoRA adapters,
+//! of those the server was started with (`--craft ID=DIR`, `--crafts DIR`), that
+//! this request runs with. A request without the field runs the bare model.
 //! One model, one generation at a time (requests queue); the KV cache is reused when
 //! a request extends the previous conversation. Every connection has its own thread.
 //! A client that hangs up (while queued, while its prompt is read, or while the reply
@@ -21,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zebra::chat::{self, Family, Message};
 use zebra::host::Threads;
 use zebra::json::Json;
+use zebra::lora::{Adapter, Mount};
 use zebra::session::{Finish, Params, Session};
 
 pub struct Server {
@@ -36,6 +40,12 @@ pub struct Server {
     pub served: AtomicUsize,
     /// Whether ChatML models may think when a request does not say (`--no-think` sets false).
     pub think: bool,
+    /// The adapters requests may mount, by id.
+    pub crafts: Vec<std::sync::Arc<Adapter>>,
+    /// Crafts mounted for requests that send no `crafts` field (`--mount ID[=SCALE]`).
+    pub mount_default: Vec<Mount>,
+    /// EGM organs (`--organ`), reached at /v1/organs.
+    pub organs: Vec<crate::organs::Organ>,
 }
 
 /// Watches whether the client is still there, without blocking or taking data.
@@ -238,6 +248,33 @@ fn tool_calls_json(calls: &[chat::ToolCall], with_index: bool) -> Json {
 }
 
 impl Server {
+    /// The adapters a request asks for: `"crafts"` is a list of ids, or of
+    /// `{"id", "scale"}` (scale 1 = as trained). An id the server does not hold
+    /// is an error, never the bare model in its place.
+    fn mounts(&self, b: &Json) -> Result<Vec<Mount>, String> {
+        let list = match b.get("crafts") {
+            None | Some(Json::Null) => return Ok(self.mount_default.clone()),
+            Some(Json::Arr(a)) => a,
+            Some(_) => return Err("crafts must be a list".into()),
+        };
+        let mut out: Vec<Mount> = Vec::new();
+        for c in list {
+            let (id, scale) = match c {
+                Json::Str(s) => (s.as_str(), 1.0),
+                _ => (c.get("id").and_then(|v| v.str()).ok_or("each craft is an id or {\"id\", \"scale\"}")?, c.get("scale").and_then(|v| v.num()).unwrap_or(1.0) as f32),
+            };
+            let adapter = self.crafts.iter().find(|a| a.id == id).ok_or_else(|| format!("craft {id} is not loaded on this server"))?;
+            if out.iter().any(|m| m.adapter.id == id) {
+                return Err(format!("craft {id} is listed twice"));
+            }
+            if !scale.is_finite() {
+                return Err(format!("craft {id}: scale must be a number"));
+            }
+            out.push(Mount { adapter: adapter.clone(), scale });
+        }
+        Ok(out)
+    }
+
     fn handle(&self, mut stream: TcpStream) {
         let n = self.served.fetch_add(1, Ordering::Relaxed) + 1;
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
@@ -262,12 +299,17 @@ impl Server {
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let m = Json::obj(vec![
                     ("object", Json::s("list")),
-                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into())])])),
+                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into()), ("crafts", Json::Arr(self.crafts.iter().map(|c| Json::s(&c.id)).collect()))])])),
                 ]);
                 respond(&mut stream, 200, &m.to_string());
             }
             ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true, start, &mut note),
             ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false, start, &mut note),
+            ("GET", "/v1/organs") => {
+                let data = Json::Arr(self.organs.iter().map(crate::organs::describe).collect());
+                respond(&mut stream, 200, &Json::obj(vec![("object", Json::s("list")), ("data", data)]).to_string());
+            }
+            ("POST", p) if p.starts_with("/v1/organs/") => self.organ(&mut stream, &p["/v1/organs/".len()..], &req.body, &mut note),
             _ => {
                 note.status = 404;
                 error(&mut stream, 404, "no such endpoint")
@@ -289,6 +331,41 @@ impl Server {
                 note.queued_ms,
                 note.made as f64 * 1000.0 / gen_ms as f64
             );
+        }
+    }
+
+    /// `POST /v1/organs/ID/settle` or `/v1/organs/ID/layout` (see `organs.rs`). Organs
+    /// are small and run on the request's own thread, beside any chat in progress.
+    fn organ(&self, stream: &mut TcpStream, rest: &str, body: &[u8], note: &mut Note) {
+        let Some((id, op)) = rest.split_once('/') else {
+            note.status = 404;
+            return error(stream, 404, "use /v1/organs/ID/settle or /v1/organs/ID/layout");
+        };
+        let Some(x) = self.organs.iter().find(|o| o.id == id) else {
+            note.status = 404;
+            return error(stream, 404, &format!("no organ {id:?} (start zebra serve with --organ {id}=FILE)"));
+        };
+        let b = match std::str::from_utf8(body).ok().map(Json::parse) {
+            Some(Ok(b)) => b,
+            _ => {
+                note.status = 400;
+                return error(stream, 400, "body must be JSON");
+            }
+        };
+        let r = match op {
+            "settle" => crate::organs::settle(&x.organ, &b),
+            "layout" => crate::organs::layout(&x.organ, &b),
+            _ => {
+                note.status = 404;
+                return error(stream, 404, "use settle or layout");
+            }
+        };
+        match r {
+            Ok(j) => respond(stream, 200, &j.to_string()),
+            Err(e) => {
+                note.status = 400;
+                error(stream, 400, &e)
+            }
         }
     }
 
@@ -325,6 +402,10 @@ impl Server {
             }
         };
         let p = params(&b);
+        let mounts = match self.mounts(&b) {
+            Ok(m) => m,
+            Err(e) => return error(stream, 400, &e),
+        };
         let streaming = b.get("stream").and_then(|v| v.bool()).unwrap_or(false);
         let id = format!("chatcmpl-{}", now());
         let (object, chunk_object) = if is_chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
@@ -352,6 +433,9 @@ impl Server {
             std::thread::sleep(Duration::from_millis(20));
         };
         note.queued_ms = start.elapsed().as_millis();
+        if let Err(e) = session.mount(mounts) {
+            return error(stream, 400, e);
+        }
         note.status = 200;
         let why = std::cell::Cell::new("");
         let alive = || {

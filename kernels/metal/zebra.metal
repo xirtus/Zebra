@@ -571,6 +571,158 @@ kernel void to_half(const device float* x [[buffer(0)]], const device float* x2 
     }
 }
 
+struct LoraArgs {
+    uint cols;   // the matrix's columns (the input width)
+    uint rows;   // the matrix's rows (the result width)
+    uint rank;
+    uint silu;   // 1: the input is silu(x) * x2 (the gated feed-forward)
+    float scale;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// A LoRA adapter's side path next to a matrix product: y += scale * B (A x), with
+// A `rank` rows of `cols` and B `rows` rows of `rank`, both plain floats. The
+// quantised matrix is not touched: its product is in y already. One thread group a
+// token, and every token goes through the same arithmetic in the same order
+// whatever the pass (one token, a prompt chunk, a check pass, a shared step), so
+// the term a token gets does not depend on the kind of pass that computed it.
+#define LORA_THREADS 1024
+#define LORA_STEP 16   // ranks reduced between two barriers
+#define LORA_RANK 256  // most ranks an adapter may have here
+
+kernel void lora(const device float* x [[buffer(0)]], const device float* x2 [[buffer(1)]],
+                 const device float* fa [[buffer(2)]], const device float* fb [[buffer(3)]],
+                 device float* y [[buffer(4)]], constant LoraArgs& a [[buffer(5)]],
+                 uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                 uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float part[LORA_STEP * (LORA_THREADS / 32)];
+    threadgroup float z[LORA_RANK];
+    const device float* xp = x + tg.x * a.cols;
+    const device float* gp = x2 + tg.x * a.cols;
+    // z = scale * A x: each thread a stride of the columns, then the SIMD groups'
+    // sums added in order.
+    for (uint r0 = 0; r0 < a.rank; r0 += LORA_STEP) {
+        for (uint k = 0; k < LORA_STEP; k++) {
+            uint r = r0 + k;
+            float s = 0.0f;
+            if (r < a.rank) {
+                const device float* row = fa + r * a.cols;
+                for (uint i = tix; i < a.cols; i += LORA_THREADS) {
+                    float v = xp[i];
+                    if (a.silu != 0) {
+                        v = v / (1.0f + exp(-v)) * gp[i];
+                    }
+                    s += row[i] * v;
+                }
+            }
+            s = simd_sum(s);
+            if (lid == 0) {
+                part[k * (LORA_THREADS / 32) + sgi] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tix < LORA_STEP && r0 + tix < a.rank) {
+            float s = 0.0f;
+            for (uint g = 0; g < LORA_THREADS / 32; g++) {
+                s += part[tix * (LORA_THREADS / 32) + g];
+            }
+            z[r0 + tix] = a.scale * s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // y += B z, each thread a stride of the rows.
+    device float* yp = y + tg.x * a.rows;
+    for (uint o = tix; o < a.rows; o += LORA_THREADS) {
+        const device float* row = fb + o * a.rank;
+        float s = 0.0f;
+        for (uint r = 0; r < a.rank; r++) {
+            s += row[r] * z[r];
+        }
+        yp[o] += s;
+    }
+}
+
+// The same side path for a pass over several sequences whose tokens carry
+// different adapters (zebra serve --parallel, chats with different crafts): one
+// dispatch for every token of the pass instead of one a token and adapter. Each
+// token reads its own `per` entries of the table (entries of rank 0 are empty),
+// in order, with exactly the arithmetic of `lora`, so a token's term is the same
+// as when it runs alone. The factors are reached by address (each adapter's
+// buffer is made resident for the pass), so adapters need not share a buffer.
+struct LoraEnt {
+    const device float* a;
+    const device float* b;
+    uint rank;
+    float scale;
+};
+
+struct LoraMixArgs {
+    uint cols;
+    uint rows;
+    uint silu;
+    uint per;
+};
+
+kernel void lora_mix(const device float* x [[buffer(0)]], const device float* x2 [[buffer(1)]],
+                     const device LoraEnt* ents [[buffer(2)]], device float* y [[buffer(3)]],
+                     constant LoraMixArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                     uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float part[LORA_STEP * (LORA_THREADS / 32)];
+    threadgroup float z[LORA_RANK];
+    const device float* xp = x + tg.x * a.cols;
+    const device float* gp = x2 + tg.x * a.cols;
+    device float* yp = y + tg.x * a.rows;
+    for (uint j = 0; j < a.per; j++) {
+        LoraEnt e = ents[tg.x * a.per + j];
+        if (e.rank == 0) {
+            continue;
+        }
+        for (uint r0 = 0; r0 < e.rank; r0 += LORA_STEP) {
+            for (uint k = 0; k < LORA_STEP; k++) {
+                uint r = r0 + k;
+                float s = 0.0f;
+                if (r < e.rank) {
+                    const device float* row = e.a + r * a.cols;
+                    for (uint i = tix; i < a.cols; i += LORA_THREADS) {
+                        float v = xp[i];
+                        if (a.silu != 0) {
+                            v = v / (1.0f + exp(-v)) * gp[i];
+                        }
+                        s += row[i] * v;
+                    }
+                }
+                s = simd_sum(s);
+                if (lid == 0) {
+                    part[k * (LORA_THREADS / 32) + sgi] = s;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tix < LORA_STEP && r0 + tix < e.rank) {
+                float s = 0.0f;
+                for (uint g = 0; g < LORA_THREADS / 32; g++) {
+                    s += part[tix * (LORA_THREADS / 32) + g];
+                }
+                z[r0 + tix] = e.scale * s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint o = tix; o < a.rows; o += LORA_THREADS) {
+            const device float* row = e.b + o * e.rank;
+            float s = 0.0f;
+            for (uint r = 0; r < e.rank; r++) {
+                s += row[r] * z[r];
+            }
+            yp[o] += s;
+        }
+        // The next entry reuses z; every thread's reads of it are done first. The
+        // next entry's first reads of y come after its own barriers.
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+
 // Greedy decoding chained on the GPU: the next token is the first largest logit,
 // and its embedding is read from the (tied) output matrix, so the pass after it can
 // start before the CPU has seen the logits. The rows are dequantised with exactly

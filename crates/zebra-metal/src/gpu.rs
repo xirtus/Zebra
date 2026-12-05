@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::Instant;
 use std::sync::Arc;
+use zebra::lora::{Adapter, Mount, Target};
 use zebra::model::{Accel, Ffn, Model};
 use zebra::ops::{self, Mat, RopeKind};
 
@@ -98,6 +99,61 @@ fn expert_stride(w: &Wt) -> u32 {
     (w.kind.row_bytes(w.cols) * w.rows / elem) as u32
 }
 
+/// Where one matrix's LoRA factors are in an adapter's buffer (bytes).
+#[derive(Clone, Copy)]
+struct Factors {
+    a: usize,
+    b: usize,
+    rank: usize,
+    cols: usize,
+    rows: usize,
+}
+
+/// A LoRA adapter on the device: its factors as floats in one buffer, uploaded
+/// once and shared by every sequence that mounts it.
+struct GpuAdapter {
+    buf: Buf,
+    /// The buffer's GPU address, for `lora_mix`'s table.
+    addr: u64,
+    /// `[layer][target]`.
+    at: Vec<[Option<Factors>; 7]>,
+}
+
+/// The adapters a sequence runs with, each with its scale (the adapter's own
+/// times the mount's).
+type Mounted = Vec<(Arc<GpuAdapter>, f32)>;
+
+/// Most ranks the `lora` kernel takes (LORA_RANK in the kernel source).
+const LORA_RANK: usize = 256;
+
+/// One token's adapter in `lora_mix`'s table (`LoraEnt` in the kernel source).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraEnt {
+    a: u64,
+    b: u64,
+    rank: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+struct LoraMixArgs {
+    cols: u32,
+    rows: u32,
+    silu: u32,
+    per: u32,
+}
+
+#[repr(C)]
+struct LoraArgs {
+    cols: u32,
+    rows: u32,
+    rank: u32,
+    silu: u32,
+    scale: f32,
+    pad: [u32; 3],
+}
+
 /// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
 struct Pipes {
     mat: [[Obj; 2]; 5],
@@ -119,6 +175,10 @@ struct Pipes {
     moe_sum: Obj,
     silu_mul: Obj,
     to_half: Obj,
+    /// A LoRA adapter's side path after a product: `y += scale * B (A x)`.
+    lora: Obj,
+    /// The same for a shared step whose tokens carry different adapters.
+    lora_mix: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
     pair: [Obj; 3],
     /// The same for three matrices (query, key, value).
@@ -245,6 +305,9 @@ pub struct MetalModel {
     /// The output matrix is the embedding table (Q6_K or A4), so the GPU can look
     /// up the next token's embedding itself (greedy chain).
     tied: bool,
+    /// The adapters uploaded so far, by the adapter they came from; one whose
+    /// adapter is gone is dropped at the next upload.
+    adapters: std::sync::Mutex<Vec<(std::sync::Weak<Adapter>, Arc<GpuAdapter>)>>,
     /// Experts, experts a token and an expert's feed-forward width (zeros: none).
     moe_shape: (usize, usize, usize),
 }
@@ -471,6 +534,7 @@ impl MetalModel {
                     tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
                     parallel: std::sync::atomic::AtomicUsize::new(1),
                     steps: Steps::default(),
+                    adapters: std::sync::Mutex::new(Vec::new()),
                     exact: std::sync::atomic::AtomicBool::new(std::env::var("ZEBRA_DRAFT_EXACT").as_deref() == Ok("1")),
                     dev,
                     queue,
@@ -523,6 +587,67 @@ impl MetalModel {
     /// Bytes of weights held on the device.
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+
+    /// `ad` on the device: uploaded at its first use, the same buffer after that.
+    fn adapter(&self, ad: &Arc<Adapter>) -> Result<Arc<GpuAdapter>, &'static str> {
+        let mut held = self.adapters.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, g)) = held.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(ad))) {
+            return Ok(g.clone());
+        }
+        if ad.layers() > self.layers.len() {
+            return Err("the adapter has more layers than the model");
+        }
+        let mut at: Vec<[Option<Factors>; 7]> = Vec::with_capacity(ad.layers());
+        let mut floats = 0usize;
+        for (li, l) in self.layers.iter().enumerate().take(ad.layers()) {
+            let mut row = [None; 7];
+            for t in Target::ALL {
+                let Some(d) = ad.get(li, t) else { continue };
+                let w = match t {
+                    Target::Q => &l.q,
+                    Target::K => &l.k,
+                    Target::V => &l.v,
+                    Target::O => &l.o,
+                    Target::Gate => &l.gate,
+                    Target::Up => &l.up,
+                    Target::Down => &l.down,
+                };
+                if d.cols != w.cols || d.rows != w.rows {
+                    return Err("an adapter's matrix does not have the model's widths");
+                }
+                if d.rank == 0 || d.rank > LORA_RANK {
+                    return Err("adapters of rank above 256 are not on the GPU yet (start with --cpu)");
+                }
+                let a = floats * 4;
+                floats += d.rank * d.cols;
+                let b = floats * 4;
+                floats += d.rows * d.rank;
+                row[t as usize] = Some(Factors { a, b, rank: d.rank, cols: d.cols, rows: d.rows });
+            }
+            at.push(row);
+        }
+        let mut buf = Buf::new(self.dev.0, floats * 4).map_err(|_| "Metal could not allocate the adapter")?;
+        let f = buf.f32s_mut();
+        for (li, row) in at.iter().enumerate() {
+            for t in Target::ALL {
+                if let (Some(p), Some(d)) = (row[t as usize], ad.get(li, t)) {
+                    f[p.a / 4..p.a / 4 + d.a().len()].copy_from_slice(d.a());
+                    f[p.b / 4..p.b / 4 + d.b().len()].copy_from_slice(d.b());
+                }
+            }
+        }
+        // SAFETY: a live buffer; `gpuAddress` (macOS 13) is a plain property read.
+        let addr = unsafe { msg!(u64; buf.obj.0, sel("gpuAddress")) };
+        let g = Arc::new(GpuAdapter { buf, addr, at });
+        held.push((Arc::downgrade(ad), g.clone()));
+        Ok(g)
+    }
+
+    /// Bytes of adapter factors held on the device now.
+    pub fn adapter_bytes(&self) -> usize {
+        self.adapters.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, g)| g.buf.len).sum()
     }
 
     /// A sequence with room for `ctx` positions.
@@ -608,6 +733,8 @@ impl Pipes {
             moe_sum: pipe("moe_sum")?,
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
+            lora: pipe("lora")?,
+            lora_mix: pipe("lora_mix")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
             triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
             exact: [pipe("mat_q4k_x2")?, pipe("mat_q6k_x2")?, pipe("mat_a4_x2")?],
@@ -700,6 +827,14 @@ pub struct MetalSeq {
     /// `logits`, 1 `tab2` and `logits2` (greedy chain: by parity of the position, so
     /// two passes in flight and the logits being read never share one).
     set: usize,
+    /// The adapters this sequence runs with (see `Accel::mount`).
+    lora: Mounted,
+    /// A shared step's adapter table for `lora_mix`: `[layer][target][token][per]`
+    /// entries, entries a token, and which (layer, target) any token has; `per` 0:
+    /// no token of the step has adapters.
+    mix: Buf,
+    mix_per: usize,
+    mix_any: Vec<bool>,
 }
 
 /// One token's sequence in a pass for several: its cache, scratch and position.
@@ -710,6 +845,8 @@ struct Member {
     scores: Id,
     cap: usize,
     pos: usize,
+    /// Its sequence's adapters.
+    lora: *const Mounted,
 }
 
 // SAFETY: plain handles of buffers their sequences keep alive during the pass.
@@ -923,6 +1060,12 @@ impl<'a> Enc<'a> {
         // SAFETY: a live encoder and buffer; the offset is inside the buffer.
         unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
     }
+    /// Makes a buffer the pass reaches only by address (`lora_mix`) resident.
+    fn resident(&self, b: &Buf) {
+        // SAFETY: a live encoder and buffer; 1 = MTLResourceUsageRead.
+        unsafe { msg!((); self.enc.get(), sel("useResource:usage:"), Id: b.obj.0, usize: 1) }
+    }
+
     fn args<T>(&self, index: usize, a: &T) {
         // SAFETY: Metal copies `size_of::<T>()` bytes before returning.
         unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
@@ -994,6 +1137,10 @@ impl MetalSeq {
             ahead: Cell::new(None),
             ahead2: Cell::new(None),
             set: 0,
+            lora: Vec::new(),
+            mix: Buf::new(dev, 16).map_err(|e| format!("Metal: {e}"))?,
+            mix_per: 0,
+            mix_any: Vec::new(),
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -1071,6 +1218,120 @@ impl MetalSeq {
         } else {
             e.dispatch((n.div_ceil(nt), w.rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
         }
+    }
+
+    /// The mounted adapters' term for matrix `target` of layer `li`, after its
+    /// product: `y += scale * B (A x)` for the `n` tokens of `x` (`silu(x) * gate`
+    /// with a gate, the feed-forward's middle). In a pass for several sequences
+    /// every token takes its own sequence's adapters. The same kernel for every
+    /// kind of pass, a thread group a token, so a token's term is the same in all.
+    fn lora(&self, e: &Enc<'_>, li: usize, target: Target, x: &Buf, gate: Option<&Buf>, y: &Buf, n: usize) {
+        let one = |set: &Mounted, t0: usize, n: usize| {
+            for (ad, scale) in set {
+                let Some(Some(f)) = ad.at.get(li).map(|l| l[target as usize]) else { continue };
+                if *scale == 0.0 {
+                    continue;
+                }
+                e.pipeline(&self.m.pipes.lora);
+                match gate {
+                    Some(g) => {
+                        e.buf(0, g, t0 * f.cols * 4);
+                        e.buf(1, x, t0 * f.cols * 4);
+                    }
+                    None => {
+                        e.buf(0, x, t0 * f.cols * 4);
+                        e.buf(1, x, t0 * f.cols * 4);
+                    }
+                }
+                e.buf(2, &ad.buf, f.a);
+                e.buf(3, &ad.buf, f.b);
+                e.buf(4, y, t0 * f.rows * 4);
+                e.args(5, &LoraArgs { cols: f.cols as u32, rows: f.rows as u32, rank: f.rank as u32, silu: gate.is_some() as u32, scale: *scale, pad: [0; 3] });
+                e.dispatch((n, 1, 1), (1024, 1, 1));
+            }
+        };
+        if self.members.is_empty() {
+            one(&self.lora, 0, n);
+        } else if self.mix_per > 0 {
+            let slot = li * 7 + target as usize;
+            if !self.mix_any[slot] {
+                return;
+            }
+            let (cols, rows) = self.widths(li, target);
+            let per = self.mix_per;
+            e.pipeline(&self.m.pipes.lora_mix);
+            match gate {
+                Some(g) => {
+                    e.buf(0, g, 0);
+                    e.buf(1, x, 0);
+                }
+                None => {
+                    e.buf(0, x, 0);
+                    e.buf(1, x, 0);
+                }
+            }
+            e.buf(2, &self.mix, slot * n * per * std::mem::size_of::<LoraEnt>());
+            e.buf(3, y, 0);
+            e.args(4, &LoraMixArgs { cols: cols as u32, rows: rows as u32, silu: gate.is_some() as u32, per: per as u32 });
+            e.dispatch((n, 1, 1), (1024, 1, 1));
+        }
+    }
+
+    /// The input and output widths of matrix `target` of layer `li`.
+    fn widths(&self, li: usize, target: Target) -> (usize, usize) {
+        let l = &self.m.layers[li];
+        let w = match target {
+            Target::Q => &l.q,
+            Target::K => &l.k,
+            Target::V => &l.v,
+            Target::O => &l.o,
+            Target::Gate => &l.gate,
+            Target::Up => &l.up,
+            Target::Down => &l.down,
+        };
+        (w.cols, w.rows)
+    }
+
+    /// Fills the adapter table of a shared step (see `lora_mix`) from its members,
+    /// and makes every adapter buffer it names resident for the pass. Returns the
+    /// buffers, which must stay alive until the pass is done.
+    fn fill_mix(&mut self) -> Vec<Arc<GpuAdapter>> {
+        let n = self.members.len();
+        // SAFETY: each member's sequence waits for this pass (see `StepReq`).
+        let sets: Vec<&Mounted> = self.members.iter().map(|mb| unsafe { &*mb.lora }).collect();
+        let per = sets.iter().map(|s| s.iter().filter(|(_, sc)| *sc != 0.0).count()).max().unwrap_or(0);
+        self.mix_per = per;
+        if per == 0 {
+            return Vec::new();
+        }
+        let layers = self.m.layers.len();
+        let slots = layers * 7;
+        let need = slots * n * per * std::mem::size_of::<LoraEnt>();
+        if self.mix.len < need {
+            self.mix = Buf::new(self.m.dev.0, need.next_power_of_two()).expect("Metal: adapter table");
+        }
+        self.mix_any.clear();
+        self.mix_any.resize(slots, false);
+        let mut used: Vec<Arc<GpuAdapter>> = Vec::new();
+        // SAFETY: the table is ours and no pass reading it is in flight.
+        let tab = unsafe { std::slice::from_raw_parts_mut(self.mix.ptr as *mut LoraEnt, need / std::mem::size_of::<LoraEnt>()) };
+        tab.fill(LoraEnt::default());
+        for (t, set) in sets.iter().enumerate() {
+            for (j, (ad, scale)) in set.iter().filter(|(_, sc)| *sc != 0.0).enumerate() {
+                if !used.iter().any(|u| Arc::ptr_eq(u, ad)) {
+                    used.push(ad.clone());
+                }
+                for (li, row) in ad.at.iter().enumerate().take(layers) {
+                    for (ti, f) in row.iter().enumerate() {
+                        let Some(f) = f else { continue };
+                        let slot = li * 7 + ti;
+                        self.mix_any[slot] = true;
+                        tab[(slot * n + t) * per + j] = LoraEnt { a: ad.addr + f.a as u64, b: ad.addr + f.b as u64, rank: f.rank as u32, scale: *scale };
+                    }
+                }
+            }
+        }
+        used
     }
 
     /// Makes room for positions `0..need`, keeping the first `keep`.
@@ -1290,7 +1551,7 @@ impl MetalSeq {
             .map(|r| {
                 // SAFETY: the other requesters are blocked until `done`; `me` is self.
                 let sq: &MetalSeq = if r.seq == me { &*self } else { unsafe { &*r.seq } };
-                Member { kc: sq.kc.obj.0, vc: sq.vc.obj.0, scores: sq.scores.obj.0, cap: sq.cap, pos: r.pos }
+                Member { kc: sq.kc.obj.0, vc: sq.vc.obj.0, scores: sq.scores.obj.0, cap: sq.cap, pos: r.pos, lora: &sq.lora }
             })
             .collect();
         for (t, r) in reqs.iter().enumerate() {
@@ -1318,9 +1579,13 @@ impl MetalSeq {
         // faster products (matrix units in halves), like drafting's check passes.
         let exact = k <= 2 || self.redoing || self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
         self.exact_now = exact;
+        let used = self.fill_mix();
         objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, false);
+            for ad in &used {
+                e.resident(&ad.buf);
+            }
             // `pos` matters only for one token (its attention); several use `members`.
             self.encode(&e, reqs[0].pos, k, true, false);
             let t1 = Instant::now();
@@ -1337,6 +1602,8 @@ impl MetalSeq {
         let t3 = Instant::now();
         self.exact_now = false;
         self.members.clear();
+        self.mix_per = 0;
+        drop(used);
         let mut redo = Vec::new();
         for (t, r) in reqs.iter().enumerate() {
             // SAFETY: `out` is the requester's logits, alive while it waits.
@@ -1505,6 +1772,9 @@ impl MetalSeq {
                 self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
                 self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
             }
+            self.lora(e, li, Target::Q, &self.xb, None, &self.q, n);
+            self.lora(e, li, Target::K, &self.xb, None, &self.kt, n);
+            self.lora(e, li, Target::V, &self.xb, None, &self.vt, n);
 
             if let Some((bias, nw, flags)) = &l.prep {
                 e.pipeline(&m.pipes.qkv_prep);
@@ -1657,6 +1927,7 @@ impl MetalSeq {
 
             e.class(4);
             self.mat(e, &l.o, &self.att, 0, None, &self.x, n, true);
+            self.lora(e, li, Target::O, &self.att, None, &self.x, n);
             e.class(0);
             self.norm(e, &self.x, 0, 2 * li + 1, &self.xb, n);
             if let Some(mo) = &l.moe {
@@ -1665,6 +1936,8 @@ impl MetalSeq {
             }
             e.class(5);
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
+            self.lora(e, li, Target::Gate, &self.xb, None, &self.hb, n);
+            self.lora(e, li, Target::Up, &self.xb, None, &self.hb2, n);
             e.class(6);
             if (self.tiled(&l.down, n) && m.pipes.mpp.is_none()) || (n >= 3 && !self.exact_now && !self.tiled(&l.down, n)) {
                 // The tiled kernels would redo silu for every tile of rows: do it once.
@@ -1675,8 +1948,10 @@ impl MetalSeq {
                 e.args(2, &len);
                 e.dispatch(((len as usize).div_ceil(256), 1, 1), (256, 1, 1));
                 self.mat(e, &l.down, &self.hb, 0, None, &self.x, n, true);
+                self.lora(e, li, Target::Down, &self.hb, None, &self.x, n);
             } else {
                 self.mat(e, &l.down, &self.hb2, 0, Some(&self.hb), &self.x, n, true);
+                self.lora(e, li, Target::Down, &self.hb2, Some(&self.hb), &self.x, n);
             }
         }
         let out_norm = 2 * m.layers.len();
@@ -1766,6 +2041,18 @@ impl Accel for MetalSeq {
 
     fn chain_next(&mut self, on: bool) {
         self.chain = on && self.chaining;
+    }
+
+    /// Passes committed ahead ran with the set before: they are finished and
+    /// dropped, so none of them answers for a token of the new set.
+    fn mount(&mut self, set: &[Mount]) -> Result<(), &'static str> {
+        self.settle();
+        let mut lora = Vec::with_capacity(set.len());
+        for m in set {
+            lora.push((self.m.adapter(&m.adapter)?, m.adapter.scale * m.scale));
+        }
+        self.lora = lora;
+        Ok(())
     }
 
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
@@ -1884,6 +2171,48 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             }
             e.finish();
             Ok(y.f32s()[..n * rows].to_vec())
+        }
+    })
+}
+
+/// Runs the `lora` kernel alone: `y[t] += scale * B (A x[t])` for `x.len() / cols`
+/// tokens (`a` is `rank` rows of `cols`, `b` `rows` rows of `rank`), on the input
+/// `silu(x) * gate` when `gate` is given. For the kernel tests.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_lora(rank: usize, cols: usize, rows: usize, a: &[f32], b: &[f32], scale: f32, x: &[f32], gate: Option<&[f32]>, y: &[f32]) -> Result<Vec<f32>, String> {
+    let n = x.len() / cols;
+    assert!(rank <= LORA_RANK && a.len() == rank * cols && b.len() == rows * rank && y.len() == n * rows);
+    objc::pool(|| {
+        // SAFETY: plain Metal calls with checked results.
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice_checked()?;
+            let queue = Obj(msg!(Id; dev.0, sel("newCommandQueue")));
+            let pipes = Pipes::build(dev.0)?;
+            let up = |v: &[f32]| -> Result<Buf, String> {
+                let mut buf = Buf::new(dev.0, v.len() * 4)?;
+                buf.f32s_mut()[..v.len()].copy_from_slice(v);
+                Ok(buf)
+            };
+            let (ab, bb, xb, yb) = (up(a)?, up(b)?, up(x)?, up(y)?);
+            let gb = up(gate.unwrap_or(x))?;
+            let sels = Sels {
+                set_pipeline: sel("setComputePipelineState:"),
+                set_buffer: sel("setBuffer:offset:atIndex:"),
+                set_bytes: sel("setBytes:length:atIndex:"),
+                dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            };
+            let e = Enc::begin(queue.0, &sels, false);
+            e.pipeline(&pipes.lora);
+            // As in the passes: the silu side first, then its multiplier.
+            e.buf(0, if gate.is_some() { &gb } else { &xb }, 0);
+            e.buf(1, &xb, 0);
+            e.buf(2, &ab, 0);
+            e.buf(3, &bb, 0);
+            e.buf(4, &yb, 0);
+            e.args(5, &LoraArgs { cols: cols as u32, rows: rows as u32, rank: rank as u32, silu: gate.is_some() as u32, scale, pad: [0; 3] });
+            e.dispatch((n, 1, 1), (1024, 1, 1));
+            e.finish();
+            Ok(yb.f32s()[..n * rows].to_vec())
         }
     })
 }

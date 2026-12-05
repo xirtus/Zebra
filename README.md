@@ -41,7 +41,7 @@ flowchart LR
 | What you install | Server, engine libraries, GPU runtimes | One binary |
 | Runs inside an OS without libc | No | Yes: the core builds `no_std` for SexOS |
 | API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming and tools, `/v1/completions`, `/v1/models`) |
-| Models | GGUF | The same GGUF files, and MLX 4-bit model folders through `zebra import` |
+| Models | GGUF | The same GGUF files, and MLX model folders through `zebra import` (Llama and Qwen 3; any width per layer, as Fnords writes them) |
 | Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass (same reply on the CPU and with `--draft-exact`; see below for the Mac GPU) |
 | Apple M4/M5 matrix unit (SME2) on the CPU | No | Yes, for reading prompts |
 | GPU | Metal and CUDA | Metal on Apple silicon (the M5's matrix units for prompts); Vulkan compute for the RTX 3070 is in progress |
@@ -251,6 +251,33 @@ and Zebra can serve those files directly.
   draft checks and shared steps on the GPU, so drafted replies equal `--draft 0`
   ones and side-by-side replies equal solo ones. On an M5 it is not faster than
   `--draft 0`; the default is.
+- `--craft ID=DIR` (repeatable) and `--crafts DIR` load LoRA adapters as mlx-lm
+  trains them (`adapters.safetensors` and `adapter_config.json`, at the top of the
+  folder or under `adapters/`, as in a Soma `.craft`). A request runs with the ones
+  it names: `"crafts": ["ID"]` or `[{"id": "ID", "scale": 0.5}]`; without the field
+  it runs the bare model, and an id the server does not hold is an error.
+  `/v1/models` lists the ids. Adapters are never written into the weights: the
+  model stays in memory once, and each request can use different ones. They run
+  on the CPU and on a Mac's GPU, in every kind of pass (prompt reading, drafting,
+  `--parallel` slots with different crafts each); `zebra run` takes `--craft` too.
+
+  With an adapter trained by mlx-lm (rank 8 on all seven matrices of 16 layers of
+  Llama 3.2 3B, MLX 4-bit), greedy replies of 200 tokens to three prompts equal
+  mlx-lm's character for character, on the CPU and on the GPU, with and without
+  drafting. Speed on an M5 against mlx-lm with the same adapter, unfused (tok/s,
+  median of seven alternating rounds; the record and the ranges are in
+  [docs/perf](docs/perf/MAC_M5_2026_12.md)):
+
+  | | Prompt reading, 575 tokens | Prompt reading, 54 tokens | Generation |
+  |---|---|---|---|
+  | mlx-lm, bare | 2062 | 953 | 60.0–62.4 |
+  | Zebra, bare, `--draft 0` | 1580 | 1142 | 56.3–61.5 |
+  | mlx-lm, adapter | 1632 | 670 | 54.1 |
+  | Zebra, adapter, `--draft 0` | 1381 | 968 | 54.0–55.4 |
+  | Zebra, adapter, default (drafting) | 1392 | 1010 | 54.0–78.6 |
+
+  The adapter costs Zebra 4–10% of generation speed and about 13–15% of prompt
+  reading; it costs mlx-lm 10–13% and 21–30%.
 - **Prompt cache on disk.** `zebra serve` keeps the keys and values of long
   prompts in files (macOS: `~/Library/Caches/zebra`, elsewhere `$XDG_CACHE_HOME/zebra`
   or `~/.cache/zebra`; `--cache DIR` to choose, `--cache-size GIB` for the limit,
@@ -261,7 +288,9 @@ and Zebra can serve those files directly.
   conversation is written when another one takes its place. The oldest files go
   first. `zebra run --cache DIR` uses the same files. The files hold the prompts'
   token ids, so they are as private as the prompts (they are written readable by
-  their owner only). Replies are the same as without the cache. On an M5 (Llama
+  their owner only). Replies are the same as without the cache. The files hold the
+  bare model's keys and values: a request that names crafts neither reads nor
+  writes them. On an M5 (Llama
   3.2 3B, GPU), a 5,819-token prompt that took 6.4–7.0 s to its first token takes
   0.14–0.45 s from its 636 MiB file, 13,950 tokens 15–19 s → 1.1–2.3 s (1.5 GiB);
   a prompt sharing 4,731 of 6,325 tokens 6.8 → 2.0–2.4 s. Files are written after
