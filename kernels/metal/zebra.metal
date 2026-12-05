@@ -281,9 +281,11 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
 // bias halves, words 1..8 the nibbles (weight i at bits 4 * (i % 8) of word 1 + i / 8);
 // a weight is scale * q + bias. QW words a lane (8 consecutive columns each): one
 // token reads 4 (two lanes a block, 16 blocks a SIMD group at once), several 1.
+#define A4QW 4
+
 template <int NT>
 inline void a4_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    constexpr uint QW = NT == 1 ? 4 : 1;
+    constexpr uint QW = NT == 1 ? A4QW : 1;
     constexpr uint LB = 8 / QW;  // lanes a block
     constexpr uint BI = 32 / LB; // blocks a SIMD group takes at once
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
