@@ -41,7 +41,7 @@ flowchart LR
 | What you install | Server, engine libraries, GPU runtimes | One binary |
 | Runs inside an OS without libc | No | Yes: the core builds `no_std` for SexOS |
 | API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming and tools, `/v1/completions`, `/v1/models`) |
-| Models | GGUF | The same GGUF files, and MLX 4-bit model folders through `zebra import` |
+| Models | GGUF | The same GGUF files, and MLX model folders through `zebra import` (Llama and Qwen 3; any width per layer, as Fnords writes them) |
 | Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass (same reply on the CPU and with `--draft-exact`; see below for the Mac GPU) |
 | Apple M4/M5 matrix unit (SME2) on the CPU | No | Yes, for reading prompts |
 | GPU | Metal and CUDA | Metal on Apple silicon (the M5's matrix units for prompts); Vulkan compute for the RTX 3070 is in progress |

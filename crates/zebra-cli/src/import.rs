@@ -6,13 +6,17 @@
 //! Nothing is requantised. MLX's 4-bit weights (a `uint32` array of nibbles plus a
 //! scale and a bias per 64 weights) become [`GgmlType::A4_64`] blocks, which hold the
 //! same numbers in the same 4.5 bits a weight, so the model computes what it
-//! computes in MLX. Llama-family models with 4-bit groups of 64 for now.
+//! computes in MLX. Every other affine layout MLX writes (2, 3, 4, 5, 6 or 8 bits in
+//! groups of 32, 64 or 128, with half, bfloat or float scales) becomes a
+//! [`GgmlType::Affine`] block of the same bits, and each matrix is read on its own,
+//! so a folder may mix widths layer by layer (Fnords' mixed-bit models) and keep
+//! some layers in float. Llama-family and Qwen 3 (dense) models.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use zebra::f16::f16_to_f32;
 use zebra::json::Json;
-use zebra::quant::A4_64_ID;
+use zebra::quant::{Affine, Head, A4_64_ID};
 
 type Res<T> = Result<T, String>;
 
@@ -136,8 +140,9 @@ enum Source<'a> {
     Floats(Vec<f32>),
     /// A float or half matrix, written as it is.
     Plain(&'a [u8]),
-    /// MLX 4-bit: nibbles, scales, biases.
-    Affine4 { w: &'a [u8], scales: &'a [u8], biases: &'a [u8], rows: usize, cols: usize },
+    /// MLX affine weights: the packed words, scales and biases, block by block.
+    /// `words` and `head` are the bytes of one group's weights and of one scale.
+    Affine { w: &'a [u8], scales: &'a [u8], biases: &'a [u8], groups: usize, words: usize, head: usize },
 }
 
 struct Out<'a> {
@@ -157,24 +162,53 @@ fn floats(e: &Entry, data: &[u8]) -> Res<Vec<f32>> {
     }
 }
 
-fn matrix<'a>(t: &'a Tensors, from: &str, to: &str) -> Res<Out<'a>> {
+/// A matrix of `cols` columns (0: whatever a float matrix has; a quantised one
+/// needs the number, since its shape is in packed words).
+fn matrix<'a>(t: &'a Tensors, from: &str, to: &str, cols: usize) -> Res<Out<'a>> {
     let (e, w) = t.get(&format!("{from}.weight")).ok_or_else(|| format!("{from}.weight is missing"))?;
     if e.shape.len() != 2 {
         return Err(format!("{from}.weight: {} dimensions, want 2", e.shape.len()));
     }
     let rows = e.shape[0];
     if let Some((se, scales)) = t.get(&format!("{from}.scales")) {
-        let (be, biases) = t.get(&format!("{from}.biases")).ok_or_else(|| format!("{from}.biases is missing"))?;
+        // Affine is the only mode with biases (mxfp4 and the like have none).
+        let (be, biases) = t.get(&format!("{from}.biases")).ok_or_else(|| format!("{from}: scales without biases; only affine quantisation is read so far"))?;
         let groups = se.shape.get(1).copied().unwrap_or(0);
-        let cols = groups * 64;
-        // 4 bits a weight: 8 weights per 32-bit word.
-        if e.dtype != "U32" || se.dtype != "F16" || be.dtype != "F16" || e.shape[1] * 8 != cols || se.shape[0] != rows || be.shape != se.shape {
-            return Err(format!(
-                "{from}: only 4-bit weights in groups of 64 with half scales are read so far (weight {} {:?}, scales {} {:?})",
+        let bad = || {
+            format!(
+                "{from}: not an affine layout Zebra reads (2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128) for {cols} columns: weight {} {:?}, scales {} {:?}",
                 e.dtype, e.shape, se.dtype, se.shape
-            ));
+            )
+        };
+        if e.dtype != "U32" || cols == 0 || groups == 0 || cols % groups != 0 || se.shape.len() != 2 || se.shape[0] != rows || be.shape != se.shape || be.dtype != se.dtype {
+            return Err(bad());
         }
-        return Ok(Out { name: to.into(), dims: vec![cols as u64, rows as u64], ty: A4_64_ID, len: rows * groups * 36, src: Source::Affine4 { w, scales, biases, rows, cols } });
+        // The packed words say the width: `cols * bits` bits a row.
+        let (group, bits32) = (cols / groups, e.shape[1] * 32);
+        if bits32 % cols != 0 {
+            return Err(bad());
+        }
+        let head = match se.dtype.as_str() {
+            "F16" => Head::F16,
+            "BF16" => Head::BF16,
+            "F32" => Head::F32,
+            _ => return Err(bad()),
+        };
+        let a = Affine::new(bits32 / cols, group, head).ok_or_else(bad)?;
+        let (words, head_one) = (group * a.bits as usize / 8, a.head_bytes() / 2);
+        // The layout every MLX 4-bit model on the hub has keeps its own type (and
+        // its kernels); it is the same bytes either way.
+        let ty = if (a.bits, a.group, a.head) == (4, 64, Head::F16) { A4_64_ID } else { a.id() };
+        return Ok(Out {
+            name: to.into(),
+            dims: vec![cols as u64, rows as u64],
+            ty,
+            len: rows * groups * a.block_bytes(),
+            src: Source::Affine { w, scales, biases, groups: rows * groups, words, head: head_one },
+        });
+    }
+    if cols != 0 && e.shape[1] != cols {
+        return Err(format!("{from}.weight: {} columns, want {cols}", e.shape[1]));
     }
     let ty = match e.dtype.as_str() {
         "F32" => 0,
@@ -207,23 +241,20 @@ fn emit(o: &Out<'_>, out: &mut impl Write) -> Res<()> {
             }
             Ok(())
         }
-        Source::Affine4 { w, scales, biases, rows, cols } => {
-            let groups = cols / 64;
-            let mut row = vec![0u8; groups * 36];
-            for r in 0..*rows {
-                for g in 0..groups {
-                    let b = &mut row[g * 36..(g + 1) * 36];
-                    let at = (r * groups + g) * 2;
-                    b[0..2].copy_from_slice(&scales[at..at + 2]);
-                    b[2..4].copy_from_slice(&biases[at..at + 2]);
-                    // Little-endian words with weight i at bits 4i are bytes with
-                    // weight i in the low nibble (even i) or the high one.
-                    let wa = (r * groups + g) * 32;
-                    b[4..36].copy_from_slice(&w[wa..wa + 32]);
+        Source::Affine { w, scales, biases, groups, words, head } => {
+            // Scale, bias, then the group's weights: MLX's little-endian words are
+            // already the bit stream (weight i at bits `bits * i`).
+            let mut buf = Vec::with_capacity(1 << 16);
+            for g in 0..*groups {
+                buf.extend_from_slice(&scales[g * head..(g + 1) * head]);
+                buf.extend_from_slice(&biases[g * head..(g + 1) * head]);
+                buf.extend_from_slice(&w[g * words..(g + 1) * words]);
+                if buf.len() >= 1 << 16 {
+                    out.write_all(&buf).map_err(io)?;
+                    buf.clear();
                 }
-                out.write_all(&row).map_err(io)?;
             }
-            Ok(())
+            out.write_all(&buf).map_err(io)
         }
     }
 }
@@ -234,7 +265,7 @@ fn read_json(path: &std::path::Path) -> Res<Json> {
 }
 
 /// The tokenizer.json vocabulary as GGUF's byte-level BPE keys.
-fn tokenizer(dir: &std::path::Path, cfg: &Json, w: &mut Writer) -> Res<()> {
+fn tokenizer(dir: &std::path::Path, cfg: &Json, w: &mut Writer, pre: &str) -> Res<()> {
     let tj = read_json(&dir.join("tokenizer.json"))?;
     let model = tj.get("model").ok_or("tokenizer.json: no model")?;
     if model.get("type").and_then(|t| t.str()) != Some("BPE") {
@@ -269,7 +300,7 @@ fn tokenizer(dir: &std::path::Path, cfg: &Json, w: &mut Writer) -> Res<()> {
         }
     }
     w.str("tokenizer.ggml.model", "gpt2");
-    w.str("tokenizer.ggml.pre", "llama-bpe");
+    w.str("tokenizer.ggml.pre", pre);
     w.strs("tokenizer.ggml.tokens", &tokens);
     w.i32s("tokenizer.ggml.token_type", &types);
     w.strs("tokenizer.ggml.merges", &merges);
@@ -332,47 +363,105 @@ pub fn import(dir: &str, out_path: &str) -> Res<()> {
     let dir = std::path::Path::new(dir);
     let cfg = read_json(&dir.join("config.json"))?;
     let kind = cfg.get("model_type").and_then(|m| m.str()).unwrap_or("");
-    if kind != "llama" {
-        return Err(format!("model_type \"{kind}\": only llama-family folders are imported so far"));
+    // The GGUF architecture name, which is also the prefix of its keys.
+    let arch = match kind {
+        "llama" => "llama",
+        "qwen3" => "qwen3",
+        _ => return Err(format!("model_type \"{kind}\": only llama-family and qwen3 folders are imported so far")),
+    };
+    let qwen3 = arch == "qwen3";
+    if let Some(mode) = cfg.get("quantization").and_then(|q| q.get("mode")).and_then(|m| m.str()) {
+        if mode != "affine" {
+            return Err(format!("quantization mode \"{mode}\": only affine quantisation is read so far"));
+        }
     }
     let num = |k: &str| cfg.get(k).and_then(|v| v.num()).ok_or_else(|| format!("config.json: {k} is missing"));
     let layers = num("num_hidden_layers")? as usize;
-    let heads = num("num_attention_heads")? as u32;
+    let heads = num("num_attention_heads")? as usize;
+    let kv_heads = cfg.get("num_key_value_heads").and_then(|v| v.num()).map_or(heads, |v| v as usize);
+    let (dim, ff) = (num("hidden_size")? as usize, num("intermediate_size")? as usize);
+    // Qwen 3 states the head size (it need not be dim / heads).
+    let head_dim = if qwen3 { num("head_dim")? as usize } else { dim / heads };
+    // Newer transformers configs nest the rope settings.
+    let rope_theta = cfg.get("rope_theta").and_then(|v| v.num()).or_else(|| cfg.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(|v| v.num())).unwrap_or(if qwen3 { 1e6 } else { 1e4 });
     let t = Tensors::open(dir)?;
 
     let mut w = Writer::default();
-    w.str("general.architecture", "llama");
+    w.str("general.architecture", arch);
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
     w.str("general.name", &name);
-    w.u32("llama.block_count", layers as u32);
-    w.u32("llama.embedding_length", num("hidden_size")? as u32);
-    w.u32("llama.feed_forward_length", num("intermediate_size")? as u32);
-    w.u32("llama.attention.head_count", heads);
-    w.u32("llama.attention.head_count_kv", cfg.get("num_key_value_heads").and_then(|v| v.num()).map_or(heads, |v| v as u32));
-    w.u32("llama.context_length", cfg.get("max_position_embeddings").and_then(|v| v.num()).unwrap_or(2048.0) as u32);
-    w.f32("llama.attention.layer_norm_rms_epsilon", cfg.get("rms_norm_eps").and_then(|v| v.num()).unwrap_or(1e-5) as f32);
-    w.f32("llama.rope.freq_base", cfg.get("rope_theta").and_then(|v| v.num()).unwrap_or(10000.0) as f32);
+    let key = |s: &str| format!("{arch}.{s}");
+    w.u32(&key("block_count"), layers as u32);
+    w.u32(&key("embedding_length"), dim as u32);
+    w.u32(&key("feed_forward_length"), ff as u32);
+    w.u32(&key("attention.head_count"), heads as u32);
+    w.u32(&key("attention.head_count_kv"), kv_heads as u32);
+    if qwen3 {
+        w.u32(&key("attention.key_length"), head_dim as u32);
+        w.u32(&key("attention.value_length"), head_dim as u32);
+    }
+    w.u32(&key("context_length"), cfg.get("max_position_embeddings").and_then(|v| v.num()).unwrap_or(2048.0) as u32);
+    w.f32(&key("attention.layer_norm_rms_epsilon"), cfg.get("rms_norm_eps").and_then(|v| v.num()).unwrap_or(1e-5) as f32);
+    w.f32(&key("rope.freq_base"), rope_theta as f32);
     // These checkpoints rotate halves of each head; GGUF llama files are permuted
     // for adjacent pairs instead. Say which, so the weights can stay as they are.
     w.str("zebra.rope.pairs", "halves");
-    w.bool("tokenizer.ggml.add_bos_token", true);
-    tokenizer(dir, &cfg, &mut w)?;
+    // Llama prompts start with BOS; Qwen's tokenizer adds none.
+    w.bool("tokenizer.ggml.add_bos_token", !qwen3);
+    tokenizer(dir, &cfg, &mut w, if qwen3 { "qwen2" } else { "llama-bpe" })?;
 
-    let mut outs = vec![matrix(&t, "model.embed_tokens", "token_embd.weight")?, vector(&t, "model.norm.weight", "output_norm.weight")?];
-    if let Some(f) = llama3_rope_factors(&cfg, num("hidden_size")? as usize / heads as usize)? {
+    let mut outs = vec![matrix(&t, "model.embed_tokens", "token_embd.weight", dim)?, vector(&t, "model.norm.weight", "output_norm.weight")?];
+    let rope_factors = if qwen3 {
+        match cfg.get("rope_scaling") {
+            None | Some(Json::Null) => None,
+            Some(_) => return Err("rope_scaling on a qwen3 model is not read yet".into()),
+        }
+    } else {
+        llama3_rope_factors(&cfg, head_dim)?
+    };
+    if let Some(f) = rope_factors {
         outs.push(Out { name: "rope_freqs.weight".into(), dims: vec![f.len() as u64], ty: 0, len: f.len() * 4, src: Source::Floats(f) });
     }
+    // Without its own output matrix the model reads the embedding (tied weights).
     if t.get("lm_head.weight").is_some() {
-        outs.push(matrix(&t, "lm_head", "output.weight")?);
+        outs.push(matrix(&t, "lm_head", "output.weight", dim)?);
     }
+    let qd = heads * head_dim;
     for l in 0..layers {
         let (f, b) = (format!("model.layers.{l}"), format!("blk.{l}"));
         outs.push(vector(&t, &format!("{f}.input_layernorm.weight"), &format!("{b}.attn_norm.weight"))?);
         outs.push(vector(&t, &format!("{f}.post_attention_layernorm.weight"), &format!("{b}.ffn_norm.weight"))?);
-        for (from, to) in [("self_attn.q_proj", "attn_q"), ("self_attn.k_proj", "attn_k"), ("self_attn.v_proj", "attn_v"), ("self_attn.o_proj", "attn_output"), ("mlp.gate_proj", "ffn_gate"), ("mlp.up_proj", "ffn_up"), ("mlp.down_proj", "ffn_down")] {
-            outs.push(matrix(&t, &format!("{f}.{from}"), &format!("{b}.{to}.weight"))?);
+        if qwen3 {
+            outs.push(vector(&t, &format!("{f}.self_attn.q_norm.weight"), &format!("{b}.attn_q_norm.weight"))?);
+            outs.push(vector(&t, &format!("{f}.self_attn.k_norm.weight"), &format!("{b}.attn_k_norm.weight"))?);
+        }
+        for (from, to, cols) in [
+            ("self_attn.q_proj", "attn_q", dim),
+            ("self_attn.k_proj", "attn_k", dim),
+            ("self_attn.v_proj", "attn_v", dim),
+            ("self_attn.o_proj", "attn_output", qd),
+            ("mlp.gate_proj", "ffn_gate", dim),
+            ("mlp.up_proj", "ffn_up", dim),
+            ("mlp.down_proj", "ffn_down", ff),
+        ] {
+            if t.get(&format!("{f}.{from}.bias")).is_some() {
+                return Err(format!("{f}.{from}.bias: biases on these layers are not imported yet"));
+            }
+            outs.push(matrix(&t, &format!("{f}.{from}"), &format!("{b}.{to}.weight"), cols)?);
         }
     }
+    // How the weights are stored, by layout: a mixed-bit folder shows as several.
+    let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+    for o in outs.iter().filter(|o| o.dims.len() == 2) {
+        let what = match zebra::quant::GgmlType::from_u32(o.ty) {
+            Some(zebra::quant::GgmlType::A4_64) => "4-bit/64".to_string(),
+            Some(zebra::quant::GgmlType::Affine(a)) => format!("{}-bit/{}", a.bits, a.group),
+            _ => "float".to_string(),
+        };
+        *by_type.entry(what).or_default() += 1;
+    }
+    let mix: Vec<String> = by_type.iter().map(|(k, n)| format!("{n} x {k}")).collect();
+    eprintln!("[zebra] {arch}, {layers} layers; matrices: {}", mix.join(", "));
 
     // Header, metadata, tensor table (offsets from the start of the data, 32-aligned).
     const ALIGN: usize = 32;
