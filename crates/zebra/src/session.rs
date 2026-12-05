@@ -9,6 +9,7 @@ use crate::model::{Model, Saved, State};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -69,11 +70,31 @@ pub struct Session<'m, 'a> {
     last_prompt: Vec<u32>,
     /// Shortest shared start worth keeping, in tokens (0 keeps nothing).
     pub keep_min: usize,
+    /// A store of prompt starts outside this session (on disk, say), asked before a
+    /// prompt is read and offered what was read.
+    pub store: Option<Box<dyn PrefixStore + Send>>,
+    /// A prompt whose newly read part is at least this long is offered to `store`,
+    /// and so is a cache this long that another conversation is about to replace.
+    pub store_min: usize,
+    /// A prompt read in full by this request, offered to `store` when it is done.
+    to_offer: Vec<u32>,
+}
+
+/// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
+/// begins the same way, also after the cache went to another conversation or the
+/// program restarted.
+pub trait PrefixStore {
+    /// The longest start of `ids` held, when longer than `have` tokens: how many
+    /// tokens, and their keys and values (exactly that many positions).
+    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, Saved)>;
+    /// `toks` are in the cache now. The store calls `save(n)` for the first `n`
+    /// positions if it wants them (it may hold a start of `toks` already).
+    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> Saved);
 }
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64 }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new() }
     }
 
     /// A session over a state made elsewhere (one that runs on a GPU, say).
@@ -143,10 +164,31 @@ impl<'m, 'a> Session<'m, 'a> {
                 same = toks.len();
             }
         }
+        // A start held outside (another conversation's, or one from before a restart).
+        if let Some(store) = self.store.as_mut() {
+            if let Some((n, saved)) = store.find(&ids, same) {
+                if n > same && n <= ids.len() && saved.len() == n && n <= ctx {
+                    // What the cache holds now goes to the store first, if it is
+                    // long and this request does not continue it.
+                    if self.history.len() >= self.store_min && same < self.history.len() / 2 {
+                        let state = &self.state;
+                        store.offer(&self.history, &mut |m| state.save(m));
+                    }
+                    self.state.restore(&saved);
+                    self.history.clear();
+                    self.history.extend_from_slice(&ids[..n]);
+                    same = n;
+                }
+            } else if self.history.len() >= self.store_min && same < self.history.len() / 2 {
+                let state = &self.state;
+                store.offer(&self.history, &mut |m| state.save(m));
+            }
+        }
         same = same.min(ids.len().saturating_sub(1));
         self.history.truncate(same);
         self.state.pos = same;
         let rest = &ids[same..];
+        let read_now = rest.len();
         let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
         for (i, chunk) in rest.chunks(batch).enumerate() {
@@ -163,6 +205,12 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         let mut logits = self.state.logits.to_vec();
         self.keep_shared(&ids);
+        // A long read is worth keeping outside: the next program run, or the request
+        // after another conversation's, gets it back without reading it again. It is
+        // written once the reply is done, so writing does not hold up the first token.
+        if read_now >= self.store_min && self.store.is_some() {
+            self.to_offer = ids.clone();
+        }
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
@@ -310,6 +358,12 @@ impl<'m, 'a> Session<'m, 'a> {
     fn done(&mut self, text: String, finish: Finish, prompt_tokens: usize, cached: usize, made: usize, stats: SpecStats) -> Outcome {
         self.state.chain_greedy(false);
         self.last_spec = stats;
+        // The prompt's positions are as they were read; the reply only came after them.
+        let toks = core::mem::take(&mut self.to_offer);
+        if let (false, Some(store)) = (toks.is_empty(), self.store.as_mut()) {
+            let state = &self.state;
+            store.offer(&toks, &mut |m| state.save(m));
+        }
         Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
     }
 

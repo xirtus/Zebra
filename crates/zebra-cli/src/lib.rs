@@ -14,6 +14,7 @@
 pub mod import;
 mod pull;
 mod blob;
+mod cache;
 mod serve;
 
 use std::io::Write;
@@ -27,7 +28,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -47,6 +48,11 @@ struct Opts {
     pack: bool,
     timeout: u64,
     keep: usize,
+    /// Where prompt starts are kept on disk (`None`: the default folder for serve,
+    /// nowhere for run), unless `no_cache`.
+    cache: Option<String>,
+    cache_gib: f64,
+    no_cache: bool,
     /// Use the GPU when this machine and model can (`--cpu` or ZEBRA_GPU=0 turn it off).
     gpu: bool,
     /// Exact arithmetic for draft checks and shared steps on the GPU (--exact, or
@@ -75,7 +81,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -92,6 +98,13 @@ fn opts(args: &[String]) -> Opts {
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--parallel" => o.parallel = v.parse::<usize>().unwrap_or_else(|_| usage()).clamp(1, 4),
+            "--cache" => o.cache = Some(v),
+            "--cache-size" => o.cache_gib = v.parse().unwrap_or_else(|_| usage()),
+            "--no-cache" => {
+                o.no_cache = true;
+                i += 1;
+                continue;
+            }
             "--no-pack" => {
                 o.pack = false;
                 i += 1;
@@ -211,6 +224,30 @@ fn session<'m, 'a>(m: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize, gpu: &G
     Session::new(m, tok, ctx)
 }
 
+/// The disk store of prompt starts for this model and device, if one is wanted:
+/// `--cache DIR`, or with `by_default` the user's cache folder.
+fn prompt_cache(o: &Opts, model: &[u8], on_gpu: bool, by_default: bool) -> Option<std::sync::Arc<std::sync::Mutex<cache::DiskStore>>> {
+    if o.no_cache || o.cache_gib <= 0.0 {
+        return None;
+    }
+    let root = match &o.cache {
+        Some(d) => std::path::PathBuf::from(d),
+        None if by_default => cache::default_dir()?,
+        None => return None,
+    };
+    let dir = root.join(cache::model_key(model, if on_gpu { "gpu" } else { "cpu" }));
+    match cache::DiskStore::open(&dir, (o.cache_gib * (1u64 << 30) as f64) as u64) {
+        Ok(s) => {
+            eprintln!("[zebra] prompt cache: {} · {} prompt start(s), {} MiB of at most {} MiB", dir.display(), s.len(), s.bytes() >> 20, (o.cache_gib * 1024.0) as u64);
+            Some(std::sync::Arc::new(std::sync::Mutex::new(s)))
+        }
+        Err(e) => {
+            eprintln!("[zebra] prompt cache not used ({}): {e}", dir.display());
+            None
+        }
+    }
+}
+
 fn fail(e: zebra::Error) -> ! {
     eprintln!("zebra: {e}");
     std::process::exit(1)
@@ -236,6 +273,10 @@ fn run(path: &str, o: Opts) {
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
+    if let Some(store) = prompt_cache(&o, &bytes, gpu.is_some(), false) {
+        session.store = Some(Box::new(cache::Shared(store)));
+        session.store_min = 32;
+    }
     let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
@@ -269,6 +310,9 @@ fn run(path: &str, o: Opts) {
         st.checks,
         st.rechecks
     );
+    if o2.cached_tokens > 0 {
+        eprintln!("[zebra] {} of the prompt's {} tokens came from the prompt cache", o2.cached_tokens, o2.prompt_tokens);
+    }
 }
 
 fn bench(o: Opts) {
@@ -406,11 +450,15 @@ fn serve_cmd(path: &str, o: Opts) {
             eprintln!("[zebra] {parallel} request slot(s); each holds {} MiB on the GPU now, its key/value cache growing to {} MiB at {ctx} tokens", now >> 20, kv >> 20);
         }
     }
+    let store = prompt_cache(&o, bytes, gpu.is_some(), true);
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
         sessions: (0..parallel)
             .map(|_| {
                 let mut s = session(m, tok, ctx, &gpu);
                 s.keep_min = o.keep;
+                if let Some(store) = &store {
+                    s.store = Some(Box::new(cache::Shared(store.clone())));
+                }
                 std::sync::Mutex::new(s)
             })
             .collect(),
