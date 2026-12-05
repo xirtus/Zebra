@@ -452,6 +452,91 @@ kernel void to_half(const device float* x [[buffer(0)]], const device float* x2 
     }
 }
 
+// Greedy decoding chained on the GPU: the next token is the first largest logit,
+// and its embedding is read from the (tied) output matrix, so the pass after it can
+// start before the CPU has seen the logits. The rows are dequantised with exactly
+// the CPU's arithmetic, so the CPU can check the GPU's choice bit for bit.
+#define ARGMAX_THREADS 1024
+
+kernel void argmax(const device float* l [[buffer(0)]], device uint* tok [[buffer(1)]],
+                   constant uint& n [[buffer(2)]], uint tix [[thread_index_in_threadgroup]],
+                   uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[ARGMAX_THREADS / 32];
+    threadgroup uint bi[ARGMAX_THREADS / 32];
+    float v = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint i = tix; i < n; i += ARGMAX_THREADS) {
+        if (l[i] > v) {
+            v = l[i];
+            idx = i;
+        }
+    }
+    for (uint o = 16; o > 0; o >>= 1) {
+        float ov = simd_shuffle_down(v, o);
+        uint oi = simd_shuffle_down(idx, o);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (lid == 0) {
+        bv[sgi] = v;
+        bi[sgi] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tix == 0) {
+        for (uint s = 1; s < ARGMAX_THREADS / 32; s++) {
+            if (bv[s] > v || (bv[s] == v && bi[s] < idx)) {
+                v = bv[s];
+                idx = bi[s];
+            }
+        }
+        tok[0] = idx;
+    }
+}
+
+struct GatherArgs {
+    uint cols;
+    uint row_words;
+};
+
+// Row tok[0] of a repacked Q6_K matrix: d * scale * (q - 32), as the CPU does it.
+kernel void gather_q6k(const device uint* w [[buffer(0)]], const device uint* tok [[buffer(1)]],
+                       device float* x [[buffer(2)]], device float* emb [[buffer(3)]],
+                       constant GatherArgs& a [[buffer(4)]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    const device uint* row = w + tok[0] * a.row_words;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 256) * 53;
+        uint i = c % 256;
+        float d = as_type<float>(blk[0]);
+        int sc = int((blk[1 + i / 64] >> ((i / 16 % 4) * 8)) & 0xffu);
+        sc = sc > 127 ? sc - 256 : sc;
+        uint q = ((blk[5 + i / 8] >> (4 * (i % 8))) & 15u) | (((blk[37 + i / 16] >> (2 * (i % 16))) & 3u) << 4);
+        float v = d * float(sc) * float(int(q) - 32);
+        x[c] = v;
+        emb[c] = v;
+    }
+}
+
+// Row tok[0] of an MLX 4-bit (A4_64) matrix: scale * q + bias, as the CPU does it.
+kernel void gather_a4(const device uint* w [[buffer(0)]], const device uint* tok [[buffer(1)]],
+                      device float* x [[buffer(2)]], device float* emb [[buffer(3)]],
+                      constant GatherArgs& a [[buffer(4)]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    const device uint* row = w + tok[0] * a.row_words;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 64) * 9;
+        uint i = c % 64;
+        uint h = blk[0];
+        float sc = float(as_type<half>(ushort(h & 0xffffu)));
+        float bi = float(as_type<half>(ushort(h >> 16)));
+        float v = sc * float((blk[1 + i / 8] >> (4 * (i % 8))) & 15u) + bi;
+        x[c] = v;
+        emb[c] = v;
+    }
+}
+
 struct NormArgs {
     uint n;    // width
     float eps;

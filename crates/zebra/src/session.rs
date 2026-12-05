@@ -184,6 +184,8 @@ impl<'m, 'a> Session<'m, 'a> {
         // Near-tie guard: greedy decoding on a device whose check passes round
         // differently from its single-token passes.
         let guard = self.state.accelerated() && p.temperature <= 0.0;
+        // Greedy without drafting: a GPU can choose each next token itself.
+        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && p.draft == 0);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
             if !alive() {
@@ -292,6 +294,7 @@ impl<'m, 'a> Session<'m, 'a> {
     }
 
     fn done(&mut self, text: String, finish: Finish, prompt_tokens: usize, cached: usize, made: usize, stats: SpecStats) -> Outcome {
+        self.state.chain_greedy(false);
         self.last_spec = stats;
         Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
     }
