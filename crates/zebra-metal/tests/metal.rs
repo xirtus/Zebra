@@ -78,12 +78,14 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
 fn matrix_kernels_match_the_reference() {
     for (ty, cols) in [(GgmlType::Q4_K, 512), (GgmlType::Q6_K, 768), (GgmlType::F32, 200), (GgmlType::F16, 96)] {
         for rows in [1, 8, 13, 64] {
-            for n in [1, 2, 4, 7] {
+            // 1 token, the 4-token kernels (2..15) and the tiled prompt kernels (16 and up).
+            for n in [1, 2, 4, 7, 16, 33, 70] {
                 mat_case(ty, cols, rows, n, false);
             }
         }
         mat_case(ty, cols, 13, 1, true);
         mat_case(ty, cols, 13, 5, true);
+        mat_case(ty, cols, 45, 37, true);
     }
 }
 
@@ -150,4 +152,17 @@ fn model_matches_the_cpu() {
     c.restore(&saved);
     let l = m.prefill(&pool, &mut c, &toks[4..7]).to_vec();
     assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore: differs by {}", diff(&l, &rows[6 * v..7 * v]));
+
+    // A long prompt (the tiled kernels), in a sequence that starts with room for
+    // fewer positions than it ends up using... the tiny model trains 64 positions.
+    let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();
+    let mut cpu = State::new(&m, 64);
+    let mut want = Vec::new();
+    for &t in &long {
+        want = m.forward(&pool, &mut cpu, t).to_vec();
+    }
+    let mut d = State::with_accel(&m, 64, Box::new(gm.seq_sized(64, 8).unwrap()));
+    let got = m.prefill(&pool, &mut d, &long).to_vec();
+    let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+    assert!(diff(&got, &want) < 5e-3 * peak, "long prompt: differs by {}", diff(&got, &want));
 }

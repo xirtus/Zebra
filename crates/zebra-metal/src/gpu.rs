@@ -8,7 +8,9 @@
 
 use crate::objc::{self, error_text, msg, nsstring, sel, Id, MtlSize, Obj, Sel};
 use crate::repack::{self, Kind};
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::time::Instant;
 use std::sync::Arc;
 use zebra::model::{Accel, Ffn, Model};
 use zebra::ops::{self, Mat, RopeKind};
@@ -80,6 +82,8 @@ struct LayerW {
 /// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
 struct Pipes {
     mat: [[Obj; 2]; 4],
+    /// Tiled prompt kernels for Q4_K and Q6_K.
+    gemm: [Obj; 2],
     rmsnorm: Obj,
     rope_store: Obj,
     attend: Obj,
@@ -277,7 +281,12 @@ impl MetalModel {
 
     /// A sequence with room for `ctx` positions.
     pub fn seq(self: &Arc<Self>, ctx: usize) -> Result<MetalSeq, String> {
-        MetalSeq::new(self.clone(), ctx)
+        MetalSeq::new(self.clone(), ctx, 1024)
+    }
+
+    /// Like `seq`, starting with room for `first` positions (it grows from there).
+    pub fn seq_sized(self: &Arc<Self>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
+        MetalSeq::new(self.clone(), ctx, first)
     }
 }
 
@@ -318,6 +327,7 @@ impl Pipes {
                 [pipe("mat_f32_1")?, pipe("mat_f32_4")?],
                 [pipe("mat_f16_1")?, pipe("mat_f16_4")?],
             ],
+            gemm: [pipe("gemm_q4k")?, pipe("gemm_q6k")?],
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             attend: pipe("attend")?,
@@ -329,7 +339,14 @@ impl Pipes {
 pub struct MetalSeq {
     m: Arc<MetalModel>,
     ctx: usize,
+    /// Positions the key/value cache and the attention scratch have room for now;
+    /// grown as the text gets longer, so a short chat does not pay for a long context.
+    cap: usize,
     batch: usize,
+    /// Fewest tokens a pass needs to use the tiled prompt kernels.
+    gemm_min: usize,
+    /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
+    profile: Option<Box<Profile>>,
     x: Buf,
     xb: Buf,
     q: Buf,
@@ -347,41 +364,117 @@ pub struct MetalSeq {
     vc: Buf,
 }
 
-/// An encoder plus the cached selectors: the handful of calls a pass is made of.
-struct Enc<'a> {
-    enc: Id,
-    s: &'a Sels,
+/// With ZEBRA_METAL_PROFILE=1 every kernel class runs in command buffers of its own
+/// and is timed (slower overall; only the shares mean something).
+#[derive(Default)]
+struct Profile {
+    passes: usize,
+    tokens: usize,
+    secs: [f64; CLASSES.len()],
 }
 
-impl Enc<'_> {
+const CLASSES: [&str; 8] = ["norm", "q/k/v", "rope+store", "attention", "out proj", "gate/up", "down", "logits"];
+
+/// An encoder plus the cached selectors: the handful of calls a pass is made of.
+struct Enc<'a> {
+    queue: Id,
+    cb: Cell<Id>,
+    enc: Cell<Id>,
+    s: &'a Sels,
+    /// When profiling: the class being encoded, when its buffer started, the totals.
+    timing: Option<RefCell<(usize, Instant, [f64; CLASSES.len()])>>,
+}
+
+impl<'a> Enc<'a> {
+    /// Opens a command buffer on `queue`. Must run inside an autorelease pool.
+    fn begin(queue: Id, s: &'a Sels, profile: bool) -> Enc<'a> {
+        let e = Enc { queue, cb: Cell::new(std::ptr::null_mut()), enc: Cell::new(std::ptr::null_mut()), s, timing: profile.then(|| RefCell::new((0, Instant::now(), [0.0; CLASSES.len()]))) };
+        e.open();
+        e
+    }
+
+    fn open(&self) {
+        // SAFETY: a live queue; both objects are autoreleased into the caller's pool.
+        unsafe {
+            let cb: Id = msg!(Id; self.queue, sel("commandBuffer"));
+            let enc: Id = msg!(Id; cb, sel("computeCommandEncoder"));
+            assert!(!cb.is_null() && !enc.is_null(), "Metal: no command buffer");
+            self.cb.set(cb);
+            self.enc.set(enc);
+        }
+    }
+
+    /// Ends the encoder, runs the buffer and waits for it.
+    fn flush(&self) {
+        // SAFETY: the buffer and encoder opened by `open`.
+        unsafe {
+            msg!((); self.enc.get(), sel("endEncoding"));
+            msg!((); self.cb.get(), sel("commit"));
+            msg!((); self.cb.get(), sel("waitUntilCompleted"));
+            // 4 = completed, 5 = error
+            let status: usize = msg!(usize; self.cb.get(), sel("status"));
+            if status != 4 {
+                let err: Id = msg!(Id; self.cb.get(), sel("error"));
+                panic!("Metal pass failed (status {status}): {}", error_text(err));
+            }
+        }
+    }
+
+    /// Says which kernel class comes next (only matters when profiling: each class
+    /// then runs, and is timed, in buffers of its own).
+    fn class(&self, c: usize) {
+        if let Some(t) = &self.timing {
+            let mut t = t.borrow_mut();
+            if t.0 != c {
+                self.flush();
+                let (old, since) = (t.0, t.1);
+                t.2[old] += since.elapsed().as_secs_f64();
+                self.open();
+                t.0 = c;
+                t.1 = Instant::now();
+            }
+        }
+    }
+
+    /// Runs what is left; returns the per-class seconds when profiling.
+    fn finish(self) -> Option<[f64; CLASSES.len()]> {
+        self.flush();
+        self.timing.map(|t| {
+            let mut t = t.into_inner();
+            t.2[t.0] += t.1.elapsed().as_secs_f64();
+            t.2
+        })
+    }
+
     fn pipeline(&self, p: &Obj) {
         // SAFETY: a live encoder and pipeline state.
-        unsafe { msg!((); self.enc, self.s.set_pipeline, Id: p.0) }
+        unsafe { msg!((); self.enc.get(), self.s.set_pipeline, Id: p.0) }
     }
     fn buf(&self, index: usize, b: &Buf, offset: usize) {
         debug_assert!(offset < b.len && offset % 4 == 0);
         // SAFETY: a live encoder and buffer; the offset is inside the buffer.
-        unsafe { msg!((); self.enc, self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
+        unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
     }
     fn args<T>(&self, index: usize, a: &T) {
         // SAFETY: Metal copies `size_of::<T>()` bytes before returning.
-        unsafe { msg!((); self.enc, self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
+        unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
     }
     fn dispatch(&self, groups: (usize, usize, usize), threads: (usize, usize, usize)) {
         let g = MtlSize { w: groups.0, h: groups.1, d: groups.2 };
         let t = MtlSize { w: threads.0, h: threads.1, d: threads.2 };
         // SAFETY: a live encoder with pipeline and buffers set.
-        unsafe { msg!((); self.enc, self.s.dispatch, MtlSize: g, MtlSize: t) }
+        unsafe { msg!((); self.enc.get(), self.s.dispatch, MtlSize: g, MtlSize: t) }
     }
 }
 
 impl MetalSeq {
-    fn new(m: Arc<MetalModel>, ctx: usize) -> Result<MetalSeq, String> {
+    fn new(m: Arc<MetalModel>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
         let ctx = ctx.max(1);
         let (d, qd, kvd) = (m.dim, m.heads * m.hd, m.kv_heads * m.hd);
         // The attention scratch is [token][head][ctx] floats: keep it under 256 MiB.
         let fit = (256usize << 20) / (m.heads * ctx * 4).max(1);
         let want = std::env::var("ZEBRA_METAL_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+        let cap = ctx.min(first.max(1));
         let mut batch = want.min(fit).min(ctx).max(1);
         if batch >= 4 {
             batch -= batch % 4;
@@ -397,14 +490,17 @@ impl MetalSeq {
             att: f(batch * qd)?,
             hb: f(batch * m.ff)?,
             hb2: f(batch * m.ff)?,
-            scores: f(batch * m.heads * ctx)?,
+            scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
             logits: f(m.vocab)?,
             logit_rows: 1,
-            kc: Buf::new(dev, m.layers.len() * ctx * kvd * 2)?,
-            vc: Buf::new(dev, m.layers.len() * ctx * kvd * 2)?,
+            kc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
+            vc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
             ctx,
+            cap,
             batch,
+            gemm_min: std::env::var("ZEBRA_METAL_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
+            profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
     }
@@ -413,7 +509,13 @@ impl MetalSeq {
         let m = &self.m;
         let many = n > 1;
         let nt = if many { 4 } else { 1 };
-        e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
+        // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
+        let tiled = n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k);
+        if tiled {
+            e.pipeline(&m.pipes.gemm[kind_index(w.kind)]);
+        } else {
+            e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
+        }
         e.buf(0, &w.buf, 0);
         // With a gate the input is silu(gate) * x (the feed-forward's middle).
         match gate {
@@ -428,7 +530,34 @@ impl MetalSeq {
         }
         e.buf(3, y, 0);
         e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
-        e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
+        if tiled {
+            e.dispatch((w.rows.div_ceil(32), n.div_ceil(32), 1), (32, 4, 1));
+        } else {
+            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
+        }
+    }
+
+    /// Makes room for positions `0..need`, keeping the first `keep`.
+    fn reserve(&mut self, need: usize, keep: usize) {
+        if need <= self.cap {
+            return;
+        }
+        let m = self.m.clone();
+        let kvd = m.kv_heads * m.hd;
+        let cap = need.max(self.cap * 2).min(self.ctx);
+        let dev = m.dev.0;
+        let mut kc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: key cache");
+        let mut vc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: value cache");
+        let keep = keep.min(self.cap) * kvd;
+        for l in 0..m.layers.len() {
+            let (from, to) = (l * self.cap * kvd, l * cap * kvd);
+            kc.u16s_mut()[to..to + keep].copy_from_slice(&self.kc.u16s()[from..from + keep]);
+            vc.u16s_mut()[to..to + keep].copy_from_slice(&self.vc.u16s()[from..from + keep]);
+        }
+        self.kc = kc;
+        self.vc = vc;
+        self.scores = Buf::new(dev, self.batch * m.heads * cap * 4).expect("Metal: attention scratch");
+        self.cap = cap;
     }
 
     fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
@@ -444,13 +573,16 @@ impl MetalSeq {
     fn encode(&mut self, e: &Enc<'_>, pos: usize, n: usize, all: bool, last: bool) {
         let m = &*self.m;
         let (d, hd, kvd) = (m.dim, m.hd, m.kv_heads * m.hd);
-        let layer_bytes = self.ctx * kvd * 2;
+        let layer_bytes = self.cap * kvd * 2;
         for (li, l) in m.layers.iter().enumerate() {
+            e.class(0);
             self.norm(e, &self.x, 0, 2 * li, &self.xb, n);
+            e.class(1);
             self.mat(e, &l.q, &self.xb, 0, None, &self.q, n, false);
             self.mat(e, &l.k, &self.xb, 0, None, &self.kt, n, false);
             self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
 
+            e.class(2);
             e.pipeline(&m.pipes.rope_store);
             e.buf(0, &self.q, 0);
             e.buf(1, &self.kt, 0);
@@ -461,22 +593,28 @@ impl MetalSeq {
             e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
             e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
 
+            e.class(3);
             e.pipeline(&m.pipes.attend);
             e.buf(0, &self.q, 0);
             e.buf(1, &self.kc, li * layer_bytes);
             e.buf(2, &self.vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
-            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.ctx as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), pad: 0 });
+            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), pad: 0 });
             e.dispatch((m.heads, n, 1), (256, 1, 1));
 
+            e.class(4);
             self.mat(e, &l.o, &self.att, 0, None, &self.x, n, true);
+            e.class(0);
             self.norm(e, &self.x, 0, 2 * li + 1, &self.xb, n);
+            e.class(5);
             self.mat(e, &l.gate, &self.xb, 0, None, &self.hb, n, false);
             self.mat(e, &l.up, &self.xb, 0, None, &self.hb2, n, false);
+            e.class(6);
             self.mat(e, &l.down, &self.hb2, 0, Some(&self.hb), &self.x, n, true);
         }
         let out_norm = 2 * m.layers.len();
+        e.class(7);
         if all {
             self.norm(e, &self.x, 0, out_norm, &self.xb, n);
             self.mat(e, &m.output, &self.xb, 0, None, &self.logits, n, false);
@@ -492,6 +630,7 @@ impl Accel for MetalSeq {
         let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
+        self.reserve(pos + n, pos);
         if all.is_some() && self.logit_rows < n {
             self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
             self.logit_rows = self.batch;
@@ -509,27 +648,19 @@ impl Accel for MetalSeq {
                 }
             }
         }
-        objc::pool(|| {
-            // SAFETY: Metal calls on live objects; the command buffer and encoder are
-            // autoreleased into the pool around this closure.
-            unsafe {
-                let cb: Id = msg!(Id; self.m.queue.0, sel("commandBuffer"));
-                let enc: Id = msg!(Id; cb, sel("computeCommandEncoder"));
-                assert!(!cb.is_null() && !enc.is_null(), "Metal: no command buffer");
-                let m = self.m.clone();
-                let e = Enc { enc, s: &m.sels };
-                self.encode(&e, pos, n, all.is_some(), last.is_some());
-                msg!((); enc, sel("endEncoding"));
-                msg!((); cb, sel("commit"));
-                msg!((); cb, sel("waitUntilCompleted"));
-                // 4 = completed, 5 = error
-                let status: usize = msg!(usize; cb, sel("status"));
-                if status != 4 {
-                    let err: Id = msg!(Id; cb, sel("error"));
-                    panic!("Metal pass failed (status {status}): {}", error_text(err));
-                }
-            }
+        let times = objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, self.profile.is_some());
+            self.encode(&e, pos, n, all.is_some(), last.is_some());
+            e.finish()
         });
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), times) {
+            p.passes += 1;
+            p.tokens += n;
+            for (a, b) in p.secs.iter_mut().zip(t) {
+                *a += b;
+            }
+        }
         if let Some(all) = all {
             all[..n * vocab].copy_from_slice(&self.logits.f32s()[..n * vocab]);
         } else if let Some(last) = last {
@@ -541,14 +672,25 @@ impl Accel for MetalSeq {
         self.batch
     }
 
-    fn kv(&self) -> (&[u16], &[u16]) {
-        let n = self.m.layers.len() * self.ctx * self.m.kv_heads * self.m.hd;
-        (&self.kc.u16s()[..n], &self.vc.u16s()[..n])
+    fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        let kvd = self.m.kv_heads * self.m.hd;
+        let n = n.min(self.cap);
+        for l in 0..self.m.layers.len() {
+            let at = l * self.cap * kvd;
+            k.extend_from_slice(&self.kc.u16s()[at..at + n * kvd]);
+            v.extend_from_slice(&self.vc.u16s()[at..at + n * kvd]);
+        }
     }
 
-    fn kv_mut(&mut self) -> (&mut [u16], &mut [u16]) {
-        let n = self.m.layers.len() * self.ctx * self.m.kv_heads * self.m.hd;
-        (&mut self.kc.u16s_mut()[..n], &mut self.vc.u16s_mut()[..n])
+    fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
+        let kvd = self.m.kv_heads * self.m.hd;
+        self.reserve(n, 0);
+        let cap = self.cap;
+        for l in 0..self.m.layers.len() {
+            let (at, from) = (l * cap * kvd, l * saved_n * kvd);
+            self.kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[from..from + n * kvd]);
+            self.vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[from..from + n * kvd]);
+        }
     }
 }
 
@@ -578,26 +720,41 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 set_bytes: sel("setBytes:length:atIndex:"),
                 dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
             };
-            let cb: Id = msg!(Id; queue.0, sel("commandBuffer"));
-            let enc: Id = msg!(Id; cb, sel("computeCommandEncoder"));
-            let e = Enc { enc, s: &sels };
+            let e = Enc::begin(queue.0, &sels, false);
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
-            e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
+            let tiled = n >= 16 && matches!(kind, Kind::Q4k | Kind::Q6k);
+            if tiled {
+                e.pipeline(&pipes.gemm[kind_index(kind)]);
+            } else {
+                e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
+            }
             e.buf(0, &w, 0);
             e.buf(1, &xb, 0);
             e.buf(2, &gb, 0);
             e.buf(3, &y, 0);
             e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
-            e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
-            msg!((); enc, sel("endEncoding"));
-            msg!((); cb, sel("commit"));
-            msg!((); cb, sel("waitUntilCompleted"));
-            let status: usize = msg!(usize; cb, sel("status"));
-            if status != 4 {
-                return Err(format!("Metal pass failed (status {status}): {}", error_text(msg!(Id; cb, sel("error")))));
+            if tiled {
+                e.dispatch((rows.div_ceil(32), n.div_ceil(32), 1), (32, 4, 1));
+            } else {
+                e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
             }
+            e.finish();
             Ok(y.f32s()[..n * rows].to_vec())
         }
     })
+}
+
+impl Drop for MetalSeq {
+    fn drop(&mut self) {
+        if let Some(p) = &self.profile {
+            let total: f64 = p.secs.iter().sum();
+            if p.passes > 0 && total > 0.0 {
+                eprintln!("[zebra] Metal profile: {} passes, {} tokens, {:.3} s (each class in its own command buffers)", p.passes, p.tokens, total);
+                for (name, s) in CLASSES.iter().zip(p.secs) {
+                    eprintln!("[zebra]   {name:<11} {:>8.1} ms  {:>5.1}%", s * 1e3, s / total * 100.0);
+                }
+            }
+        }
+    }
 }

@@ -278,9 +278,8 @@ impl<'a> Model<'a> {
 }
 
 /// A device that runs the model's passes in place of the CPU code: a GPU back end
-/// (Metal on a Mac, Satin on SexOS). It owns the keys and values of its sequence,
-/// in the same layout as [`State`] keeps them (`[layer][pos][kv_dim]` halves), in
-/// memory the CPU can read, so saving and restoring a prompt's start work unchanged.
+/// (Metal on a Mac, Satin on SexOS). It owns the keys and values of its sequence
+/// and hands out and takes back a prompt's start in the form [`Saved`] keeps.
 pub trait Accel: Send {
     /// Runs the tokens whose embeddings are `x` (`dim` floats each) at positions
     /// `pos..`. `all` gets every token's logits (`tokens * vocab`), `last` the last
@@ -288,9 +287,11 @@ pub trait Accel: Send {
     fn run(&mut self, pos: usize, x: &[f32], all: Option<&mut [f32]>, last: Option<&mut [f32]>);
     /// Most tokens one `run` takes.
     fn batch(&self) -> usize;
-    /// Keys and values, all layers.
-    fn kv(&self) -> (&[u16], &[u16]);
-    fn kv_mut(&mut self) -> (&mut [u16], &mut [u16]);
+    /// Appends the keys and the values of positions `0..n` to `k` and `v`, layer by
+    /// layer (`n * kv_dim` halves a layer).
+    fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>);
+    /// Puts back the first `n` positions of what `kv_save` took for `saved_n`.
+    fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]);
 }
 
 /// Everything one sequence's decoding needs between tokens.
@@ -379,10 +380,12 @@ impl State {
     pub fn save(&self, n: usize) -> Saved {
         let n = n.min(self.pos).min(self.ctx);
         let per = self.k.len();
-        let (kc, vc) = match &self.accel {
-            Some(a) => a.kv(),
-            None => (&self.kc[..], &self.vc[..]),
-        };
+        if let Some(a) = &self.accel {
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            a.kv_save(n, &mut k, &mut v);
+            return Saved { n, per, k, v };
+        }
+        let (kc, vc) = (&self.kc[..], &self.vc[..]);
         let layers = kc.len() / (self.ctx * per).max(1);
         let (mut k, mut v) = (Vec::with_capacity(layers * n * per), Vec::with_capacity(layers * n * per));
         for l in 0..layers {
@@ -403,10 +406,12 @@ impl State {
             return;
         }
         let ctx = self.ctx;
-        let (kc, vc) = match &mut self.accel {
-            Some(a) => a.kv_mut(),
-            None => (&mut self.kc[..], &mut self.vc[..]),
-        };
+        if let Some(a) = &mut self.accel {
+            a.kv_restore(saved.n, n, &saved.k, &saved.v);
+            self.pos = n;
+            return;
+        }
+        let (kc, vc) = (&mut self.kc[..], &mut self.vc[..]);
         for (l, (k, v)) in saved.k.chunks(saved.n * per).zip(saved.v.chunks(saved.n * per)).enumerate() {
             let base = l * ctx * per;
             kc[base..base + n * per].copy_from_slice(&k[..n * per]);

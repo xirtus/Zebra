@@ -378,3 +378,134 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
         out[t * qd + h * a.hd + e] = o * inv;
     }
 }
+
+// ---------------------------------------------------------------------------------
+// Prompt reading: Y[token][row] = sum over columns of X[token][col] * W[row][col] as a
+// tiled matrix product (the shape of MLX's "steel" kernels). A thread group of four
+// SIMD groups owns a 32-token by 32-row tile of Y. For every 64 columns it
+//   1. loads the 32 x 64 activations into thread group memory,
+//   2. dequantises the 32 rows x 64 columns of weights into thread group memory
+//      (each weight is unpacked once per 32 tokens),
+//   3. multiplies with 8x8 SIMD group matrices, each SIMD group owning 16 x 16 of Y.
+// ---------------------------------------------------------------------------------
+#define GM 32 // tokens per tile
+#define GN 32 // rows per tile
+#define GK 64 // columns per step
+
+// Thread `tix` (0..127) writes 16 weights of row `tix / 4`: Q4_K.
+inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup float* B) {
+    uint n = tix >> 2;
+    uint row = min(row0 + n, a.rows - 1);
+    const device uint* blk = w + row * a.row_words + b * 37;
+    uint h = blk[0];
+    float d = float(as_type<half>(ushort(h & 0xffffu)));
+    float dmin = float(as_type<half>(ushort(h >> 16)));
+    uint sc = blk[1 + j];
+    float s_lo = d * float(sc & 0xffu);
+    float s_hi = d * float((sc >> 8) & 0xffu);
+    float b_lo = -dmin * float((sc >> 16) & 0xffu);
+    float b_hi = -dmin * float(sc >> 24);
+    for (uint u = 0; u < 2; u++) {
+        uint wi = (tix & 3) * 2 + u; // word 0..7 of this group's 32 bytes
+        uint q = blk[5 + j * 8 + wi];
+        for (uint i = 0; i < 4; i++) {
+            uint k = wi * 4 + i;
+            B[k * GN + n] = s_lo * float((q >> (8 * i)) & 15u) + b_lo;
+            B[(k + 32) * GN + n] = s_hi * float((q >> (8 * i + 4)) & 15u) + b_hi;
+        }
+    }
+}
+
+// The same for Q6_K: thread `tix` writes columns 16 * (tix % 4) .. + 16 of row `tix / 4`.
+inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup float* B) {
+    uint n = tix >> 2;
+    uint qd = tix & 3;
+    uint row = min(row0 + n, a.rows - 1);
+    const device uint* blk = w + row * a.row_words + b * 53;
+    float d = as_type<float>(blk[0]);
+    uint sub = j * 4 + qd; // 16-column sub-block 0..15
+    int sci = int((blk[1 + (sub >> 2)] >> ((sub & 3) * 8)) & 0xffu);
+    sci = sci > 127 ? sci - 256 : sci;
+    float s = d * float(sci);
+    uint hi = blk[37 + sub];
+    for (uint u = 0; u < 2; u++) {
+        uint lo = blk[5 + sub * 2 + u];
+        for (uint i = 0; i < 8; i++) {
+            uint e = u * 8 + i;
+            uint q = ((lo >> (4 * i)) & 15u) | (((hi >> (2 * e)) & 3u) << 4);
+            B[(qd * 16 + e) * GN + n] = s * (float(q) - 32.0f);
+        }
+    }
+}
+
+#define GEMM_KERNEL(NAME, LOAD, WORDS)                                                                               \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {         \
+        threadgroup float A[GM * GK];                                                                                \
+        threadgroup float B[GK * GN];                                                                                \
+        uint row0 = tg.x * GN;                                                                                       \
+        uint tok0 = tg.y * GM;                                                                                       \
+        uint sm = (sg >> 1) * 16, sn = (sg & 1) * 16;                                                                \
+        simdgroup_float8x8 C[4];                                                                                     \
+        for (uint i = 0; i < 4; i++) {                                                                               \
+            C[i] = simdgroup_float8x8(0.0f);                                                                         \
+        }                                                                                                            \
+        uint am = tix >> 2;                                                                                          \
+        uint at = min(tok0 + am, a.n_tok - 1);                                                                       \
+        uint ak = (tix & 3) * 16;                                                                                    \
+        uint nb = a.cols / 256;                                                                                      \
+        for (uint b = 0; b < nb; b++) {                                                                              \
+            for (uint j = 0; j < 4; j++) {                                                                           \
+                threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+                const device float* xp = x + at * a.cols + b * 256 + j * 64 + ak;                                    \
+                if (a.silu != 0) {                                                                                   \
+                    const device float* gp = x2 + at * a.cols + b * 256 + j * 64 + ak;                               \
+                    for (uint i = 0; i < 16; i++) {                                                                  \
+                        float v = xp[i];                                                                             \
+                        A[am * GK + ak + i] = v / (1.0f + exp(-v)) * gp[i];                                          \
+                    }                                                                                                \
+                } else {                                                                                             \
+                    for (uint i = 0; i < 16; i++) {                                                                  \
+                        A[am * GK + ak + i] = xp[i];                                                                 \
+                    }                                                                                                \
+                }                                                                                                    \
+                LOAD(w, a, row0, b, j, tix, B);                                                                      \
+                threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+                for (uint kk = 0; kk < GK / 8; kk++) {                                                               \
+                    simdgroup_float8x8 a0, a1, b0, b1;                                                               \
+                    simdgroup_load(a0, A + sm * GK + kk * 8, GK);                                                    \
+                    simdgroup_load(a1, A + (sm + 8) * GK + kk * 8, GK);                                              \
+                    simdgroup_load(b0, B + kk * 8 * GN + sn, GN);                                                    \
+                    simdgroup_load(b1, B + kk * 8 * GN + sn + 8, GN);                                                \
+                    simdgroup_multiply_accumulate(C[0], a0, b0, C[0]);                                               \
+                    simdgroup_multiply_accumulate(C[1], a0, b1, C[1]);                                               \
+                    simdgroup_multiply_accumulate(C[2], a1, b0, C[2]);                                               \
+                    simdgroup_multiply_accumulate(C[3], a1, b1, C[3]);                                               \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+        /* Results go through thread group memory so edge tiles can be clipped. */                                   \
+        simdgroup_store(C[0], A + sm * GN + sn, GN);                                                                 \
+        simdgroup_store(C[1], A + sm * GN + sn + 8, GN);                                                             \
+        simdgroup_store(C[2], A + (sm + 8) * GN + sn, GN);                                                           \
+        simdgroup_store(C[3], A + (sm + 8) * GN + sn + 8, GN);                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+        uint t = tok0 + (tix >> 2);                                                                                  \
+        if (t < a.n_tok) {                                                                                           \
+            for (uint i = 0; i < 8; i++) {                                                                           \
+                uint n = (tix & 3) * 8 + i;                                                                          \
+                uint row = row0 + n;                                                                                 \
+                if (row < a.rows) {                                                                                  \
+                    float v = A[(tix >> 2) * GN + n];                                                                \
+                    uint o = t * a.rows + row;                                                                       \
+                    y[o] = a.acc != 0 ? y[o] + v : v;                                                                \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+    }
+
+GEMM_KERNEL(gemm_q4k, gemm_load_q4k, 37)
+GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)

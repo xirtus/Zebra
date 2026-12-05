@@ -40,7 +40,9 @@ struct Opts {
     scalar: bool,
     host: String,
     port: u16,
-    draft: usize,
+    /// Tokens guessed ahead per check pass. Not given: 8, except on a Mac's CPU,
+    /// where the check pass measured slower than it saves (M5: 16.7 against 25.5 tok/s).
+    draft: Option<usize>,
     pack: bool,
     timeout: u64,
     keep: usize,
@@ -49,15 +51,17 @@ struct Opts {
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
-/// thread, so on hybrid chips (Apple M-series) only the performance cores are used:
-/// adding efficiency cores made generation slower, not faster.
+/// thread, so on hybrid chips (Apple M-series) not every core is used: the
+/// performance cores plus two.
 fn default_threads() -> usize {
     let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output() {
         if let Some(p) = std::str::from_utf8(&out.stdout).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
             if p > 0 {
-                return p.min(all);
+                // Measured on an M5 (4 performance + 6 efficiency cores): 5 to 6
+                // threads are fastest, 4 is slower and all 10 no better.
+                return (p + 2).min(all);
             }
         }
     }
@@ -65,7 +69,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0") };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0") };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -78,7 +82,7 @@ fn opts(args: &[String]) -> Opts {
             "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
             "--host" => o.host = v,
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
-            "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
+            "--draft" => o.draft = Some(v.parse().unwrap_or_else(|_| usage())),
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--no-pack" => {
@@ -211,7 +215,7 @@ fn run(path: &str, o: Opts) {
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
-    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft, ..Params::default() };
+    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
     let _ = out.write_all(tok.decode(&ids).as_bytes());
