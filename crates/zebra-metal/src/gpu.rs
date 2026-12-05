@@ -99,6 +99,12 @@ struct Pipes {
     pair: [Obj; 3],
     /// The same for three matrices (query, key, value).
     triple: [Obj; 3],
+    /// Two tokens with the one-token arithmetic (exact drafting's check passes).
+    exact: [Obj; 3],
+    /// Greedy chain: first largest logit, and the tied embedding row of a token.
+    argmax: Obj,
+    gather_q6k: Obj,
+    gather_a4: Obj,
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
@@ -171,6 +177,12 @@ pub struct MetalModel {
     neox: bool,
     name: String,
     weight_bytes: usize,
+    /// Exact drafting: check passes (passes that return every token's logits) use
+    /// the one-token arithmetic, so drafted text always equals plain decoding's.
+    exact: std::sync::atomic::AtomicBool,
+    /// The output matrix is the embedding table (Q6_K or A4), so the GPU can look
+    /// up the next token's embedding itself (greedy chain).
+    tied: bool,
 }
 
 #[repr(C)]
@@ -196,6 +208,12 @@ fn to_half(e: &Enc<'_>, pipes: &Pipes, x: &Buf, x_off: usize, gate: Option<&Buf>
     e.buf(2, xh, 0);
     e.args(3, &HalfArgs { n: len as u32, silu: gate.is_some() as u32 });
     e.dispatch((len.div_ceil(256), 1, 1), (256, 1, 1));
+}
+
+#[repr(C)]
+struct GatherArgs {
+    cols: u32,
+    row_words: u32,
 }
 
 #[repr(C)]
@@ -316,6 +334,8 @@ impl MetalModel {
                     n[at..at + d].copy_from_slice(&m.out_norm);
                 }
                 Ok(Arc::new(MetalModel {
+                    tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
+                    exact: std::sync::atomic::AtomicBool::new(std::env::var("ZEBRA_DRAFT_EXACT").as_deref() == Ok("1")),
                     dev,
                     queue,
                     pipes,
@@ -348,6 +368,13 @@ impl MetalModel {
     /// The device's name ("Apple M5", ...).
     pub fn device(&self) -> &str {
         &self.name
+    }
+
+    /// Exact drafting on or off (ZEBRA_DRAFT_EXACT=1 at start-up turns it on): check
+    /// passes then run the one-token kernels' arithmetic, two tokens a dispatch,
+    /// instead of the faster half-precision matrix units.
+    pub fn set_exact_drafting(&self, on: bool) {
+        self.exact.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Bytes of weights held on the device.
@@ -436,6 +463,10 @@ impl Pipes {
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
             triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
+            exact: [pipe("mat_q4k_x2")?, pipe("mat_q6k_x2")?, pipe("mat_a4_x2")?],
+            argmax: pipe("argmax")?,
+            gather_q6k: pipe("gather_q6k")?,
+            gather_a4: pipe("gather_a4")?,
             attend: pipe("attend")?,
             attend_part: pipe("attend_part")?,
             attend_join: pipe("attend_join")?,
@@ -461,6 +492,8 @@ pub struct MetalSeq {
     split: bool,
     /// Whether one token's query, key and value run in one dispatch when they can.
     triple: bool,
+    /// This pass is an exact-drafting check pass.
+    exact_now: bool,
     /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
     profile: Option<Box<Profile>>,
     x: Buf,
@@ -475,11 +508,47 @@ pub struct MetalSeq {
     xh: Buf,
     scores: Buf,
     tab: Buf,
+    /// Logits of the last pass (one token's, or every token's when asked for).
     logits: Buf,
-    /// Rows `logits` holds (grown the first time every token's logits are asked for).
-    logit_rows: usize,
     kc: Buf,
     vc: Buf,
+    /// Greedy chain (see `chain_greedy`): on, the spare rope table and logits the
+    /// pass after the running one uses, the chosen token, the embedding the GPU
+    /// looked up for it, and the pass already committed for the next position.
+    chain: bool,
+    /// Greedy chaining allowed for this completion (`chain` says whether the next pass
+    /// may be started ahead).
+    chaining: bool,
+    tab2: Buf,
+    logits2: Buf,
+    tok: Buf,
+    emb: [Buf; 2],
+    /// Passes committed ahead, oldest first (at most two).
+    ahead: Cell<Option<Ahead>>,
+    ahead2: Cell<Option<Ahead>>,
+    /// Which rope table and logits buffer the pass being encoded uses: 0 `tab` and
+    /// `logits`, 1 `tab2` and `logits2` (greedy chain: by parity of the position, so
+    /// two passes in flight and the logits being read never share one).
+    set: usize,
+}
+
+/// A pass committed before it was asked for (greedy chain).
+struct Ahead {
+    cb: Obj,
+    pos: usize,
+}
+
+/// Waits for a committed command buffer and checks it ran.
+fn wait(cb: &Obj) {
+    // SAFETY: a live, committed command buffer.
+    unsafe {
+        msg!((); cb.0, sel("waitUntilCompleted"));
+        let status: usize = msg!(usize; cb.0, sel("status"));
+        if status != 4 {
+            let err: Id = msg!(Id; cb.0, sel("error"));
+            panic!("Metal pass failed (status {status}): {}", error_text(err));
+        }
+    }
 }
 
 /// With ZEBRA_METAL_PROFILE=1 every kernel class runs in command buffers of its own
@@ -559,6 +628,16 @@ impl<'a> Enc<'a> {
     }
 
     /// Runs what is left; returns the per-class seconds when profiling.
+    /// Ends and commits the command buffer without waiting; returns it (retained).
+    fn commit(self) -> Obj {
+        // SAFETY: the buffer and encoder opened by `open`.
+        unsafe {
+            msg!((); self.enc.get(), sel("endEncoding"));
+            msg!((); self.cb.get(), sel("commit"));
+            Obj(msg!(Id; self.cb.get(), sel("retain")))
+        }
+    }
+
     fn finish(self) -> Option<[f64; CLASSES.len()]> {
         let gpu = self.flush();
         self.timing.map(|t| {
@@ -619,7 +698,6 @@ impl MetalSeq {
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
             logits: f(m.vocab)?,
-            logit_rows: 1,
             kc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
             vc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
             ctx,
@@ -628,6 +706,16 @@ impl MetalSeq {
             gemm_min: m.pipes.gemm_min(),
             split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
             triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
+            exact_now: false,
+            chain: false,
+            chaining: false,
+            tab2: f(batch * m.hd)?,
+            logits2: f(m.vocab)?,
+            tok: Buf::new(dev, 16)?,
+            emb: [f(d)?, f(d)?],
+            ahead: Cell::new(None),
+            ahead2: Cell::new(None),
+            set: 0,
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -635,15 +723,38 @@ impl MetalSeq {
 
     /// Whether `n` tokens through `w` take the tiled prompt kernels.
     fn tiled(&self, w: &Wt, n: usize) -> bool {
-        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+        !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
         let m = &self.m;
         let many = n > 1;
-        let nt = if many { 4 } else { 1 };
+        // Exact drafting's check passes: two tokens a dispatch, one-token arithmetic.
+        let exact = self.exact_now && many && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+        let nt = if exact { 2 } else if many { 4 } else { 1 };
         // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
         let tiled = self.tiled(w, n);
+        if self.exact_now && many && !exact {
+            // Exact drafting, plain float and half rows: the one-token kernel, token by token.
+            e.pipeline(&m.pipes.mat[kind_index(w.kind)][0]);
+            e.buf(0, &w.buf, 0);
+            for t in 0..n {
+                match gate {
+                    Some(g) => {
+                        e.buf(1, g, t * w.cols * 4);
+                        e.buf(2, x, x_off + t * w.cols * 4);
+                    }
+                    None => {
+                        e.buf(1, x, x_off + t * w.cols * 4);
+                        e.buf(2, x, x_off + t * w.cols * 4);
+                    }
+                }
+                e.buf(3, y, t * w.rows * 4);
+                e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
+                e.dispatch((1, w.rows.div_ceil(8), 1), (32, 2, 1));
+            }
+            return;
+        }
         // The Metal 4 ones read the activations as halves, converted here once.
         let halves = tiled && m.pipes.mpp.is_some();
         if halves {
@@ -653,6 +764,9 @@ impl MetalSeq {
             let (tile, shape) = m.pipes.tiled(w.kind, n);
             e.pipeline(tile);
             shape
+        } else if exact {
+            e.pipeline(&m.pipes.exact[kind_index(w.kind)]);
+            (0, 0, 0)
         } else {
             e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
             (0, 0, 0)
@@ -750,6 +864,119 @@ impl MetalSeq {
         e.dispatch((n, 1, 1), (256, 1, 1));
     }
 
+    /// (cos, sin) of every rotated pair of the `n` tokens from `pos` into `self.tab`,
+    /// the same numbers the CPU path uses.
+    fn fill_tab(&mut self, pos: usize, n: usize) {
+        let (rot, hd, freqs) = (self.m.rot, self.m.hd, &self.m.freqs);
+        let tab = if self.set == 0 { self.tab.f32s_mut() } else { self.tab2.f32s_mut() };
+        for t in 0..n {
+            for p in 0..rot / 2 {
+                let a = (pos + t) as f32 * freqs[p];
+                tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
+                tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
+            }
+        }
+    }
+
+    /// The first largest logit of `self.logits` into `self.tok`.
+    fn encode_argmax(&self, e: &Enc<'_>) {
+        e.pipeline(&self.m.pipes.argmax);
+        e.buf(0, self.logits_now(), 0);
+        e.buf(1, &self.tok, 0);
+        e.args(2, &(self.m.vocab as u32));
+        e.dispatch((1, 1, 1), (1024, 1, 1));
+    }
+
+    fn logits_now(&self) -> &Buf {
+        if self.set == 0 { &self.logits } else { &self.logits2 }
+    }
+
+    /// Finishes every pass committed ahead.
+    fn settle(&self) {
+        for a in [self.ahead.take(), self.ahead2.take()].into_iter().flatten() {
+            wait(&a.cb);
+        }
+    }
+
+    /// Greedy chain: one token at `pos` whose logits go to `last`. Before anything
+    /// is waited for, the pass for `pos + 1` is committed on the token the GPU itself
+    /// picks from `pos`'s logits, so the GPU never idles between tokens. A pass the
+    /// GPU started ahead for `pos` is used only if the embedding it looked up is, bit
+    /// for bit, the `x` asked for; otherwise it and everything after it is dropped
+    /// and `pos` runs now. Rope tables, logits and looked-up embeddings alternate by
+    /// position, so the two passes in flight never share them.
+    fn run_chained(&mut self, pos: usize, x: &[f32], last: &mut [f32]) {
+        let (d, vocab) = (self.m.dim, self.m.vocab);
+        let p = pos % 2;
+        if let Some(a) = self.ahead.take() {
+            if a.pos == pos {
+                // The pass after it, on the GPU's own choice, before waiting.
+                if self.ahead2.get_mut().is_none() {
+                    let b = self.launch_ahead(pos + 1);
+                    self.ahead2.set(b);
+                }
+                wait(&a.cb);
+                if self.emb[p].f32s()[..d] == x[..d] {
+                    self.ahead.set(self.ahead2.take());
+                    let src = if p == 0 { &self.logits } else { &self.logits2 };
+                    last[..vocab].copy_from_slice(&src.f32s()[..vocab]);
+                    return;
+                }
+            } else {
+                wait(&a.cb);
+            }
+            if let Some(b) = self.ahead2.take() {
+                wait(&b.cb);
+            }
+        }
+        self.reserve(pos + 1, pos);
+        self.exact_now = false;
+        self.set = p;
+        self.x.f32s_mut()[..d].copy_from_slice(x);
+        self.fill_tab(pos, 1);
+        let cb = objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            self.encode(&e, pos, 1, false, true);
+            self.encode_argmax(&e);
+            e.commit()
+        });
+        let next = self.launch_ahead(pos + 1);
+        self.ahead.set(next);
+        wait(&cb);
+        let src = if p == 0 { &self.logits } else { &self.logits2 };
+        last[..vocab].copy_from_slice(&src.f32s()[..vocab]);
+        self.set = 0;
+    }
+
+    /// Commits the pass for `pos` on the token the GPU chose last, with the rope
+    /// table, logits and embedding of `pos`'s parity. `None` when the key/value cache
+    /// would have to grow first or the context is full.
+    fn launch_ahead(&mut self, pos: usize) -> Option<Ahead> {
+        if !self.chain || pos + 1 > self.cap || pos + 1 > self.ctx {
+            return None;
+        }
+        self.set = pos % 2;
+        self.fill_tab(pos, 1);
+        let cb = objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            let out = &m.output;
+            e.pipeline(if out.kind == Kind::A4 { &m.pipes.gather_a4 } else { &m.pipes.gather_q6k });
+            e.buf(0, &out.buf, 0);
+            e.buf(1, &self.tok, 0);
+            e.buf(2, &self.x, 0);
+            e.buf(3, &self.emb[pos % 2], 0);
+            e.args(4, &GatherArgs { cols: out.cols as u32, row_words: out.kind.row_words(out.cols) as u32 });
+            e.dispatch((1, 1, 1), (256, 1, 1));
+            self.encode(&e, pos, 1, false, true);
+            self.encode_argmax(&e);
+            e.commit()
+        });
+        self.set = 0;
+        Some(Ahead { cb, pos })
+    }
+
     fn encode(&mut self, e: &Enc<'_>, pos: usize, n: usize, all: bool, last: bool) {
         let m = &*self.m;
         let (d, hd, kvd) = (m.dim, m.hd, m.kv_heads * m.hd);
@@ -773,7 +1000,7 @@ impl MetalSeq {
             e.buf(2, &self.vt, 0);
             e.buf(3, &self.kc, li * layer_bytes);
             e.buf(4, &self.vc, li * layer_bytes);
-            e.buf(5, &self.tab, 0);
+            e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, 0);
             e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
             e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
 
@@ -784,8 +1011,28 @@ impl MetalSeq {
             e.buf(2, &self.vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
-            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 });
+            let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 };
+            e.args(5, &att);
             match &m.pipes.attend_tile {
+                // Exact drafting's check pass: each token exactly as a one-token pass at
+                // its position would do it.
+                _ if self.exact_now && n > 1 => {
+                    for t in 0..n {
+                        let p = pos + t;
+                        e.buf(0, &self.q, t * m.heads * hd * 4);
+                        e.buf(4, &self.att, t * m.heads * hd * 4);
+                        e.args(5, &AttArgs { pos0: p as u32, ntok: 1, ..att });
+                        if p + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split {
+                            e.pipeline(&m.pipes.attend_part);
+                            e.dispatch((m.heads, (p + 1).div_ceil(DCH), 1), (256, 1, 1));
+                            e.pipeline(&m.pipes.attend_join);
+                            e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                        } else {
+                            e.pipeline(&m.pipes.attend);
+                            e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                        }
+                    }
+                }
                 // Prompt passes: query tiles of 32 on the matrix units.
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
@@ -827,10 +1074,10 @@ impl MetalSeq {
         e.class(7);
         if all {
             self.norm(e, &self.x, 0, out_norm, &self.xb, n);
-            self.mat(e, &m.output, &self.xb, 0, None, &self.logits, n, false);
+            self.mat(e, &m.output, &self.xb, 0, None, self.logits_now(), n, false);
         } else if last {
             self.norm(e, &self.x, (n - 1) * d * 4, out_norm, &self.xb, 1);
-            self.mat(e, &m.output, &self.xb, 0, None, &self.logits, 1, false);
+            self.mat(e, &m.output, &self.xb, 0, None, self.logits_now(), 1, false);
         }
     }
 }
@@ -840,10 +1087,20 @@ impl Accel for MetalSeq {
         let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
+        let pending = matches!(self.ahead.get_mut(), Some(a) if a.pos == pos);
+        if (self.chain || pending) && n == 1 && all.is_none() && self.profile.is_none() {
+            if let Some(last) = last {
+                return self.run_chained(pos, x, last);
+            }
+        }
+        // Anything else: a pass committed ahead (greedy chain) is finished first.
+        self.settle();
         self.reserve(pos + n, pos);
-        if all.is_some() && self.logit_rows < n {
+        // A pass that wants every token's logits is a check pass (drafting).
+        self.exact_now = all.is_some() && self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
+        // By size, not by a count: the greedy chain swaps `logits` with `logits2`.
+        if all.is_some() && self.logits.len < n * vocab * 4 {
             self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
-            self.logit_rows = self.batch;
         }
         self.x.f32s_mut()[..n * d].copy_from_slice(x);
         // (cos, sin) of every rotated pair, the same numbers the CPU path uses.
@@ -882,7 +1139,20 @@ impl Accel for MetalSeq {
         self.batch
     }
 
+    fn chain_greedy(&mut self, on: bool) {
+        self.chaining = on && self.m.tied && self.profile.is_none();
+        self.chain = self.chaining;
+        if !on {
+            self.settle();
+        }
+    }
+
+    fn chain_next(&mut self, on: bool) {
+        self.chain = on && self.chaining;
+    }
+
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        self.settle();
         let kvd = self.m.kv_heads * self.m.hd;
         let n = n.min(self.cap);
         for l in 0..self.m.layers.len() {
@@ -893,6 +1163,7 @@ impl Accel for MetalSeq {
     }
 
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
+        self.settle();
         let kvd = self.m.kv_heads * self.m.hd;
         self.reserve(n, 0);
         let cap = self.cap;
@@ -969,6 +1240,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
 
 impl Drop for MetalSeq {
     fn drop(&mut self) {
+        self.settle();
         if let Some(p) = &self.profile {
             let total: f64 = p.secs.iter().sum();
             if p.passes > 0 && total > 0.0 {

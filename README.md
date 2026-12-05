@@ -41,10 +41,10 @@ flowchart LR
 | What you install | Server, engine libraries, GPU runtimes | One binary |
 | Runs inside an OS without libc | No | Yes: the core builds `no_std` for SexOS |
 | API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming and tools, `/v1/completions`, `/v1/models`) |
-| Models | GGUF | The same GGUF files |
-| Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass, same reply |
+| Models | GGUF | The same GGUF files, and MLX 4-bit model folders through `zebra import` |
+| Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass (same reply on the CPU and with `--draft-exact`; see below for the Mac GPU) |
 | Apple M4/M5 matrix unit (SME2) on the CPU | No | Yes, for reading prompts |
-| GPU | Metal and CUDA | Not yet: Vulkan compute for the RTX 3070 is in progress |
+| GPU | Metal and CUDA | Metal on Apple silicon (the M5's matrix units for prompts); Vulkan compute for the RTX 3070 is in progress |
 
 What "better" means here, today:
 
@@ -58,12 +58,42 @@ What "better" means here, today:
 - **Built for its OS.** On SexOS, Zebra runs as an ordinary program, with
   no compatibility layer in between.
 
-Where Ollama is still ahead: on a Mac, Ollama uses the GPU through Metal, which
-is faster than any CPU path, Zebra's included. Zebra's GPU work comes next.
+On a Mac Zebra runs on the GPU (Metal) by default; `--cpu` keeps it on the CPU.
+Measured on an M5 against Apple's MLX with the same weights (below): reading
+prompts is level, plain generation is level to a few percent behind, and with
+speculative decoding on text that repeats Zebra is well ahead.
 
 ## Measured
 
 Every number below was measured. Ranges are several runs on shared machines.
+
+### Apple M5 (MacBook, 16 GB), GPU
+
+Llama 3.2 3B Instruct, a 600-token summary prompt and a 500-token original-story
+prompt, 200 tokens generated, greedy. Zebra and MLX (mlx-lm 0.32.2) ran one after
+the other, three rounds, on a machine doing other work; ranges, not best runs.
+"MLX 4-bit" is MLX's own model (mlx-community/Llama-3.2-3B-Instruct-4bit) run by
+Zebra after `zebra import`, so both engines read the same bytes; "Q4_K_M" is
+Ollama's GGUF file of the same model.
+
+| Prompt | Engine and settings | Prompt reading | Generation |
+|---|---|---|---|
+| Summary | MLX | 1421–1787 tok/s | 60.7–61.7 tok/s |
+| Summary | Zebra, MLX 4-bit, `--draft 0` | 1375–1523 tok/s | 58.9–60.0 tok/s |
+| Summary | Zebra, MLX 4-bit, default flags | 1345–1512 tok/s | 61.0–62.8 tok/s |
+| Summary | Zebra, Q4_K_M, default flags | 1297–1365 tok/s | 83.4–83.9 tok/s |
+| Story | MLX | 1350–1687 tok/s | 61.6–62.3 tok/s |
+| Story | Zebra, MLX 4-bit, `--draft 0` | 1397–1437 tok/s | 59.5–59.9 tok/s |
+| Story | Zebra, MLX 4-bit, default flags | 1390–1425 tok/s | 58.0–58.2 tok/s |
+| Story | Zebra, Q4_K_M, default flags | 1278–1347 tok/s | 51.5–53.3 tok/s |
+
+With the same weights, Zebra's 200-token summary is the same text as MLX's,
+character for character. Plain generation is level with MLX to 4% behind;
+reading prompts is level. Speculative decoding wins where the reply repeats the
+prompt (84 tok/s on the summary with the Q4_K_M file, whose guesses land more
+often) and steps aside on original text, where it costs up to 3%. The Q4_K_M
+file generates more slowly than MLX's model because it reads 1925 MiB of
+weights a token against 1724 MiB (its output and some other matrices are 6-bit).
 
 ### Apple M5 (MacBook), CPU only
 
@@ -136,7 +166,13 @@ flowchart TB
 - **Speculative decoding.** Zebra looks for the current text earlier in the
   conversation and guesses that what followed before will follow again. One
   pass over the weights then checks every guess. Wrong guesses cost almost
-  nothing, and the output is identical either way.
+  nothing. On the CPU, and on a Mac's GPU with `--draft-exact`, the output is
+  identical either way. On a Mac's GPU by default the checking pass runs on the
+  matrix units in half precision, which is much faster on text that repeats,
+  but it rounds slightly differently from plain decoding: where the two best
+  next tokens score within 0.05 of each other, Zebra redoes that token the plain
+  way, yet a near-tie closer than about 0.001 can very rarely still go the
+  other way later in the text.
 - **Flash-style prompt attention.** Sixteen queries share every key and value
   load, with an online softmax, so long prompts do not stall on attention.
 - **f16 memory cache.** Keys and values are stored as halves, which halves both
@@ -166,10 +202,18 @@ and Zebra can serve those files directly.
 ./target/release/zebra run   model.gguf -p "The capital of France is" -n 40
 ./target/release/zebra serve model.gguf --host 127.0.0.1 --port 8080 -c 8192
 ./target/release/zebra bench
+./target/release/zebra import MLX_FOLDER model.gguf
 ```
 
 - `--draft N` sets how many tokens speculative decoding guesses at most (default 8;
   `0` turns it off). The API takes `"draft"` per request.
+- `--cpu` runs on the CPU on a Mac (the GPU is the default there).
+- `zebra import MLX_FOLDER OUT.gguf` turns an MLX 4-bit Llama folder (for example
+  one from `~/.cache/huggingface/hub/`) into a GGUF file Zebra runs with the
+  weights unchanged.
+- `--draft-exact` (or `ZEBRA_DRAFT_EXACT=1`) makes the GPU's checking passes use
+  the same arithmetic as plain decoding, so the text is always the same as with
+  `--draft 0`. On an M5 it is not faster than `--draft 0`; the default is.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of

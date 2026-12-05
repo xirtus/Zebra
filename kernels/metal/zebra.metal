@@ -63,9 +63,10 @@ inline void store(device float* y, constant MatArgs& a, thread float* acc, uint 
 //               columns of each 64, high nibbles = the next 32)
 // QW words a lane: one token reads 4 (a quarter SIMD group a block), several 1 (2
 // ran out of registers with 4 tokens: the check pass of drafting got 40% slower).
-template <int NT>
+template <int NT, int QWV = (NT == 1 ? 4 : 1)>
 inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    constexpr uint QW = NT == 1 ? 4 : 1;
+    #pragma clang fp contract(off)
+    constexpr uint QW = QWV;
     constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
@@ -183,6 +184,7 @@ inline void q6k_impl(const device uint* w, const device float* x, const device f
 // One token: QW = 4 low words a lane (8 columns each), a quarter SIMD group a block.
 template <int NT>
 inline void q6k_wide(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    #pragma clang fp contract(off)
     constexpr uint QW = 4;
     constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
@@ -283,9 +285,10 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
 // token reads 4 (two lanes a block, 16 blocks a SIMD group at once), several 1.
 #define A4QW 4
 
-template <int NT>
+template <int NT, int QWV = (NT == 1 ? A4QW : 1)>
 inline void a4_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    constexpr uint QW = NT == 1 ? A4QW : 1;
+    #pragma clang fp contract(off)
+    constexpr uint QW = QWV;
     constexpr uint LB = 8 / QW;  // lanes a block
     constexpr uint BI = 32 / LB; // blocks a SIMD group takes at once
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
@@ -350,6 +353,18 @@ MAT_KERNEL(mat_q6k_1, uint, q6k_wide<1>)
 MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
 MAT_KERNEL(mat_a4_1, uint, a4_impl<1>)
 MAT_KERNEL(mat_a4_4, uint, a4_impl<4>)
+
+// Two tokens with exactly the one-token arithmetic (same lanes, same order): the
+// check passes of exact drafting, whose results must equal plain decoding's.
+inline void q4k_x2(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    q4k_impl<2, 4>(w, x, x2, y, a, tg, sg, lid);
+}
+inline void a4_x2(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    a4_impl<2, A4QW>(w, x, x2, y, a, tg, sg, lid);
+}
+MAT_KERNEL(mat_q4k_x2, uint, q4k_x2)
+MAT_KERNEL(mat_q6k_x2, uint, q6k_wide<2>)
+MAT_KERNEL(mat_a4_x2, uint, a4_x2)
 
 // Two products of the same input in one dispatch (gate and up, query and key):
 // thread groups 0..split-1 do w0 -> y0, the rest w1 -> y1 with rows1 rows. One token.
@@ -434,6 +449,91 @@ kernel void to_half(const device float* x [[buffer(0)]], const device float* x2 
     if (i < a.n) {
         float v = x[i];
         y[i] = half(a.silu != 0 ? v / (1.0f + exp(-v)) * x2[i] : v);
+    }
+}
+
+// Greedy decoding chained on the GPU: the next token is the first largest logit,
+// and its embedding is read from the (tied) output matrix, so the pass after it can
+// start before the CPU has seen the logits. The rows are dequantised with exactly
+// the CPU's arithmetic, so the CPU can check the GPU's choice bit for bit.
+#define ARGMAX_THREADS 1024
+
+kernel void argmax(const device float* l [[buffer(0)]], device uint* tok [[buffer(1)]],
+                   constant uint& n [[buffer(2)]], uint tix [[thread_index_in_threadgroup]],
+                   uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[ARGMAX_THREADS / 32];
+    threadgroup uint bi[ARGMAX_THREADS / 32];
+    float v = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint i = tix; i < n; i += ARGMAX_THREADS) {
+        if (l[i] > v) {
+            v = l[i];
+            idx = i;
+        }
+    }
+    for (uint o = 16; o > 0; o >>= 1) {
+        float ov = simd_shuffle_down(v, o);
+        uint oi = simd_shuffle_down(idx, o);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (lid == 0) {
+        bv[sgi] = v;
+        bi[sgi] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tix == 0) {
+        for (uint s = 1; s < ARGMAX_THREADS / 32; s++) {
+            if (bv[s] > v || (bv[s] == v && bi[s] < idx)) {
+                v = bv[s];
+                idx = bi[s];
+            }
+        }
+        tok[0] = idx;
+    }
+}
+
+struct GatherArgs {
+    uint cols;
+    uint row_words;
+};
+
+// Row tok[0] of a repacked Q6_K matrix: d * scale * (q - 32), as the CPU does it.
+kernel void gather_q6k(const device uint* w [[buffer(0)]], const device uint* tok [[buffer(1)]],
+                       device float* x [[buffer(2)]], device float* emb [[buffer(3)]],
+                       constant GatherArgs& a [[buffer(4)]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    const device uint* row = w + tok[0] * a.row_words;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 256) * 53;
+        uint i = c % 256;
+        float d = as_type<float>(blk[0]);
+        int sc = int((blk[1 + i / 64] >> ((i / 16 % 4) * 8)) & 0xffu);
+        sc = sc > 127 ? sc - 256 : sc;
+        uint q = ((blk[5 + i / 8] >> (4 * (i % 8))) & 15u) | (((blk[37 + i / 16] >> (2 * (i % 16))) & 3u) << 4);
+        float v = d * float(sc) * float(int(q) - 32);
+        x[c] = v;
+        emb[c] = v;
+    }
+}
+
+// Row tok[0] of an MLX 4-bit (A4_64) matrix: scale * q + bias, as the CPU does it.
+kernel void gather_a4(const device uint* w [[buffer(0)]], const device uint* tok [[buffer(1)]],
+                      device float* x [[buffer(2)]], device float* emb [[buffer(3)]],
+                      constant GatherArgs& a [[buffer(4)]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    const device uint* row = w + tok[0] * a.row_words;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 64) * 9;
+        uint i = c % 64;
+        uint h = blk[0];
+        float sc = float(as_type<half>(ushort(h & 0xffffu)));
+        float bi = float(as_type<half>(ushort(h >> 16)));
+        float v = sc * float((blk[1 + i / 8] >> (4 * (i % 8))) & 15u) + bi;
+        x[c] = v;
+        emb[c] = v;
     }
 }
 

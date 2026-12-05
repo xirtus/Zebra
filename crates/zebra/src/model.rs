@@ -300,6 +300,13 @@ pub trait Accel: Send {
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>);
     /// Puts back the first `n` positions of what `kv_save` took for `saved_n`.
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]);
+    /// Plain greedy decoding is about to run (`on`) or has ended: a device may then
+    /// pick each next token itself and start its pass before the caller asks for
+    /// it, as long as `run` still returns exactly what it would have.
+    fn chain_greedy(&mut self, _on: bool) {}
+    /// While greedy chaining is on: whether the next token's pass may be started
+    /// ahead (`false` when the caller may check guesses next instead).
+    fn chain_next(&mut self, _on: bool) {}
 }
 
 /// Everything one sequence's decoding needs between tokens.
@@ -343,6 +350,20 @@ impl State {
 
     pub fn accelerated(&self) -> bool {
         self.accel.is_some()
+    }
+
+    /// Tells the device that plain greedy decoding starts (`on`) or ends.
+    pub fn chain_greedy(&mut self, on: bool) {
+        if let Some(a) = self.accel.as_mut() {
+            a.chain_greedy(on);
+        }
+    }
+
+    /// Whether the device may start the next token's pass ahead (see `Accel::chain_next`).
+    pub fn chain_next(&mut self, on: bool) {
+        if let Some(a) = self.accel.as_mut() {
+            a.chain_next(on);
+        }
     }
 
     /// Prompt tokens read per pass.
