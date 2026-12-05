@@ -113,6 +113,10 @@ struct Pipes {
     /// Long-pass Metal 4 kernels for MLX 4-bit weights after MLX's staged schedule
     /// (`prefill.metal`): 64 and 128 tokens by 64 rows a thread group.
     staged: Option<[Obj; 2]>,
+    /// A prompt pass's attention in registers (`prefill.metal`, after MLX's
+    /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|nax picks it.
+    att_nax: Option<[Obj; 2]>,
+    att_choice: AttChoice,
     /// Which long-pass kernel A4 products take (ZEBRA_METAL_GEMM).
     choice: GemmChoice,
     rmsnorm: Obj,
@@ -175,7 +179,30 @@ impl GemmChoice {
         }
     }
 
-    const DEFAULT: GemmChoice = GemmChoice::Mppw;
+    const DEFAULT: GemmChoice = GemmChoice::S64;
+}
+
+/// A prompt pass's attention: `tile` (attend_tile_*, 32 queries, scores in thread
+/// group memory) or `nax` (attend_nax_*, 64 queries, all in registers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttChoice {
+    Tile,
+    Nax,
+}
+
+impl AttChoice {
+    const DEFAULT: AttChoice = AttChoice::Tile;
+
+    fn from_env() -> AttChoice {
+        match std::env::var("ZEBRA_METAL_ATT").as_deref() {
+            Ok("nax") => AttChoice::Nax,
+            Ok("tile") | Err(_) => AttChoice::DEFAULT,
+            Ok(v) => {
+                eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile or nax; using {:?}", AttChoice::DEFAULT);
+                AttChoice::DEFAULT
+            }
+        }
+    }
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
@@ -624,9 +651,11 @@ impl Pipes {
             }
             Ok(p)
         };
-        let staged = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { None } else { Self::build_staged(dev) };
+        let (staged, att_nax) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None) } else { Self::build_staged(dev) };
         Ok(Pipes {
             staged,
+            att_nax,
+            att_choice: AttChoice::from_env(),
             choice: GemmChoice::from_env(),
             mat: [
                 [pipe("mat_q4k_1")?, pipe("mat_q4k_4")?],
@@ -681,8 +710,8 @@ impl Pipes {
 impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
-    unsafe fn build_staged(dev: Id) -> Option<[Obj; 2]> {
-        let asked = std::env::var("ZEBRA_METAL_GEMM").is_ok_and(|v| v.starts_with('s'));
+    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>) {
+        let asked = std::env::var("ZEBRA_METAL_GEMM").is_ok_and(|v| v.starts_with('s')) || std::env::var("ZEBRA_METAL_ATT").as_deref() == Ok("nax");
         let src = nsstring(crate::PREFILL_KERNELS);
         let mut err: Id = std::ptr::null_mut();
         let lib = Obj(msg!(Id; dev, sel("newLibraryWithSource:options:error:"), Id: src.0, Id: std::ptr::null_mut(), *mut Id: &mut err));
@@ -690,7 +719,7 @@ impl Pipes {
             if asked {
                 eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
             }
-            return None;
+            return (None, None);
         }
         let pipe = |name: &str| -> Option<Obj> {
             let n = nsstring(name);
@@ -708,7 +737,9 @@ impl Pipes {
             }
             Some(p)
         };
-        Some([pipe("mpps_a4")?, pipe("mpps2_a4")?])
+        let gemm = (|| Some([pipe("mpps_a4")?, pipe("mpps2_a4")?]))();
+        let att = (|| Some([pipe("attend_nax_64")?, pipe("attend_nax_128")?]))();
+        (gemm, att)
     }
 }
 
@@ -1031,7 +1062,10 @@ impl MetalSeq {
         let fit = if tile_att { usize::MAX } else { (256usize << 20) / (m.heads * ctx * 4).max(1) };
         // Tokens a pass: 128 with the Metal 4 prompt kernels (M5: 716 against 663 tok/s
         // at 64), 64 with the others.
-        let dflt = if m.pipes.mpp.is_some() { 128 } else { 64 };
+        // 512 with the staged MLX 4-bit kernels, whose thread groups fill the GPU only from
+        // there (M5, products of Llama 3.2 3B: 4.4 TFLOPS at 128 tokens, 15.6 at 512).
+        let staged = m.pipes.staged.is_some() && m.pipes.choice != GemmChoice::Mppw;
+        let dflt = if staged { 512 } else if m.pipes.mpp.is_some() { 128 } else { 64 };
         let want = std::env::var("ZEBRA_METAL_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dflt);
         let cap = ctx.min(first.max(1));
         let mut batch = want.min(fit).min(ctx).max(1);
@@ -1400,7 +1434,10 @@ impl MetalSeq {
             }
         }
         if self.logits.len < k * vocab * 4 {
-            self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
+            // Check passes are short: room for the next power of two of tokens, not a whole
+            // prompt pass (512 tokens of a 128k vocabulary would be 256 MiB).
+            let toks = k.next_power_of_two().max(16).min(self.batch);
+            self.logits = Buf::new(self.m.dev.0, toks * vocab * 4).expect("Metal: logits buffer");
         }
         self.set = 0;
         // Steps of one or two sequences, and every step with exact arithmetic on, use
@@ -1728,6 +1765,11 @@ impl MetalSeq {
                         }
                     }
                 }
+                // Prompt passes: 64 queries a thread group, in registers.
+                _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Nax && m.pipes.att_nax.is_some() => {
+                    e.pipeline(&m.pipes.att_nax.as_ref().unwrap()[(hd == 128) as usize]);
+                    e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
+                }
                 // Prompt passes: query tiles of 32 on the matrix units.
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
@@ -1804,7 +1846,10 @@ impl Accel for MetalSeq {
         self.exact_now = all.is_some() && self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
         // By size, not by a count: the greedy chain swaps `logits` with `logits2`.
         if all.is_some() && self.logits.len < n * vocab * 4 {
-            self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
+            // Room for the next power of two of tokens, not a whole prompt pass (512
+            // tokens of a 128k vocabulary would be 256 MiB).
+            let toks = n.next_power_of_two().max(16).min(self.batch);
+            self.logits = Buf::new(self.m.dev.0, toks * vocab * 4).expect("Metal: logits buffer");
         }
         self.x.f32s_mut()[..n * d].copy_from_slice(x);
         // (cos, sin) of every rotated pair, the same numbers the CPU path uses.

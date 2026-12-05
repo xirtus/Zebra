@@ -45,11 +45,13 @@ inline short2 ps_coord(ushort lane) {
     return short2(fn, fm);
 }
 
-// c0 | c1 (16 x 32) += a (16 x 16) * (b0 | b1)ᵀ (each 16 x 16, rows by columns).
+// c0 | c1 (16 x 32) += a (16 x 16) * b (16 x 32). TB: b0 and b1 hold bᵀ's rows 0-15 and
+// 16-31 (each 16 x 16, rows by columns); else b's columns 0-15 and 16-31.
+template <bool TB = true>
 inline void ps_mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<half, 8>& a,
                    thread const vec<half, 8>& b0, thread const vec<half, 8>& b1) {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16, 32, 16, false, TB, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
     auto ca = op.get_left_input_cooperative_tensor<half, half, float>();
     auto cb = op.get_right_input_cooperative_tensor<half, half, float>();
@@ -194,7 +196,7 @@ inline void ps_a4(const device uint* w, const device half* x, device float* y, c
                             av[c] = a_cur[s][m][0][c];
                             av[4 + c] = a_cur[s][m][1][c];
                         }
-                        ps_mma(D[m][j], D[m][j + 1], av, b0, b1);
+                        ps_mma<true>(D[m][j], D[m][j + 1], av, b0, b1);
                     }
                 }
             }
@@ -264,4 +266,196 @@ kernel void mpps2_a4(const device uint* w [[buffer(0)]], const device half* x [[
                      ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half Ws[2 * PS_BN * PS_BKP];
     ps_a4<2>(w, x, y, a, tg, sg, lane, Ws);
+}
+
+// ---------------------------------------------------------------------------------
+// A prompt pass's attention (flash attention) in registers, after MLX's
+// `attention_nax` (same licence note as above): a thread group of four SIMD groups
+// takes 64 queries of one head, each SIMD group 16 of them, and walks the keys in
+// blocks of 32 with no thread group memory and no barriers: S = Q Kᵀ in 16x32x16
+// fragments, the causal mask and a running softmax (base 2) in registers, P rounded
+// to halves, O += P V. Queries are read from the float activations and rounded to
+// halves; keys and values are the half cache.
+// ---------------------------------------------------------------------------------
+struct AttArgs {
+    uint heads;
+    uint group;
+    uint hd;
+    uint kvd;
+    uint pos0;
+    uint ctx;
+    float scale;
+    uint ntok;
+};
+
+#define PA_NEG (-3.0e38f)
+
+template <short HD>
+inline void pa_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
+                    constant AttArgs& a, uint3 tg, ushort sg, ushort lane) {
+    constexpr short TD = HD / 16;
+    const int ntok = int(a.ntok);
+    const int t0 = int(tg.y) * 64 + 16 * int(sg); // this SIMD group's first query of the pass
+    if (t0 >= ntok) {
+        return;
+    }
+    const uint h = tg.x;
+    const uint qd = a.heads * HD;
+    const uint ko = (h / a.group) * HD;
+    const uint kvd = a.kvd;
+    const short2 sc = ps_coord(lane);
+    const float scale2 = a.scale * 1.44269504089f;
+    const int pos0 = int(a.pos0);
+
+    // This thread's two query rows: sc.y and sc.y + 8 of the SIMD group's 16.
+    const device float* qr[2];
+    int qpos[2];
+    PS_UNROLL
+    for (short i = 0; i < 2; i++) {
+        int t = t0 + int(sc.y) + 8 * i;
+        qpos[i] = pos0 + t;
+        qr[i] = q + uint(min(t, ntok - 1)) * qd + h * HD + uint(sc.x);
+    }
+    const int t_last = min(t0 + 15, ntok - 1);
+    const int nk = pos0 + t_last + 1; // keys the last query sees
+    const int nkb = (nk + 31) / 32;
+    const int kb_mask = (pos0 + t0) / 32; // first block the causal mask cuts
+
+    vec<float, 8> O[TD];
+    PS_UNROLL
+    for (short d = 0; d < TD; d++) {
+        O[d] = vec<float, 8>(0.0f);
+    }
+    float mx[2] = {PA_NEG, PA_NEG};
+    float sm[2] = {0.0f, 0.0f};
+
+    for (int kb = 0; kb < nkb; kb++) {
+        const int j0 = kb * 32;
+        const bool tail = j0 + 32 > nk;
+        vec<float, 8> S0 = vec<float, 8>(0.0f), S1 = vec<float, 8>(0.0f);
+        const device half* kb_ptr = kc + uint(j0) * kvd + ko + uint(sc.x);
+#pragma clang loop unroll_count(4)
+        for (short d = 0; d < TD; d++) {
+            vec<half, 8> qa, k0, k1;
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                float4 qv = *(const device float4*)(qr[i] + d * 16);
+                int r0 = int(sc.y) + 8 * i;
+                half4 u0 = (!tail || j0 + r0 < nk) ? *(const device half4*)(kb_ptr + uint(r0) * kvd + d * 16) : half4(0.0h);
+                half4 u1 = (!tail || j0 + r0 + 16 < nk) ? *(const device half4*)(kb_ptr + uint(r0 + 16) * kvd + d * 16) : half4(0.0h);
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    qa[i * 4 + c] = half(qv[c]);
+                    k0[i * 4 + c] = u0[c];
+                    k1[i * 4 + c] = u1[c];
+                }
+            }
+            ps_mma<true>(S0, S1, qa, k0, k1);
+        }
+        PS_UNROLL
+        for (short c = 0; c < 8; c++) {
+            S0[c] *= scale2;
+            S1[c] *= scale2;
+        }
+        if (kb >= kb_mask) {
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    int col = j0 + int(sc.x) + c;
+                    S0[i * 4 + c] = col > qpos[i] ? PA_NEG : S0[i * 4 + c];
+                    S1[i * 4 + c] = col + 16 > qpos[i] ? PA_NEG : S1[i * 4 + c];
+                }
+            }
+        }
+        // Running softmax, a row at a time; a row's 32 scores lie on 4 lanes (xor 1, 8).
+        float fac[2];
+        PS_UNROLL
+        for (short i = 0; i < 2; i++) {
+            float m = max(max(max(S0[i * 4], S0[i * 4 + 1]), max(S0[i * 4 + 2], S0[i * 4 + 3])),
+                          max(max(S1[i * 4], S1[i * 4 + 1]), max(S1[i * 4 + 2], S1[i * 4 + 3])));
+            m = max(m, simd_shuffle_xor(m, ushort(1)));
+            m = max(m, simd_shuffle_xor(m, ushort(8)));
+            float mn = max(mx[i], m);
+            fac[i] = fast::exp2(mx[i] - mn);
+            mx[i] = mn;
+            float sum = 0.0f;
+            PS_UNROLL
+            for (short c = 0; c < 4; c++) {
+                float e0 = fast::exp2(S0[i * 4 + c] - mn);
+                float e1 = fast::exp2(S1[i * 4 + c] - mn);
+                S0[i * 4 + c] = e0;
+                S1[i * 4 + c] = e1;
+                sum += e0 + e1;
+            }
+            sum += simd_shuffle_xor(sum, ushort(1));
+            sum += simd_shuffle_xor(sum, ushort(8));
+            sm[i] = sm[i] * fac[i] + sum;
+        }
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    O[d][i * 4 + c] *= fac[i];
+                }
+            }
+        }
+        vec<half, 8> P0, P1;
+        PS_UNROLL
+        for (short c = 0; c < 8; c++) {
+            P0[c] = half(S0[c]);
+            P1[c] = half(S1[c]);
+        }
+        const device half* vb_ptr = vc + uint(j0) * kvd + ko + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d += 2) {
+            PS_UNROLL
+            for (short f = 0; f < 2; f++) {
+                vec<half, 8> v0, v1;
+                PS_UNROLL
+                for (short i = 0; i < 2; i++) {
+                    int r = 16 * f + int(sc.y) + 8 * i;
+                    bool ok = !tail || j0 + r < nk;
+                    half4 u0 = ok ? *(const device half4*)(vb_ptr + uint(r) * kvd + d * 16) : half4(0.0h);
+                    half4 u1 = ok ? *(const device half4*)(vb_ptr + uint(r) * kvd + (d + 1) * 16) : half4(0.0h);
+                    PS_UNROLL
+                    for (short c = 0; c < 4; c++) {
+                        v0[i * 4 + c] = u0[c];
+                        v1[i * 4 + c] = u1[c];
+                    }
+                }
+                ps_mma<false>(O[d], O[d + 1], f == 0 ? P0 : P1, v0, v1);
+            }
+        }
+    }
+
+    PS_UNROLL
+    for (short i = 0; i < 2; i++) {
+        int t = t0 + int(sc.y) + 8 * i;
+        if (t >= ntok) {
+            continue;
+        }
+        float r = 1.0f / sm[i];
+        device float* o = out + uint(t) * qd + h * HD + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            *(device float4*)(o + d * 16) = float4(O[d][i * 4], O[d][i * 4 + 1], O[d][i * 4 + 2], O[d][i * 4 + 3]) * r;
+        }
+    }
+}
+
+kernel void attend_nax_64(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                          const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],
+                          constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    pa_impl<64>(q, kc, vc, out, a, tg, sg, lane);
+}
+
+kernel void attend_nax_128(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                           const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],
+                           constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    pa_impl<128>(q, kc, vc, out, a, tg, sg, lane);
 }
