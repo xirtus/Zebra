@@ -249,6 +249,17 @@ and Zebra can serve those files directly.
   draft checks and shared steps on the GPU, so drafted replies equal `--draft 0`
   ones and side-by-side replies equal solo ones. On an M5 it is not faster than
   `--draft 0`; the default is.
+- **Prompt cache on disk.** `zebra serve` keeps the keys and values of long
+  prompts in files (macOS: `~/Library/Caches/zebra`, elsewhere `$XDG_CACHE_HOME/zebra`
+  or `~/.cache/zebra`; `--cache DIR` to choose, `--cache-size GIB` for the limit,
+  default 4, `--no-cache` to turn it off). A prompt that begins like one read
+  before, by another conversation or before a restart, reads only what is new:
+  the shared part comes back from the file, also when only part of it is shared.
+  A prompt is written once 1024 or more of its tokens had to be read, and a
+  conversation is written when another one takes its place. The oldest files go
+  first. `zebra run --cache DIR` uses the same files. The files hold the prompts'
+  token ids, so they are as private as the prompts (they are written readable by
+  their owner only). Replies are the same as without the cache.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of
