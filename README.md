@@ -40,7 +40,7 @@ flowchart LR
 | Engine | llama.cpp (C/C++) | Pure Rust, no crates at all in the core |
 | What you install | Server, engine libraries, GPU runtimes | One binary |
 | Runs inside an OS without libc | No | Yes: the core builds `no_std` for SexOS |
-| API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming and tools, `/v1/completions`, `/v1/models`) |
+| API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming, tools and logprobs, `/v1/completions`, `/v1/embeddings`, `/v1/models`) |
 | Models | GGUF | The same GGUF files, and MLX model folders through `zebra import` (Llama and Qwen 3; any width per layer, as Fnords writes them) |
 | Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass (same reply on the CPU and with `--draft-exact`; see below for the Mac GPU) |
 | Apple M4/M5 matrix unit (SME2) on the CPU | No | Yes, for reading prompts |
@@ -251,6 +251,32 @@ and Zebra can serve those files directly.
   draft checks and shared steps on the GPU, so drafted replies equal `--draft 0`
   ones and side-by-side replies equal solo ones. On an M5 it is not faster than
   `--draft 0`; the default is.
+- **Log-probabilities.** In OpenAI's two shapes: `"logprobs": true` with
+  `"top_logprobs": N` on `/v1/chat/completions`, `"logprobs": N` on
+  `/v1/completions` (N from 0 to 20). They are the model's own next-token
+  distribution (natural log), before temperature, top-k, top-p or a repeat penalty
+  reshape it, so they do not depend on the sampling settings. Every entry also has
+  the token's id (`id` on chat, a `token_ids` list on completions). On a stream
+  they come once, in the chunk that ends the reply. Drafted tokens get theirs from
+  the check pass, so `"draft"` can stay on.
+- **Scoring a text.** `/v1/completions` with `"echo": true` and `"logprobs": N`
+  also scores the prompt's own tokens (the first is `null`: it follows nothing);
+  with `"max_tokens": 0` that is all it does, which is how perplexity is measured:
+
+  ```sh
+  curl -s localhost:8080/v1/completions -d '{"prompt": "The capital of France is Paris.", "max_tokens": 0, "logprobs": 0, "echo": true}'
+  ```
+
+  Such a prompt is read from its first token without the prompt caches, and one
+  that does not fit the context is refused instead of cut.
+- **Embeddings.** `/v1/embeddings` takes `"input"` as a text, a list of texts, or
+  token ids, and returns one vector of unit length per input, as wide as the model
+  (`"encoding_format": "float"` or `"base64"`). The vector is the mean of the last
+  layer's output-normed token vectors, or with `"pooling": "last"` (a Zebra
+  extension) the last token's. They are read on the CPU, one request at a time,
+  with a key/value cache of their own sized to the longest input so far; on a Mac
+  whose weights are on the GPU that brings the file's copy of the weights back
+  into memory while embeddings are in use.
 - `--craft ID=DIR` (repeatable) and `--crafts DIR` load LoRA adapters as mlx-lm
   trains them (`adapters.safetensors` and `adapter_config.json`, at the top of the
   folder or under `adapters/`, as in a Soma `.craft`). A request runs with the ones

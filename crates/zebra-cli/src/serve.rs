@@ -6,6 +6,11 @@
 //!   POST /v1/chat/completions   (messages, tools, stream, temperature, top_p, top_k,
 //!                                max_tokens / max_completion_tokens, stop, seed)
 //!   POST /v1/completions        (prompt, same sampling fields)
+//!   POST /v1/embeddings         (input: a text, texts, or token ids; encoding_format;
+//!                                pooling "mean" or "last")
+//! Log-probabilities in OpenAI's two shapes: `logprobs: true` with `top_logprobs: N`
+//! on chat, `logprobs: N` on completions (N up to 20), where `echo: true` also scores
+//! the prompt's own tokens (with `max_tokens: 0`: scoring only).
 //! Both take `"crafts": ["ID", {"id": "ID", "scale": 0.5}]`: the LoRA adapters,
 //! of those the server was started with (`--craft ID=DIR`, `--crafts DIR`), that
 //! this request runs with. A request without the field runs the bare model.
@@ -24,8 +29,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zebra::chat::{self, Family, Message};
 use zebra::host::Threads;
 use zebra::json::Json;
+use zebra::logprob::{self, Pooling, TokenLogprob};
+use zebra::model::{Model, State};
 use zebra::lora::{Adapter, Mount};
 use zebra::session::{Finish, Params, Session};
+use zebra::tokenizer::Tokenizer;
 
 pub struct Server {
     /// One session per request that may run at the same time (--parallel).
@@ -38,11 +46,19 @@ pub struct Server {
     /// Longest a request may take, queueing included.
     pub timeout: Duration,
     pub served: AtomicUsize,
+    pub model: &'static Model<'static>,
+    pub tok: &'static Tokenizer<'static>,
+    /// The CPU state embeddings are read with, made at the first request for one and
+    /// as long as the longest text asked for so far.
+    pub embed: Mutex<Option<State>>,
     /// The adapters requests may mount, by id.
     pub crafts: Vec<std::sync::Arc<Adapter>>,
     /// EGM organs (`--organ`), reached at /v1/organs.
     pub organs: Vec<crate::organs::Organ>,
 }
+
+/// Most rivals reported per token (OpenAI's own limit on chat).
+const TOP_LOGPROBS_MAX: usize = 20;
 
 /// Watches whether the client is still there, without blocking or taking data.
 ///
@@ -169,7 +185,7 @@ fn now() -> usize {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as usize).unwrap_or(0)
 }
 
-fn params(b: &Json) -> Params {
+fn params(b: &Json, is_chat: bool) -> Result<Params, String> {
     let mut p = Params::default();
     let f = |k: &str| b.get(k).and_then(|v| v.num());
     if let Some(v) = f("temperature") {
@@ -202,7 +218,108 @@ fn params(b: &Json) -> Params {
         Some(Json::Arr(a)) => p.stop.extend(a.iter().filter_map(|v| v.str()).map(String::from)),
         _ => {}
     }
-    p
+    // Chat: `logprobs: true` and `top_logprobs: N`. Completions: `logprobs: N`.
+    let top = match (is_chat, b.get("logprobs")) {
+        (_, None | Some(Json::Null | Json::Bool(false))) => None,
+        (true, Some(Json::Bool(true))) => Some(f("top_logprobs").unwrap_or(0.0)),
+        (false, Some(Json::Bool(true))) => Some(0.0),
+        (false, Some(Json::Num(n))) => Some(*n),
+        _ => return Err(if is_chat { "logprobs must be true or false" } else { "logprobs must be a number" }.into()),
+    };
+    if let Some(n) = top {
+        if !(0.0..=TOP_LOGPROBS_MAX as f64).contains(&n) || n.fract() != 0.0 {
+            return Err(format!("{} must be a whole number from 0 to {TOP_LOGPROBS_MAX}", if is_chat { "top_logprobs" } else { "logprobs" }));
+        }
+        p.logprobs = Some(n as usize);
+    } else if is_chat && b.get("top_logprobs").is_some_and(|v| *v != Json::Null) {
+        return Err("top_logprobs needs logprobs: true".into());
+    }
+    p.echo = !is_chat && b.get("echo").and_then(|v| v.bool()).unwrap_or(false);
+    Ok(p)
+}
+
+/// A token as clients see it: its text (a control token's name, since it stands for
+/// no text) and its bytes, which may be part of a character.
+fn token_text(tok: &Tokenizer<'_>, id: u32) -> (String, Vec<u8>) {
+    let bytes = tok.piece(id);
+    if bytes.is_empty() {
+        let name = tok.tokens.get(id as usize).copied().unwrap_or("");
+        return (name.to_string(), name.as_bytes().to_vec());
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), bytes)
+}
+
+fn lp_json(v: Option<f32>) -> Json {
+    v.map_or(Json::Null, |v| Json::Num(v as f64))
+}
+
+/// Chat's shape: `{"content": [{token, logprob, bytes, top_logprobs: [...]}]}`. Each
+/// entry also carries the token's `id` (a Zebra extension).
+fn chat_logprobs(tok: &Tokenizer<'_>, lps: &[TokenLogprob]) -> Json {
+    let entry = |id: u32, lp: Option<f32>| {
+        let (text, bytes) = token_text(tok, id);
+        vec![("token", Json::Str(text)), ("logprob", lp_json(lp)), ("bytes", Json::Arr(bytes.iter().map(|&b| (b as usize).into()).collect())), ("id", (id as usize).into())]
+    };
+    let content = lps
+        .iter()
+        .map(|t| {
+            let mut e = entry(t.token, t.logprob);
+            e.push(("top_logprobs", Json::Arr(t.top.iter().map(|&(id, lp)| Json::obj(entry(id, Some(lp)))).collect())));
+            Json::obj(e)
+        })
+        .collect();
+    Json::obj(vec![("content", Json::Arr(content)), ("refusal", Json::Null)])
+}
+
+/// Completions' shape: parallel lists `tokens`, `token_logprobs`, `top_logprobs` (one
+/// `{token: logprob}` object per place) and `text_offset` (bytes into the returned
+/// text), plus `token_ids` (a Zebra extension). `with_top`: rivals were asked for.
+fn text_logprobs(tok: &Tokenizer<'_>, lps: &[TokenLogprob], with_top: bool) -> Json {
+    let (mut tokens, mut scores, mut tops, mut offsets, mut ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut at = 0usize;
+    for t in lps {
+        let (text, _) = token_text(tok, t.token);
+        offsets.push(at.into());
+        // Control tokens are named here but add nothing to the text.
+        at += if tok.piece(t.token).is_empty() { 0 } else { text.len() };
+        tokens.push(Json::Str(text));
+        scores.push(lp_json(t.logprob));
+        ids.push((t.token as usize).into());
+        tops.push(if t.logprob.is_none() {
+            Json::Null
+        } else {
+            // Two tokens can show as the same text (parts of characters): the more
+            // likely one, which comes first, keeps the key.
+            let mut kv: Vec<(String, Json)> = Vec::new();
+            for &(id, lp) in &t.top {
+                let name = token_text(tok, id).0;
+                if !kv.iter().any(|(k, _)| *k == name) {
+                    kv.push((name, Json::Num(lp as f64)));
+                }
+            }
+            Json::Obj(kv)
+        });
+    }
+    let mut v = vec![("tokens", Json::Arr(tokens)), ("token_logprobs", Json::Arr(scores))];
+    v.push(("top_logprobs", if with_top { Json::Arr(tops) } else { Json::Null }));
+    v.push(("text_offset", Json::Arr(offsets)));
+    v.push(("token_ids", Json::Arr(ids)));
+    Json::obj(v)
+}
+
+/// f32 little-endian bytes as base64 (OpenAI's `encoding_format: "base64"`).
+fn base64_f32(v: &[f32]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
 }
 
 fn finish_str(f: Finish, tools: bool) -> &'static str {
@@ -301,6 +418,7 @@ impl Server {
             }
             ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true, start, &mut note),
             ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false, start, &mut note),
+            ("POST", "/v1/embeddings") | ("POST", "/embeddings") => self.embeddings(&mut stream, &req.body, start, &mut note),
             ("GET", "/v1/organs") => {
                 let data = Json::Arr(self.organs.iter().map(crate::organs::describe).collect());
                 respond(&mut stream, 200, &Json::obj(vec![("object", Json::s("list")), ("data", data)]).to_string());
@@ -385,7 +503,22 @@ impl Server {
                 _ => return error(stream, 400, "prompt is required"),
             }
         };
-        let p = params(&b);
+        let p = match params(&b, is_chat) {
+            Ok(p) => p,
+            Err(e) => return error(stream, 400, &e),
+        };
+        if p.echo && p.logprobs.is_some() {
+            // A prompt cut to fit the context would be scored as another text.
+            let n = self.tok.encode(&prompt, true).len();
+            if n + p.max_tokens.clamp(1, (self.ctx / 4).max(1)) > self.ctx {
+                return error(stream, 400, &format!("the prompt is {n} tokens: with echo and logprobs it must fit the context ({}) with room for the reply", self.ctx));
+            }
+        }
+        let lp_of = |o: &zebra::session::Outcome| match p.logprobs {
+            None => Json::Null,
+            Some(_) if is_chat => chat_logprobs(self.tok, &o.logprobs),
+            Some(k) => text_logprobs(self.tok, &o.logprobs, k > 0),
+        };
         let mounts = match self.mounts(&b) {
             Ok(m) => m,
             Err(e) => return error(stream, 400, &e),
@@ -465,9 +598,10 @@ impl Server {
                 if has_calls {
                     msg.push(("tool_calls", tool_calls_json(&r.tool_calls, false)));
                 }
-                Json::obj(vec![("index", 0usize.into()), ("message", Json::obj(msg)), ("finish_reason", Json::s(finish_str(o.finish, has_calls)))])
+                Json::obj(vec![("index", 0usize.into()), ("message", Json::obj(msg)), ("logprobs", lp_of(&o)), ("finish_reason", Json::s(finish_str(o.finish, has_calls)))])
             } else {
-                Json::obj(vec![("index", 0usize.into()), ("text", Json::s(&o.text)), ("finish_reason", Json::s(finish_str(o.finish, false)))])
+                let text = if p.echo { format!("{prompt}{}", o.text) } else { o.text.clone() };
+                Json::obj(vec![("index", 0usize.into()), ("text", Json::Str(text)), ("logprobs", lp_of(&o)), ("finish_reason", Json::s(finish_str(o.finish, false)))])
             };
             let out = Json::obj(vec![
                 ("id", Json::s(&id)),
@@ -484,12 +618,13 @@ impl Server {
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         let created = now();
         let model_id = self.model_id.clone();
-        let chunk = |delta: Json, finish: Option<&str>, usage: Option<Json>| {
+        // On a stream the log-probabilities come once, in the chunk that ends it.
+        let chunk_lp = |delta: Json, finish: Option<&str>, usage: Option<Json>, logprobs: Json| {
             let choice = if is_chat {
-                Json::obj(vec![("index", 0usize.into()), ("delta", delta), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
+                Json::obj(vec![("index", 0usize.into()), ("delta", delta), ("logprobs", logprobs), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
             } else {
                 let text = delta.get("content").cloned().unwrap_or(Json::s(""));
-                Json::obj(vec![("index", 0usize.into()), ("text", text), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
+                Json::obj(vec![("index", 0usize.into()), ("text", text), ("logprobs", logprobs), ("finish_reason", finish.map(Json::s).unwrap_or(Json::Null))])
             };
             let mut v = vec![("id", Json::s(&id)), ("object", Json::s(chunk_object)), ("created", created.into()), ("model", Json::s(&model_id)), ("choices", Json::Arr(vec![choice]))];
             if let Some(u) = usage {
@@ -497,6 +632,10 @@ impl Server {
             }
             format!("data: {}\n\n", Json::obj(v).to_string())
         };
+        let chunk = |delta: Json, finish: Option<&str>, usage: Option<Json>| chunk_lp(delta, finish, usage, Json::Null);
+        if p.echo && stream.write_all(chunk(Json::obj(vec![("content", Json::s(&prompt))]), None, None).as_bytes()).is_err() {
+            return;
+        }
         if is_chat && stream.write_all(chunk(Json::obj(vec![("role", Json::s("assistant")), ("content", Json::s(""))]), None, None).as_bytes()).is_err() {
             return;
         }
@@ -567,8 +706,87 @@ impl Server {
                 let _ = stream.write_all(chunk(Json::obj(vec![("content", Json::s(&rest))]), None, None).as_bytes());
             }
         }
-        let _ = stream.write_all(chunk(Json::obj(vec![]), Some(finish_str(o.finish, has_calls)), Some(usage(&o))).as_bytes());
+        let _ = stream.write_all(chunk_lp(Json::obj(vec![]), Some(finish_str(o.finish, has_calls)), Some(usage(&o)), lp_of(&o)).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
+    }
+}
+
+impl Server {
+    /// `POST /v1/embeddings`: one unit-length vector per input, pooled from the last
+    /// layer's vectors of its tokens. Read on the CPU, one request at a time.
+    fn embeddings(&self, stream: &mut TcpStream, body: &[u8], start: Instant, note: &mut Note) {
+        note.status = 400;
+        let Ok(text) = std::str::from_utf8(body) else { return error(stream, 400, "body is not UTF-8") };
+        let b = match Json::parse(text) {
+            Ok(b) => b,
+            Err(e) => return error(stream, 400, &format!("bad JSON: {e}")),
+        };
+        let vocab = self.model.cfg.vocab;
+        let ids_of = |a: &[Json]| -> Option<Vec<u32>> { a.iter().map(|v| v.num().filter(|n| *n >= 0.0 && n.fract() == 0.0 && (*n as usize) < vocab).map(|n| n as u32)).collect() };
+        // A text, a list of texts, one list of token ids, or a list of those.
+        let inputs: Option<Vec<Vec<u32>>> = match b.get("input") {
+            Some(Json::Str(s)) => Some(vec![self.tok.encode(s, true)]),
+            Some(Json::Arr(a)) if !a.is_empty() && a.iter().all(|v| v.num().is_some()) => ids_of(a).map(|v| vec![v]),
+            Some(Json::Arr(a)) if !a.is_empty() => a
+                .iter()
+                .map(|v| match v {
+                    Json::Str(s) => Some(self.tok.encode(s, true)),
+                    Json::Arr(ids) => ids_of(ids),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        };
+        let Some(inputs) = inputs else { return error(stream, 400, "input must be a text, a list of texts, or token ids of this model") };
+        let pooling = match b.get("pooling").map(|v| v.str()) {
+            None | Some(Some("mean")) => Pooling::Mean,
+            Some(Some("last")) => Pooling::Last,
+            _ => return error(stream, 400, "pooling must be \"mean\" or \"last\""),
+        };
+        let base64 = match b.get("encoding_format").map(|v| v.str()) {
+            None | Some(Some("float")) => false,
+            Some(Some("base64")) => true,
+            _ => return error(stream, 400, "encoding_format must be \"float\" or \"base64\""),
+        };
+        if b.get("dimensions").is_some_and(|v| *v != Json::Null) {
+            return error(stream, 400, "dimensions is not supported: the vectors have the model's own width");
+        }
+        let longest = inputs.iter().map(|i| i.len()).max().unwrap_or(0);
+        if let Some(i) = inputs.iter().position(|i| i.is_empty() || i.len() > self.ctx) {
+            return error(stream, 400, &format!("input {i} is {} tokens: it must be 1 to {} (the context)", inputs[i].len(), self.ctx));
+        }
+        let mut guard = self.embed.lock().unwrap_or_else(|e| e.into_inner());
+        note.queued_ms = start.elapsed().as_millis();
+        if guard.as_ref().is_none_or(|s| s.ctx < longest) {
+            // Dropped first, so the old and the new cache are never both held.
+            *guard = None;
+            *guard = Some(State::new(self.model, longest.next_power_of_two().max(64).min(self.ctx)));
+        }
+        let state = guard.as_mut().expect("just made");
+        let deadline = start + self.timeout;
+        let mut data = Vec::with_capacity(inputs.len());
+        let mut tokens = 0usize;
+        for (i, ids) in inputs.iter().enumerate() {
+            if Instant::now() >= deadline {
+                note.status = 503;
+                return error(stream, 503, "timed out");
+            }
+            let Some(v) = logprob::embed(self.model, &self.pool, state, ids, pooling) else { return error(stream, 400, "input could not be embedded") };
+            tokens += ids.len();
+            let e = if base64 { Json::Str(base64_f32(&v)) } else { Json::Arr(v.iter().map(|&x| Json::Num(x as f64)).collect()) };
+            data.push(Json::obj(vec![("object", Json::s("embedding")), ("index", i.into()), ("embedding", e)]));
+        }
+        drop(guard);
+        note.status = 200;
+        note.prompt = tokens;
+        note.finish = "embedded";
+        let out = Json::obj(vec![
+            ("object", Json::s("list")),
+            ("data", Json::Arr(data)),
+            ("model", Json::s(&self.model_id)),
+            ("usage", Json::obj(vec![("prompt_tokens", tokens.into()), ("total_tokens", tokens.into())])),
+        ]);
+        respond(stream, 200, &out.to_string());
     }
 }
 

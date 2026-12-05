@@ -545,6 +545,9 @@ fn serve_cmd(path: &str, o: Opts) {
         ctx,
         timeout: std::time::Duration::from_secs(o.timeout),
         served: std::sync::atomic::AtomicUsize::new(0),
+        model: m,
+        tok,
+        embed: std::sync::Mutex::new(None),
         crafts,
         organs,
     }));
