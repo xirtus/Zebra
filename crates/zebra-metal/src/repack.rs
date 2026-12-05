@@ -4,7 +4,8 @@
 //!
 //! K-quant rows keep their bits (4.6 and 6.6 bits a weight); only the order changes
 //! so that thread `t` of a 32-thread SIMD group finds its 8 columns of every 256 in
-//! one 32-bit word. Other formats become halves (or stay floats).
+//! one 32-bit word. MLX's 4-bit blocks (A4_64) stay as they are. Other formats
+//! become halves (or stay floats).
 
 use zebra::f16::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use zebra::quant::{self, GgmlType};
@@ -15,18 +16,23 @@ pub enum Kind {
     Q4k,
     /// 53 words per 256 columns.
     Q6k,
+    /// MLX 4-bit, unchanged: 9 words per 64 columns (word 0: scale and bias halves;
+    /// words 1..8: weight i of the block at bits 4 * (i % 8) of word 1 + i / 8).
+    A4,
     F16,
     F32,
 }
 
 pub const Q4K_WORDS: usize = 37;
 pub const Q6K_WORDS: usize = 53;
+pub const A4_WORDS: usize = 9;
 
 impl Kind {
     pub fn of(ty: GgmlType) -> Kind {
         match ty {
             GgmlType::Q4_K => Kind::Q4k,
             GgmlType::Q6_K => Kind::Q6k,
+            GgmlType::A4_64 => Kind::A4,
             GgmlType::F32 => Kind::F32,
             _ => Kind::F16,
         }
@@ -37,6 +43,7 @@ impl Kind {
         match self {
             Kind::Q4k => cols / 256 * Q4K_WORDS * 4,
             Kind::Q6k => cols / 256 * Q6K_WORDS * 4,
+            Kind::A4 => cols / 64 * A4_WORDS * 4,
             Kind::F16 => cols * 2,
             Kind::F32 => cols * 4,
         }
@@ -45,7 +52,7 @@ impl Kind {
     /// 32-bit words per row (K-quants; 0 otherwise).
     pub fn row_words(self, cols: usize) -> usize {
         match self {
-            Kind::Q4k | Kind::Q6k => self.row_bytes(cols) / 4,
+            Kind::Q4k | Kind::Q6k | Kind::A4 => self.row_bytes(cols) / 4,
             _ => 0,
         }
     }
@@ -113,7 +120,7 @@ pub fn repack_rows(ty: GgmlType, cols: usize, src: &[u8], out: &mut [u8]) {
                 q6k_block(b, o);
             }
         }
-        Kind::F32 => out.copy_from_slice(src),
+        Kind::F32 | Kind::A4 => out.copy_from_slice(src),
         Kind::F16 => match ty {
             GgmlType::F16 => out.copy_from_slice(src),
             GgmlType::BF16 => {
@@ -190,6 +197,18 @@ pub fn dot(kind: Kind, row: &[u8], x: &[f32]) -> f32 {
                     for i in 0..8 {
                         let q = ((lo >> (4 * i)) & 15) | (((hi >> (2 * i)) & 3) << 4);
                         acc += s * x[b * 256 + lid * 8 + i] * (q as f32 - 32.0);
+                    }
+                }
+            }
+        }
+        Kind::A4 => {
+            for g in 0..cols / 64 {
+                let h = word(row, g * A4_WORDS);
+                let (scale, bias) = (f16_to_f32(h as u16), f16_to_f32((h >> 16) as u16));
+                for w in 0..8 {
+                    let q = word(row, g * A4_WORDS + 1 + w);
+                    for i in 0..8 {
+                        acc += x[g * 64 + w * 8 + i] * (scale * ((q >> (4 * i)) & 15) as f32 + bias);
                     }
                 }
             }

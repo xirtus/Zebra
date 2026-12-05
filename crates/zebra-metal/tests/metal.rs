@@ -40,6 +40,11 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
                 blk[2..4].copy_from_slice(&m);
             }
             GgmlType::Q6_K => blk[208..210].copy_from_slice(&small()),
+            GgmlType::A4_64 => {
+                let (sc, bias) = (small(), small());
+                blk[0..2].copy_from_slice(&sc);
+                blk[2..4].copy_from_slice(&bias);
+            }
             GgmlType::F16 => blk.copy_from_slice(&small()),
             GgmlType::F32 => blk.copy_from_slice(&((rng(&mut seed) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()),
             _ => unreachable!(),
@@ -60,7 +65,7 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
     // on Metal 4 multiply halves (weights and activations each rounded to 11 bits) and
     // add in floats: their bound is a share of sum |w x|, not of the result, which can
     // be small after cancellation.
-    let halves = n >= 4 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K);
+    let halves = n >= 4 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::A4_64);
     let mut deq = vec![0f32; cols];
     for t in 0..n {
         // With a gate the kernel reads silu(x) * gate.
@@ -87,7 +92,7 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
 
 #[test]
 fn matrix_kernels_match_the_reference() {
-    for (ty, cols) in [(GgmlType::Q4_K, 512), (GgmlType::Q6_K, 768), (GgmlType::F32, 200), (GgmlType::F16, 96)] {
+    for (ty, cols) in [(GgmlType::Q4_K, 512), (GgmlType::Q6_K, 768), (GgmlType::A4_64, 512), (GgmlType::F32, 200), (GgmlType::F16, 96)] {
         for rows in [1, 8, 13, 64] {
             // 1 token, the 4-token kernels (2..15) and the tiled prompt kernels (16 and up).
             for n in [1, 2, 4, 7, 16, 33, 70] {

@@ -277,6 +277,63 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
     store<NT>(y, a, acc, row0, tok0, lid);
 }
 
+// MLX 4-bit rows as they come (A4_64): 9 words per 64 columns, word 0 the scale and
+// bias halves, words 1..8 the nibbles (weight i at bits 4 * (i % 8) of word 1 + i / 8);
+// a weight is scale * q + bias. QW words a lane (8 consecutive columns each): one
+// token reads 4 (two lanes a block, 16 blocks a SIMD group at once), several 1.
+template <int NT>
+inline void a4_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    constexpr uint QW = NT == 1 ? 4 : 1;
+    constexpr uint LB = 8 / QW;  // lanes a block
+    constexpr uint BI = 32 / LB; // blocks a SIMD group takes at once
+    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint tok0 = tg.x * NT;
+    uint l = lid % LB;
+    uint nblk = a.cols / 64;
+    float acc[ROWS * NT];
+    for (uint i = 0; i < ROWS * NT; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint g = lid / LB; g < nblk; g += BI) {
+        uint c0 = g * 64 + l * QW * 8;
+        float4 xl[NT][QW], xh[NT][QW];
+        float sx[NT];
+        for (uint k = 0; k < NT; k++) {
+            uint t = min(tok0 + k, a.n_tok - 1);
+            float4 s4 = 0.0f;
+            for (uint u = 0; u < QW; u++) {
+                load8(x, x2, a, t, c0 + 8 * u, c0 + 8 * u + 4, xl[k][u], xh[k][u]);
+                s4 += xl[k][u] + xh[k][u];
+            }
+            sx[k] = s4.x + s4.y + s4.z + s4.w;
+        }
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device uint* blk = w + row * a.row_words + g * 9;
+            uint h = blk[0];
+            float sc = float(as_type<half>(ushort(h & 0xffffu)));
+            float bi = float(as_type<half>(ushort(h >> 16)));
+            float4 q0[QW], q1[QW];
+            for (uint u = 0; u < QW; u++) {
+                uint q = blk[1 + l * QW + u];
+                q0[u] = float4((uint4(q) >> uint4(0, 4, 8, 12)) & uint4(15));
+                q1[u] = float4((uint4(q) >> uint4(16, 20, 24, 28)) & uint4(15));
+            }
+            for (uint k = 0; k < NT; k++) {
+                float dq = 0.0f;
+                for (uint u = 0; u < QW; u++) {
+                    dq += dot(xl[k][u], q0[u]) + dot(xh[k][u], q1[u]);
+                }
+                acc[r * NT + k] += sc * dq + bi * sx[k];
+            }
+        }
+    }
+    store<NT>(y, a, acc, row0, tok0, lid);
+}
+
 #define MAT_KERNEL(NAME, WT, CALL)                                                                                   \
     kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
                      const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
@@ -289,6 +346,8 @@ MAT_KERNEL(mat_q4k_1, uint, q4k_impl<1>)
 MAT_KERNEL(mat_q4k_4, uint, q4k_impl<4>)
 MAT_KERNEL(mat_q6k_1, uint, q6k_wide<1>)
 MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
+MAT_KERNEL(mat_a4_1, uint, a4_impl<1>)
+MAT_KERNEL(mat_a4_4, uint, a4_impl<4>)
 
 // Two products of the same input in one dispatch (gate and up, query and key):
 // thread groups 0..split-1 do w0 -> y0, the rest w1 -> y1 with rows1 rows. One token.
@@ -309,6 +368,7 @@ MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
 
 PAIR_KERNEL(pair_q4k_1, uint, q4k_impl<1>)
 PAIR_KERNEL(pair_q6k_1, uint, q6k_wide<1>)
+PAIR_KERNEL(pair_a4_1, uint, a4_impl<1>)
 
 #define DENSE_KERNEL(NAME, WT, NT)                                                                                   \
     kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
@@ -750,6 +810,32 @@ inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, 
     }
 }
 
+// The same for MLX 4-bit (A4_64): the 64 columns of step j of block b are one block;
+// thread `tix` writes columns 16 * (tix % 4) .. + 16 of rows `tix / 4`, `tix / 4 + 32`, ...
+template <typename T, uint NN, bool NK = false, uint KS = 64>
+inline void gemm_load_a4(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup T* B, uint koff = 0) {
+    uint qq = tix & 3;
+    for (uint n = tix >> 2; n < NN; n += 32) {
+        uint row = min(row0 + n, a.rows - 1);
+        const device uint* blk = w + row * a.row_words + (b * 4 + j) * 9;
+        uint h = blk[0];
+        float sc = float(as_type<half>(ushort(h & 0xffffu)));
+        float bi = float(as_type<half>(ushort(h >> 16)));
+        for (uint u = 0; u < 2; u++) {
+            uint q = blk[1 + 2 * qq + u];
+            for (uint i = 0; i < 8; i++) {
+                uint k = 16 * qq + 8 * u + i;
+                T v = T(sc * float((q >> (4 * i)) & 15u) + bi);
+                if (NK) {
+                    B[n * KS + koff + k] = v;
+                } else {
+                    B[k * NN + n] = v;
+                }
+            }
+        }
+    }
+}
+
 #define GEMM_KERNEL(NAME, LOAD, WORDS)                                                                               \
     kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
                      const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
@@ -821,6 +907,7 @@ inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, 
 
 GEMM_KERNEL(gemm_q4k, gemm_load_q4k, 37)
 GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
+GEMM_KERNEL(gemm_a4, gemm_load_a4, 36)
 
 // ---------------------------------------------------------------------------------
 // The same product on the matrix units of Metal 4 (the M5's neural accelerators),
@@ -884,6 +971,8 @@ MPP_KERNEL(mpp_q4k, gemm_load_q4k, MPP_TOKS)
 MPP_KERNEL(mpp_q4k_s, gemm_load_q4k, 16)
 MPP_KERNEL(mpp_q6k, gemm_load_q6k, MPP_TOKS)
 MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
+MPP_KERNEL(mpp_a4, gemm_load_a4, MPP_TOKS)
+MPP_KERNEL(mpp_a4_s, gemm_load_a4, 16)
 
 // Long passes: the same product with the unpacking overlapped (eight SIMD groups).
 #define MPPW_WM 4 // SIMD groups along the tokens of a tile
@@ -948,6 +1037,7 @@ MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
 
 MPPW_KERNEL(mppw_q4k, gemm_load_q4k)
 MPPW_KERNEL(mppw_q6k, gemm_load_q6k)
+MPPW_KERNEL(mppw_a4, gemm_load_a4)
 // ---------------------------------------------------------------------------------
 // Attention of a prompt pass on the matrix units, for heads 64 or 128 wide: a thread group
 // of four SIMD groups takes AQ queries of one head and walks the keys in blocks of AK

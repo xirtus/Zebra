@@ -81,22 +81,22 @@ struct LayerW {
 
 /// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
 struct Pipes {
-    mat: [[Obj; 2]; 4],
+    mat: [[Obj; 2]; 5],
     /// Tiled prompt kernels for Q4_K and Q6_K.
-    gemm: [Obj; 2],
+    gemm: [Obj; 3],
     /// The same on Metal 4's matrix units (MetalPerformancePrimitives), where the
     /// system compiles them; ZEBRA_METAL_MPP=0 turns them off.
-    mpp: Option<[Obj; 2]>,
+    mpp: Option<[Obj; 3]>,
     /// The same with 16-token tiles, for short passes (drafting's check pass).
-    mpp_small: Option<[Obj; 2]>,
+    mpp_small: Option<[Obj; 3]>,
     /// The long-pass Metal 4 kernels with the unpacking overlapped: eight SIMD groups.
-    mppw: Option<[Obj; 2]>,
+    mppw: Option<[Obj; 3]>,
     rmsnorm: Obj,
     rope_store: Obj,
     silu_mul: Obj,
     to_half: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
-    pair: [Obj; 2],
+    pair: [Obj; 3],
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
@@ -239,12 +239,15 @@ struct AttArgs {
     ntok: u32,
 }
 
+/// Index of a kind in the pipeline tables: the block formats first (the tiled and
+/// pair tables hold only those three), then the plain ones.
 fn kind_index(k: Kind) -> usize {
     match k {
         Kind::Q4k => 0,
         Kind::Q6k => 1,
-        Kind::F32 => 2,
-        Kind::F16 => 3,
+        Kind::A4 => 2,
+        Kind::F32 => 3,
+        Kind::F16 => 4,
     }
 }
 
@@ -285,8 +288,8 @@ impl MetalModel {
                 let mut weight_bytes = 0;
                 let mut up = |w: &Mat<'_>| -> Result<Wt, String> {
                     let kind = Kind::of(w.ty);
-                    if matches!(kind, Kind::Q4k | Kind::Q6k) && w.cols % 256 != 0 {
-                        return Err("a K-quant matrix whose width is not a multiple of 256".into());
+                    if matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4) && w.cols % 256 != 0 {
+                        return Err("a K-quant or 4-bit matrix whose width is not a multiple of 256".into());
                     }
                     let mut buf = Buf::new(dev.0, kind.row_bytes(w.cols) * w.rows)?;
                     repack::repack(w.ty, w.cols, w.rows, w.data, buf.bytes_mut(), threads);
@@ -408,27 +411,28 @@ impl Pipes {
             mat: [
                 [pipe("mat_q4k_1")?, pipe("mat_q4k_4")?],
                 [pipe("mat_q6k_1")?, pipe("mat_q6k_4")?],
+                [pipe("mat_a4_1")?, pipe("mat_a4_4")?],
                 [pipe("mat_f32_1")?, pipe("mat_f32_4")?],
                 [pipe("mat_f16_1")?, pipe("mat_f16_4")?],
             ],
-            gemm: [pipe("gemm_q4k")?, pipe("gemm_q6k")?],
-            mpp: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k"), pipe("mpp_q6k")) {
-                (true, Ok(a), Ok(b)) => Some([a, b]),
+            gemm: [pipe("gemm_q4k")?, pipe("gemm_q6k")?, pipe("gemm_a4")?],
+            mpp: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k"), pipe("mpp_q6k"), pipe("mpp_a4")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
                 _ => None,
             },
-            mppw: match (std::env::var("ZEBRA_METAL_MPPW").as_deref() != Ok("0"), pipe("mppw_q4k"), pipe("mppw_q6k")) {
-                (true, Ok(a), Ok(b)) => Some([a, b]),
+            mppw: match (std::env::var("ZEBRA_METAL_MPPW").as_deref() != Ok("0"), pipe("mppw_q4k"), pipe("mppw_q6k"), pipe("mppw_a4")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
                 _ => None,
             },
-            mpp_small: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k_s"), pipe("mpp_q6k_s")) {
-                (true, Ok(a), Ok(b)) => Some([a, b]),
+            mpp_small: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k_s"), pipe("mpp_q6k_s"), pipe("mpp_a4_s")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
                 _ => None,
             },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
-            pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?],
+            pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
             attend: pipe("attend")?,
             attend_part: pipe("attend_part")?,
             attend_join: pipe("attend_join")?,
@@ -625,7 +629,7 @@ impl MetalSeq {
 
     /// Whether `n` tokens through `w` take the tiled prompt kernels.
     fn tiled(&self, w: &Wt, n: usize) -> bool {
-        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k)
+        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
@@ -695,7 +699,7 @@ impl MetalSeq {
     /// `y0 = w0 x` and `y1 = w1 x` for one token: one dispatch when both are K-quants
     /// of one kind (fewer, fuller dispatches while generating), else two.
     fn mat_pair(&self, e: &Enc<'_>, w0: &Wt, w1: &Wt, x: &Buf, y0: &Buf, y1: &Buf, n: usize) {
-        let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k);
+        let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
         if n != 1 || !same {
             self.mat(e, w0, x, 0, None, y0, n, false);
             self.mat(e, w1, x, 0, None, y1, n, false);
@@ -903,7 +907,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             let e = Enc::begin(queue.0, &sels, false);
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
-            let tiled = n >= pipes.gemm_min() && matches!(kind, Kind::Q4k | Kind::Q6k);
+            let tiled = n >= pipes.gemm_min() && matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4);
             let halves = tiled && pipes.mpp.is_some();
             if halves {
                 // Here `x` is the silu side and the gate the multiplier.

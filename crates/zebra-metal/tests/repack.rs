@@ -31,6 +31,11 @@ fn check(ty: GgmlType, cols: usize, rows: usize) {
             }
             GgmlType::Q6_K => blk[208..210].copy_from_slice(&small(&mut seed)),
             GgmlType::Q8_0 | GgmlType::Q4_0 => blk[0..2].copy_from_slice(&small(&mut seed)),
+            GgmlType::A4_64 => {
+                let (sc, bias) = (small(&mut seed), small(&mut seed));
+                blk[0..2].copy_from_slice(&sc);
+                blk[2..4].copy_from_slice(&bias);
+            }
             GgmlType::F16 => blk.copy_from_slice(&small(&mut seed)),
             GgmlType::F32 => blk.copy_from_slice(&((rng(&mut seed) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()),
             _ => {}
@@ -62,4 +67,6 @@ fn repacked_rows_hold_the_same_weights() {
     check(GgmlType::F16, 96, 5);
     check(GgmlType::Q8_0, 128, 5);
     check(GgmlType::Q5_K, 512, 5);
+    check(GgmlType::A4_64, 512, 5);
+    check(GgmlType::A4_64, 3072, 3);
 }
