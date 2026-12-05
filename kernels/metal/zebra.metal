@@ -719,11 +719,11 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-#define MM 64 // tokens per tile
+#define MPP_TOKS 64 // tokens per tile
 #define MN 32 // rows per tile
 #define MK 64 // columns per step
 
-#define MPP_KERNEL(NAME, LOAD)                                                                                       \
+#define MPP_KERNEL(NAME, LOAD, MM)                                                                                     \
     kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
                      device float* y [[buffer(3)]],                                                                  \
                      constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
@@ -765,6 +765,9 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
         }                                                                                                            \
     }
 
-MPP_KERNEL(mpp_q4k, gemm_load_q4k)
-MPP_KERNEL(mpp_q6k, gemm_load_q6k)
+MPP_KERNEL(mpp_q4k, gemm_load_q4k, MPP_TOKS)
+// Short passes (the check pass of drafting): 16-token tiles.
+MPP_KERNEL(mpp_q4k_s, gemm_load_q4k, 16)
+MPP_KERNEL(mpp_q6k, gemm_load_q6k, MPP_TOKS)
+MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
 #endif

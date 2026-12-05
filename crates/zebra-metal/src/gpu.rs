@@ -87,6 +87,8 @@ struct Pipes {
     /// The same on Metal 4's matrix units (MetalPerformancePrimitives), where the
     /// system compiles them; ZEBRA_METAL_MPP=0 turns them off.
     mpp: Option<[Obj; 2]>,
+    /// The same with 16-token tiles, for short passes (drafting's check pass).
+    mpp_small: Option<[Obj; 2]>,
     rmsnorm: Obj,
     rope_store: Obj,
     silu_mul: Obj,
@@ -99,15 +101,25 @@ struct Pipes {
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
 const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 64;
+/// Tokens a tile of the short-pass kernels (`mpp_*_s`).
+const MPP_SMALL_TOKENS: usize = 16;
 
 impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
     /// groups (128 threads) owns.
-    fn tiled(&self, kind: Kind) -> (&Obj, usize, usize) {
-        match &self.mpp {
-            Some(p) => (&p[kind_index(kind)], MPP_ROWS, MPP_TOKENS),
-            None => (&self.gemm[kind_index(kind)], 32, 32),
+    fn tiled(&self, kind: Kind, n: usize) -> (&Obj, usize, usize) {
+        match (&self.mpp, &self.mpp_small) {
+            (Some(_), Some(p)) if n <= MPP_SMALL_TOKENS => (&p[kind_index(kind)], MPP_ROWS, MPP_SMALL_TOKENS),
+            (Some(p), _) => (&p[kind_index(kind)], MPP_ROWS, MPP_TOKENS),
+            _ => (&self.gemm[kind_index(kind)], 32, 32),
         }
+    }
+
+    /// Fewest tokens a pass needs for the tiled kernels: 4 with the Metal 4 ones (the
+    /// check pass of drafting reads every weight once instead of once per 4 tokens:
+    /// M5, 9-token checks, 60.7 -> 69.9 tok/s), 16 with the others.
+    fn gemm_min(&self) -> usize {
+        std::env::var("ZEBRA_METAL_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.mpp.is_some() { 4 } else { 16 })
     }
 }
 
@@ -379,6 +391,10 @@ impl Pipes {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
             },
+            mpp_small: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k_s"), pipe("mpp_q6k_s")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             silu_mul: pipe("silu_mul")?,
@@ -563,7 +579,7 @@ impl MetalSeq {
             ctx,
             cap,
             batch,
-            gemm_min: std::env::var("ZEBRA_METAL_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
+            gemm_min: m.pipes.gemm_min(),
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -586,7 +602,7 @@ impl MetalSeq {
             to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
         }
         let tile_rows = if tiled {
-            let (tile, rows, toks) = m.pipes.tiled(w.kind);
+            let (tile, rows, toks) = m.pipes.tiled(w.kind, n);
             e.pipeline(tile);
             (rows, toks)
         } else {
@@ -833,7 +849,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             let e = Enc::begin(queue.0, &sels, false);
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
-            let tiled = n >= 16 && matches!(kind, Kind::Q4k | Kind::Q6k);
+            let tiled = n >= pipes.gemm_min() && matches!(kind, Kind::Q4k | Kind::Q6k);
             let halves = tiled && pipes.mpp.is_some();
             if halves {
                 // Here `x` is the silu side and the gate the multiplier.
@@ -843,7 +859,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 }
             }
             let tile_rows = if tiled {
-                let (tile, rows, toks) = pipes.tiled(kind);
+                let (tile, rows, toks) = pipes.tiled(kind, n);
                 e.pipeline(tile);
                 (rows, toks)
             } else {

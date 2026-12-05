@@ -56,11 +56,11 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
     let ob = kind.row_bytes(cols);
     let mut packed = vec![0u8; rows * ob];
     repack::repack(ty, cols, rows, &src, &mut packed, 1);
-    // Prompts of 16 tokens and more of the K-quants go through the tiled kernels, which
+    // Passes of 4 tokens and more of the K-quants go through the tiled kernels, which
     // on Metal 4 multiply halves (weights and activations each rounded to 11 bits) and
     // add in floats: their bound is a share of sum |w x|, not of the result, which can
     // be small after cancellation.
-    let halves = n >= 16 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K);
+    let halves = n >= 4 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K);
     let mut deq = vec![0f32; cols];
     for t in 0..n {
         // With a gate the kernel reads silu(x) * gate.
