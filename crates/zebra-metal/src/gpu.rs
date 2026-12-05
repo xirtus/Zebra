@@ -113,6 +113,8 @@ struct Factors {
 /// once and shared by every sequence that mounts it.
 struct GpuAdapter {
     buf: Buf,
+    /// The buffer's GPU address, for `lora_mix`'s table.
+    addr: u64,
     /// `[layer][target]`.
     at: Vec<[Option<Factors>; 7]>,
 }
@@ -123,6 +125,24 @@ type Mounted = Vec<(Arc<GpuAdapter>, f32)>;
 
 /// Most ranks the `lora` kernel takes (LORA_RANK in the kernel source).
 const LORA_RANK: usize = 256;
+
+/// One token's adapter in `lora_mix`'s table (`LoraEnt` in the kernel source).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraEnt {
+    a: u64,
+    b: u64,
+    rank: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+struct LoraMixArgs {
+    cols: u32,
+    rows: u32,
+    silu: u32,
+    per: u32,
+}
 
 #[repr(C)]
 struct LoraArgs {
@@ -157,6 +177,8 @@ struct Pipes {
     to_half: Obj,
     /// A LoRA adapter's side path after a product: `y += scale * B (A x)`.
     lora: Obj,
+    /// The same for a shared step whose tokens carry different adapters.
+    lora_mix: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
     pair: [Obj; 3],
     /// The same for three matrices (query, key, value).
@@ -616,7 +638,9 @@ impl MetalModel {
                 }
             }
         }
-        let g = Arc::new(GpuAdapter { buf, at });
+        // SAFETY: a live buffer; `gpuAddress` (macOS 13) is a plain property read.
+        let addr = unsafe { msg!(u64; buf.obj.0, sel("gpuAddress")) };
+        let g = Arc::new(GpuAdapter { buf, addr, at });
         held.push((Arc::downgrade(ad), g.clone()));
         Ok(g)
     }
@@ -710,6 +734,7 @@ impl Pipes {
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             lora: pipe("lora")?,
+            lora_mix: pipe("lora_mix")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
             triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
             exact: [pipe("mat_q4k_x2")?, pipe("mat_q6k_x2")?, pipe("mat_a4_x2")?],
@@ -804,6 +829,12 @@ pub struct MetalSeq {
     set: usize,
     /// The adapters this sequence runs with (see `Accel::mount`).
     lora: Mounted,
+    /// A shared step's adapter table for `lora_mix`: `[layer][target][token][per]`
+    /// entries, entries a token, and which (layer, target) any token has; `per` 0:
+    /// no token of the step has adapters.
+    mix: Buf,
+    mix_per: usize,
+    mix_any: Vec<bool>,
 }
 
 /// One token's sequence in a pass for several: its cache, scratch and position.
@@ -1029,6 +1060,12 @@ impl<'a> Enc<'a> {
         // SAFETY: a live encoder and buffer; the offset is inside the buffer.
         unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
     }
+    /// Makes a buffer the pass reaches only by address (`lora_mix`) resident.
+    fn resident(&self, b: &Buf) {
+        // SAFETY: a live encoder and buffer; 1 = MTLResourceUsageRead.
+        unsafe { msg!((); self.enc.get(), sel("useResource:usage:"), Id: b.obj.0, usize: 1) }
+    }
+
     fn args<T>(&self, index: usize, a: &T) {
         // SAFETY: Metal copies `size_of::<T>()` bytes before returning.
         unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
@@ -1101,6 +1138,9 @@ impl MetalSeq {
             ahead2: Cell::new(None),
             set: 0,
             lora: Vec::new(),
+            mix: Buf::new(dev, 16).map_err(|e| format!("Metal: {e}"))?,
+            mix_per: 0,
+            mix_any: Vec::new(),
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -1212,12 +1252,86 @@ impl MetalSeq {
         };
         if self.members.is_empty() {
             one(&self.lora, 0, n);
-        } else {
-            for (t, mb) in self.members.iter().enumerate() {
-                // SAFETY: the member's sequence waits for this pass (see `StepReq`).
-                one(unsafe { &*mb.lora }, t, 1);
+        } else if self.mix_per > 0 {
+            let slot = li * 7 + target as usize;
+            if !self.mix_any[slot] {
+                return;
+            }
+            let (cols, rows) = self.widths(li, target);
+            let per = self.mix_per;
+            e.pipeline(&self.m.pipes.lora_mix);
+            match gate {
+                Some(g) => {
+                    e.buf(0, g, 0);
+                    e.buf(1, x, 0);
+                }
+                None => {
+                    e.buf(0, x, 0);
+                    e.buf(1, x, 0);
+                }
+            }
+            e.buf(2, &self.mix, slot * n * per * std::mem::size_of::<LoraEnt>());
+            e.buf(3, y, 0);
+            e.args(4, &LoraMixArgs { cols: cols as u32, rows: rows as u32, silu: gate.is_some() as u32, per: per as u32 });
+            e.dispatch((n, 1, 1), (1024, 1, 1));
+        }
+    }
+
+    /// The input and output widths of matrix `target` of layer `li`.
+    fn widths(&self, li: usize, target: Target) -> (usize, usize) {
+        let l = &self.m.layers[li];
+        let w = match target {
+            Target::Q => &l.q,
+            Target::K => &l.k,
+            Target::V => &l.v,
+            Target::O => &l.o,
+            Target::Gate => &l.gate,
+            Target::Up => &l.up,
+            Target::Down => &l.down,
+        };
+        (w.cols, w.rows)
+    }
+
+    /// Fills the adapter table of a shared step (see `lora_mix`) from its members,
+    /// and makes every adapter buffer it names resident for the pass. Returns the
+    /// buffers, which must stay alive until the pass is done.
+    fn fill_mix(&mut self) -> Vec<Arc<GpuAdapter>> {
+        let n = self.members.len();
+        // SAFETY: each member's sequence waits for this pass (see `StepReq`).
+        let sets: Vec<&Mounted> = self.members.iter().map(|mb| unsafe { &*mb.lora }).collect();
+        let per = sets.iter().map(|s| s.iter().filter(|(_, sc)| *sc != 0.0).count()).max().unwrap_or(0);
+        self.mix_per = per;
+        if per == 0 {
+            return Vec::new();
+        }
+        let layers = self.m.layers.len();
+        let slots = layers * 7;
+        let need = slots * n * per * std::mem::size_of::<LoraEnt>();
+        if self.mix.len < need {
+            self.mix = Buf::new(self.m.dev.0, need.next_power_of_two()).expect("Metal: adapter table");
+        }
+        self.mix_any.clear();
+        self.mix_any.resize(slots, false);
+        let mut used: Vec<Arc<GpuAdapter>> = Vec::new();
+        // SAFETY: the table is ours and no pass reading it is in flight.
+        let tab = unsafe { std::slice::from_raw_parts_mut(self.mix.ptr as *mut LoraEnt, need / std::mem::size_of::<LoraEnt>()) };
+        tab.fill(LoraEnt::default());
+        for (t, set) in sets.iter().enumerate() {
+            for (j, (ad, scale)) in set.iter().filter(|(_, sc)| *sc != 0.0).enumerate() {
+                if !used.iter().any(|u| Arc::ptr_eq(u, ad)) {
+                    used.push(ad.clone());
+                }
+                for (li, row) in ad.at.iter().enumerate().take(layers) {
+                    for (ti, f) in row.iter().enumerate() {
+                        let Some(f) = f else { continue };
+                        let slot = li * 7 + ti;
+                        self.mix_any[slot] = true;
+                        tab[(slot * n + t) * per + j] = LoraEnt { a: ad.addr + f.a as u64, b: ad.addr + f.b as u64, rank: f.rank as u32, scale: *scale };
+                    }
+                }
             }
         }
+        used
     }
 
     /// Makes room for positions `0..need`, keeping the first `keep`.
@@ -1465,9 +1579,13 @@ impl MetalSeq {
         // faster products (matrix units in halves), like drafting's check passes.
         let exact = k <= 2 || self.redoing || self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
         self.exact_now = exact;
+        let used = self.fill_mix();
         objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, false);
+            for ad in &used {
+                e.resident(&ad.buf);
+            }
             // `pos` matters only for one token (its attention); several use `members`.
             self.encode(&e, reqs[0].pos, k, true, false);
             let t1 = Instant::now();
@@ -1484,6 +1602,8 @@ impl MetalSeq {
         let t3 = Instant::now();
         self.exact_now = false;
         self.members.clear();
+        self.mix_per = 0;
+        drop(used);
         let mut redo = Vec::new();
         for (t, r) in reqs.iter().enumerate() {
             // SAFETY: `out` is the requester's logits, alive while it waits.
