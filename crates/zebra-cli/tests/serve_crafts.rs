@@ -92,7 +92,12 @@ fn requests_pick_their_crafts() {
     assert_eq!(text(&ask(r#", "crafts": [{"id": "demo", "scale": 0}]"#).1), text(&bare));
     // Without the field: the bare model again, not the last request's craft.
     assert_eq!(text(&ask("").1), text(&bare));
-    assert_eq!(text(&ask(r#", "crafts": []"#).1), text(&bare));
+    // An empty list is the bare model too, so the last request's cache is kept.
+    // (Its words are not compared: a reply continued from the cache may differ from
+    // a fresh one at a near-tie on this random model, with or without crafts.)
+    let (code, again) = ask(r#", "crafts": []"#);
+    assert_eq!(code, 200);
+    assert!(cached(&again) > 0.0, "the same set must keep the cache");
 
     for (bad, why) in [(r#", "crafts": ["nope"]"#, "not loaded"), (r#", "crafts": "demo""#, "must be a list"), (r#", "crafts": ["demo", "demo"]"#, "twice"), (r#", "crafts": [{"scale": 1}]"#, "each craft")] {
         let (code, v) = ask(bad);
