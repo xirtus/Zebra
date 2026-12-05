@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The Metal kernels against the CPU reference, on a Mac with a Metal device (the
+//! hosted macOS runners have one). Elsewhere this file is empty.
+#![cfg(target_os = "macos")]
+
+use zebra::gguf::Gguf;
+use zebra::model::{Model, State};
+use zebra::quant::GgmlType;
+use zebra_metal::repack::{self, Kind};
+use zebra_metal::MetalModel;
+
+fn rng(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+/// `Err` text when this machine has no Metal device: the tests then pass with a note,
+/// unless ZEBRA_METAL_REQUIRED=1.
+fn no_device(e: &str) -> bool {
+    if e.contains("no Metal device") && std::env::var("ZEBRA_METAL_REQUIRED").as_deref() != Ok("1") {
+        eprintln!("skipped: {e}");
+        return true;
+    }
+    false
+}
+
+fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
+    let mut seed = 0x1234_5678_9abc_def1u64 ^ ((cols * 31 + rows * 7 + n) as u64);
+    let rb = ty.row_bytes(cols);
+    let mut src = vec![0u8; rows * rb];
+    src.iter_mut().for_each(|b| *b = rng(&mut seed) as u8);
+    for blk in src.chunks_exact_mut(ty.block_bytes()) {
+        let mut small = || zebra::f16::f32_to_f16((rng(&mut seed) % 1000) as f32 / 4000.0 + 0.01).to_le_bytes();
+        match ty {
+            GgmlType::Q4_K => {
+                let (d, m) = (small(), small());
+                blk[0..2].copy_from_slice(&d);
+                blk[2..4].copy_from_slice(&m);
+            }
+            GgmlType::Q6_K => blk[208..210].copy_from_slice(&small()),
+            GgmlType::F16 => blk.copy_from_slice(&small()),
+            GgmlType::F32 => blk.copy_from_slice(&((rng(&mut seed) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()),
+            _ => unreachable!(),
+        }
+    }
+    let x: Vec<f32> = (0..n * cols).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+    let gate: Vec<f32> = (0..n * cols).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+    let got = match zebra_metal::probe_mat(ty, cols, rows, &src, &x, gated.then_some(&gate[..])) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let kind = Kind::of(ty);
+    let ob = kind.row_bytes(cols);
+    let mut packed = vec![0u8; rows * ob];
+    repack::repack(ty, cols, rows, &src, &mut packed, 1);
+    for t in 0..n {
+        // With a gate the kernel reads silu(x) * gate.
+        let xin: Vec<f32> = (0..cols)
+            .map(|c| {
+                let v = x[t * cols + c];
+                if gated { v / (1.0 + (-v).exp()) * gate[t * cols + c] } else { v }
+            })
+            .collect();
+        for r in 0..rows {
+            let row = &packed[r * ob..(r + 1) * ob];
+            let want = repack::dot(kind, row, &xin);
+            let g = got[t * rows + r];
+            let scale = want.abs().max(1.0);
+            assert!((g - want).abs() <= 2e-3 * scale, "{ty:?} {rows}x{cols} n={n} gated={gated}: token {t} row {r}: got {g}, want {want}");
+        }
+    }
+}
+
+#[test]
+fn matrix_kernels_match_the_reference() {
+    for (ty, cols) in [(GgmlType::Q4_K, 512), (GgmlType::Q6_K, 768), (GgmlType::F32, 200), (GgmlType::F16, 96)] {
+        for rows in [1, 8, 13, 64] {
+            for n in [1, 2, 4, 7] {
+                mat_case(ty, cols, rows, n, false);
+            }
+        }
+        mat_case(ty, cols, 13, 1, true);
+        mat_case(ty, cols, 13, 5, true);
+    }
+}
+
+fn fixture(name: &str) -> Option<Vec<u8>> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../zebra/tests/fixtures").join(name);
+    match std::fs::read(&p) {
+        Ok(b) => Some(b),
+        Err(_) if std::env::var("ZEBRA_FIXTURES_REQUIRED").as_deref() == Ok("1") => panic!("{} missing: run scripts/make_fixtures.py", p.display()),
+        Err(_) => None,
+    }
+}
+
+fn diff(x: &[f32], y: &[f32]) -> f32 {
+    x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max)
+}
+
+/// The whole model on the GPU gives the CPU's logits (float reference mode), token by
+/// token, in batches, in the every-token check pass, and after a roll back and a
+/// save/restore of the prompt's start.
+#[test]
+fn model_matches_the_cpu() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    zebra::cpu::set_exact(true);
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    eprintln!("device: {} · {} KiB of weights", gm.device(), gm.weight_bytes() >> 10);
+    let pool = zebra::host::Threads::new(2);
+    let v = m.cfg.vocab;
+    let toks = [1u32, 300, 301, 7, 42, 299, 3, 260, 5, 17, 290];
+    let mut cpu = State::new(&m, 32);
+    let mut rows = Vec::new();
+    for &t in &toks {
+        rows.extend_from_slice(m.forward(&pool, &mut cpu, t));
+    }
+    let peak = rows.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+    let tol = 5e-3 * peak;
+
+    // Token by token.
+    let mut a = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    for (i, &t) in toks.iter().enumerate() {
+        let l = m.forward(&pool, &mut a, t);
+        let d = diff(l, &rows[i * v..(i + 1) * v]);
+        assert!(d < tol, "token {i}: GPU differs from CPU by {d} (tolerance {tol})");
+    }
+
+    // A batch, then the check pass over the rest, then a roll back.
+    let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    let l = m.prefill(&pool, &mut b, &toks[..6]).to_vec();
+    assert!(diff(&l, &rows[5 * v..6 * v]) < tol, "batch: differs by {}", diff(&l, &rows[5 * v..6 * v]));
+    let all = m.verify(&pool, &mut b, &toks[6..]);
+    assert!(diff(&all, &rows[6 * v..]) < tol, "check pass: differs by {}", diff(&all, &rows[6 * v..]));
+    b.pos -= 2;
+    let again = m.verify(&pool, &mut b, &toks[9..]);
+    assert!(diff(&again, &rows[9 * v..]) < tol, "roll back: differs by {}", diff(&again, &rows[9 * v..]));
+
+    // Save the first four positions, put them into a fresh sequence, continue.
+    let saved = b.save(4);
+    let mut c = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    c.restore(&saved);
+    let l = m.prefill(&pool, &mut c, &toks[4..7]).to_vec();
+    assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore: differs by {}", diff(&l, &rows[6 * v..7 * v]));
+}

@@ -76,6 +76,11 @@ impl<'m, 'a> Session<'m, 'a> {
         Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64 }
     }
 
+    /// A session over a state made elsewhere (one that runs on a GPU, say).
+    pub fn with_state(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, state: State) -> Session<'m, 'a> {
+        Session { state, ..Session::new(model, tok, 0) }
+    }
+
     pub fn ctx(&self) -> usize {
         self.state.ctx
     }
@@ -142,7 +147,7 @@ impl<'m, 'a> Session<'m, 'a> {
         self.history.truncate(same);
         self.state.pos = same;
         let rest = &ids[same..];
-        let batch = Model::batch();
+        let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
         for (i, chunk) in rest.chunks(batch).enumerate() {
             if !alive() {

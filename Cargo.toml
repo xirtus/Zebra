@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zebra", "crates/zebra-cli"]
+members = ["crates/zebra", "crates/zebra-cli", "crates/zebra-metal"]
 
 [profile.release]
 debug = 1

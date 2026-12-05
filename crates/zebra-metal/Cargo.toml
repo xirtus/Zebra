@@ -1,0 +1,9 @@
+[package]
+name = "zebra-metal"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Zebra on the Mac's GPU: Metal compute kernels the engine owns, bound by hand (no dependencies)"
+
+[dependencies]
+zebra = { path = "../zebra", features = ["std"] }

@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Zebra's Metal compute kernels (Metal Shading Language). The engine compiles this
+// text when it starts; nothing here is a prebuilt binary.
+//
+// Weights stay quantised in memory and are read once per pass. Every block of a
+// K-quant row is `scale * q + bias` per sub-block, so a dot product with x is
+//     scale * sum(x * q) + bias * sum(x)
+// with q the raw 4- or 6-bit integers: no dequantised copy is ever written.
+//
+// Thread layout of the matrix kernels: a SIMD group (32 threads) walks ROWS rows
+// together, each thread owning 8 of every 256 columns; the activations are loaded
+// once per block and reused for all rows and (in the batched variants) for 4 tokens,
+// so a prompt reads each weight once per 4 tokens.
+#include <metal_stdlib>
+using namespace metal;
+
+#define ROWS 4 // rows per SIMD group
+#define SGS 2  // SIMD groups per thread group
+
+struct MatArgs {
+    uint cols;      // columns (the activation width)
+    uint rows;      // rows (the result width)
+    uint n_tok;     // tokens in this pass
+    uint acc;       // 1: y += W x, 0: y = W x
+    uint row_words; // 32-bit words per packed row (K-quants)
+    uint silu;      // 1: the input is silu(x) * x2 (the gated feed-forward)
+    uint pad0;
+    uint pad1;
+};
+
+// One thread's 8 activations for token `t`: columns `c0..c0+4` and `c1..c1+4`.
+inline void load8(const device float* x, const device float* x2, constant MatArgs& a, uint t, uint c0, uint c1, thread float4& lo, thread float4& hi) {
+    const device float* p = x + t * a.cols;
+    lo = float4(p[c0], p[c0 + 1], p[c0 + 2], p[c0 + 3]);
+    hi = float4(p[c1], p[c1 + 1], p[c1 + 2], p[c1 + 3]);
+    if (a.silu != 0) {
+        const device float* g = x2 + t * a.cols;
+        float4 ul = float4(g[c0], g[c0 + 1], g[c0 + 2], g[c0 + 3]);
+        float4 uh = float4(g[c1], g[c1 + 1], g[c1 + 2], g[c1 + 3]);
+        lo = lo / (1.0f + exp(-lo)) * ul;
+        hi = hi / (1.0f + exp(-hi)) * uh;
+    }
+}
+
+template <int NT>
+inline void store(device float* y, constant MatArgs& a, thread float* acc, uint row0, uint tok0, uint lid) {
+    for (uint r = 0; r < ROWS; r++) {
+        for (uint k = 0; k < NT; k++) {
+            float v = simd_sum(acc[r * NT + k]);
+            uint row = row0 + r, t = tok0 + k;
+            if (lid == 0 && row < a.rows && t < a.n_tok) {
+                uint at = t * a.rows + row;
+                y[at] = a.acc != 0 ? y[at] + v : v;
+            }
+        }
+    }
+}
+
+// Q4_K rows repacked as 37 words per 256 columns:
+//   word 0      d (half, low 16 bits), dmin (half, high 16 bits)
+//   words 1..4  per 64 columns: scale(lo 32), scale(hi 32), min(lo 32), min(hi 32), a byte each
+//   words 5..36 the 128 nibble bytes as ggml stores them (low nibbles = first 32
+//               columns of each 64, high nibbles = the next 32)
+template <int NT>
+inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint tok0 = tg.x * NT;
+    uint j = lid >> 3;
+    uint c0 = j * 64 + (lid & 7) * 4;
+    uint nb = a.cols / 256;
+    float acc[ROWS * NT];
+    for (uint i = 0; i < ROWS * NT; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint b = 0; b < nb; b++) {
+        float4 xl[NT];
+        float4 xh[NT];
+        float sl[NT];
+        float sh[NT];
+        for (uint k = 0; k < NT; k++) {
+            uint t = min(tok0 + k, a.n_tok - 1);
+            load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 32, xl[k], xh[k]);
+            sl[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w;
+            sh[k] = xh[k].x + xh[k].y + xh[k].z + xh[k].w;
+        }
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device uint* blk = w + row * a.row_words + b * 37;
+            uint h = blk[0];
+            float d = float(as_type<half>(ushort(h & 0xffffu)));
+            float dmin = float(as_type<half>(ushort(h >> 16)));
+            uint sc = blk[1 + j];
+            float s_lo = d * float(sc & 0xffu);
+            float s_hi = d * float((sc >> 8) & 0xffu);
+            float b_lo = -dmin * float((sc >> 16) & 0xffu);
+            float b_hi = -dmin * float(sc >> 24);
+            uint q = blk[5 + lid];
+            float4 ql = float4((uint4(q) >> uint4(0, 8, 16, 24)) & uint4(15));
+            float4 qh = float4((uint4(q) >> uint4(4, 12, 20, 28)) & uint4(15));
+            for (uint k = 0; k < NT; k++) {
+                acc[r * NT + k] += s_lo * dot(xl[k], ql) + s_hi * dot(xh[k], qh) + b_lo * sl[k] + b_hi * sh[k];
+            }
+        }
+    }
+    store<NT>(y, a, acc, row0, tok0, lid);
+}
+
+// Q6_K rows repacked as 53 words per 256 columns:
+//   word 0        d as a float
+//   words 1..4    16 signed byte scales, one per 16 columns
+//   words 5..36   the low 4 bits of every value, column i at nibble i
+//   words 37..52  the high 2 bits of every value, column i at bits 2*(i % 16) of word 37 + i / 16
+// A value is d * scale * (q - 32).
+template <int NT>
+inline void q6k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint tok0 = tg.x * NT;
+    uint c0 = lid * 8;
+    uint nb = a.cols / 256;
+    float acc[ROWS * NT];
+    for (uint i = 0; i < ROWS * NT; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint b = 0; b < nb; b++) {
+        float4 xl[NT];
+        float4 xh[NT];
+        float sx[NT];
+        for (uint k = 0; k < NT; k++) {
+            uint t = min(tok0 + k, a.n_tok - 1);
+            load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 4, xl[k], xh[k]);
+            sx[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w + xh[k].x + xh[k].y + xh[k].z + xh[k].w;
+        }
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device uint* blk = w + row * a.row_words + b * 53;
+            float d = as_type<float>(blk[0]);
+            uint sw = blk[1 + (lid >> 3)];
+            int sci = int((sw >> (((lid >> 1) & 3) * 8)) & 0xffu);
+            sci = sci > 127 ? sci - 256 : sci;
+            float s = d * float(sci);
+            uint lo = blk[5 + lid];
+            uint hi = (blk[37 + (lid >> 1)] >> ((lid & 1) * 16)) & 0xffffu;
+            uint4 l0 = (uint4(lo) >> uint4(0, 4, 8, 12)) & uint4(15);
+            uint4 l1 = (uint4(lo) >> uint4(16, 20, 24, 28)) & uint4(15);
+            uint4 h0 = (uint4(hi) >> uint4(0, 2, 4, 6)) & uint4(3);
+            uint4 h1 = (uint4(hi) >> uint4(8, 10, 12, 14)) & uint4(3);
+            float4 q0 = float4(l0 | (h0 << uint4(4)));
+            float4 q1 = float4(l1 | (h1 << uint4(4)));
+            for (uint k = 0; k < NT; k++) {
+                acc[r * NT + k] += s * (dot(xl[k], q0) + dot(xh[k], q1) - 32.0f * sx[k]);
+            }
+        }
+    }
+    store<NT>(y, a, acc, row0, tok0, lid);
+}
+
+// Plain float and half rows, `cols` values each (any width).
+template <typename W, int NT>
+inline void dense_impl(const device W* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint tok0 = tg.x * NT;
+    float acc[ROWS * NT];
+    for (uint i = 0; i < ROWS * NT; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint c = lid * 4; c < a.cols; c += 128) {
+        // Columns past the end read column `cols - 1` with weight zero.
+        uint4 ci = min(uint4(c, c + 1, c + 2, c + 3), uint4(a.cols - 1));
+        float4 live = select(float4(0.0f), float4(1.0f), uint4(c, c + 1, c + 2, c + 3) < uint4(a.cols));
+        float4 xv[NT];
+        for (uint k = 0; k < NT; k++) {
+            uint t = min(tok0 + k, a.n_tok - 1);
+            const device float* p = x + t * a.cols;
+            xv[k] = float4(p[ci.x], p[ci.y], p[ci.z], p[ci.w]);
+            if (a.silu != 0) {
+                const device float* g = x2 + t * a.cols;
+                xv[k] = xv[k] / (1.0f + exp(-xv[k])) * float4(g[ci.x], g[ci.y], g[ci.z], g[ci.w]);
+            }
+            xv[k] *= live;
+        }
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device W* wr = w + row * a.cols;
+            float4 wv = float4(float(wr[ci.x]), float(wr[ci.y]), float(wr[ci.z]), float(wr[ci.w]));
+            for (uint k = 0; k < NT; k++) {
+                acc[r * NT + k] += dot(xv[k], wv);
+            }
+        }
+    }
+    store<NT>(y, a, acc, row0, tok0, lid);
+}
+
+#define MAT_KERNEL(NAME, WT, CALL)                                                                                   \
+    kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {           \
+        CALL(w, x, x2, y, a, tg, sg, lid);                                                                           \
+    }
+
+MAT_KERNEL(mat_q4k_1, uint, q4k_impl<1>)
+MAT_KERNEL(mat_q4k_4, uint, q4k_impl<4>)
+MAT_KERNEL(mat_q6k_1, uint, q6k_impl<1>)
+MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
+
+#define DENSE_KERNEL(NAME, WT, NT)                                                                                   \
+    kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {           \
+        dense_impl<WT, NT>(w, x, x2, y, a, tg, sg, lid);                                                             \
+    }
+
+DENSE_KERNEL(mat_f32_1, float, 1)
+DENSE_KERNEL(mat_f32_4, float, 4)
+DENSE_KERNEL(mat_f16_1, half, 1)
+DENSE_KERNEL(mat_f16_4, half, 4)
+
+struct NormArgs {
+    uint n;    // width
+    float eps;
+    uint pad0;
+    uint pad1;
+};
+
+// y = x * w / sqrt(mean(x^2) + eps), one SIMD group per token.
+kernel void rmsnorm(const device float* x [[buffer(0)]], const device float* w [[buffer(1)]],
+                    device float* y [[buffer(2)]], constant NormArgs& a [[buffer(3)]],
+                    uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_simdgroup]]) {
+    const device float* xp = x + tg.x * a.n;
+    device float* yp = y + tg.x * a.n;
+    float ss = 0.0f;
+    for (uint i = lid; i < a.n; i += 32) {
+        ss += xp[i] * xp[i];
+    }
+    ss = simd_sum(ss);
+    float inv = 1.0f / sqrt(ss / float(a.n) + a.eps);
+    for (uint i = lid; i < a.n; i += 32) {
+        yp[i] = xp[i] * inv * w[i];
+    }
+}
+
+struct RopeArgs {
+    uint heads;    // query heads
+    uint kv_heads;
+    uint hd;       // head width
+    uint rot;      // rotated dimensions per head
+    uint neox;     // 1: halves (i, i + rot/2), 0: adjacent pairs
+    uint pos0;     // position of token 0
+    uint kvd;      // kv_heads * hd
+    uint pad0;
+};
+
+// Rotates the queries in place, and writes the rotated keys and the values as halves
+// into the cache at their positions. `tab` holds (cos, sin) per token and frequency,
+// computed on the CPU in double precision.
+kernel void rope_store(device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
+                       const device float* v [[buffer(2)]], device half* kc [[buffer(3)]],
+                       device half* vc [[buffer(4)]], const device float* tab [[buffer(5)]],
+                       constant RopeArgs& a [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {
+    uint half_hd = a.hd / 2;
+    uint qd = a.heads * a.hd;
+    if (gid.x >= a.heads * half_hd) {
+        return;
+    }
+    uint t = gid.y;
+    uint head = gid.x / half_hd;
+    uint p = gid.x % half_hd;
+    uint ia = 2 * p, ib = 2 * p + 1;
+    float c = 1.0f, s = 0.0f;
+    if (p < a.rot / 2) {
+        c = tab[(t * half_hd + p) * 2];
+        s = tab[(t * half_hd + p) * 2 + 1];
+        if (a.neox != 0) {
+            ia = p;
+            ib = p + a.rot / 2;
+        }
+    }
+    device float* qh = q + t * qd + head * a.hd;
+    float x0 = qh[ia], x1 = qh[ib];
+    qh[ia] = x0 * c - x1 * s;
+    qh[ib] = x0 * s + x1 * c;
+    if (head < a.kv_heads) {
+        const device float* kh = k + t * a.kvd + head * a.hd;
+        const device float* vh = v + t * a.kvd + head * a.hd;
+        uint at = (a.pos0 + t) * a.kvd + head * a.hd;
+        float k0 = kh[ia], k1 = kh[ib];
+        kc[at + ia] = half(k0 * c - k1 * s);
+        kc[at + ib] = half(k0 * s + k1 * c);
+        vc[at + 2 * p] = half(vh[2 * p]);
+        vc[at + 2 * p + 1] = half(vh[2 * p + 1]);
+    }
+}
+
+struct AttArgs {
+    uint heads;
+    uint group;  // query heads per key head
+    uint hd;
+    uint kvd;
+    uint pos0;
+    uint ctx;    // scores row length
+    float scale;
+    uint pad0;
+};
+
+#define ATT_THREADS 256
+
+// One thread group per (head, token): scores over every key so far, softmax, and the
+// weighted sum of the values. `sc` is scratch, `[token][head][ctx]`.
+kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                   const device half* vc [[buffer(2)]], device float* sc [[buffer(3)]],
+                   device float* out [[buffer(4)]], constant AttArgs& a [[buffer(5)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                   uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]],
+                   uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float red_max[ATT_THREADS];
+    threadgroup float red_sum[ATT_THREADS];
+    uint h = tg.x, t = tg.y;
+    uint n = a.pos0 + t + 1;
+    uint qd = a.heads * a.hd;
+    const device float* qh = q + t * qd + h * a.hd;
+    uint ko = (h / a.group) * a.hd;
+    device float* s = sc + (t * a.heads + h) * a.ctx;
+
+    float mx = -3.0e38f;
+    for (uint j = tix; j < n; j += ATT_THREADS) {
+        const device half* kj = kc + j * a.kvd + ko;
+        float d = 0.0f;
+        for (uint i = 0; i < a.hd; i += 4) {
+            d += dot(float4(qh[i], qh[i + 1], qh[i + 2], qh[i + 3]), float4(float(kj[i]), float(kj[i + 1]), float(kj[i + 2]), float(kj[i + 3])));
+        }
+        d *= a.scale;
+        s[j] = d;
+        mx = max(mx, d);
+    }
+    mx = simd_max(mx);
+    if (lid == 0) {
+        red_max[sgi] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red_max[0];
+    for (uint i = 1; i < nsg; i++) {
+        mx = max(mx, red_max[i]);
+    }
+
+    float sum = 0.0f;
+    for (uint j = tix; j < n; j += ATT_THREADS) {
+        float e = exp(s[j] - mx);
+        s[j] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lid == 0) {
+        red_sum[sgi] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    sum = 0.0f;
+    for (uint i = 0; i < nsg; i++) {
+        sum += red_sum[i];
+    }
+    float inv = 1.0f / sum;
+
+    for (uint e = tix; e < a.hd; e += ATT_THREADS) {
+        const device half* vp = vc + ko + e;
+        float o = 0.0f;
+        for (uint j = 0; j < n; j++) {
+            o += s[j] * float(vp[j * a.kvd]);
+        }
+        out[t * qd + h * a.hd + e] = o * inv;
+    }
+}
