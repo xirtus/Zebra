@@ -102,18 +102,18 @@ tokens each, two rounds; total tokens per second over all chats):
 
 | Chats at once | Zebra | MLX |
 |---|---|---|
-| 1 | 54–58 | 58–61 |
-| 2 | 95–97 | 108–112 |
-| 3 | 99–100 | 143–148 |
-| 4 | 121–123 | 180–188 |
+| 1 | 60 | 50–51 |
+| 2 | 103–106 | 113 |
+| 3 | 108–118 | 153–155 |
+| 4 | 137–150 | 188–189 |
 
-MLX batches more tokens per read of the weights and stays ahead from two chats
-on. With one or two chats at once, and with `--exact`, every Zebra reply is
+One chat through the server is as fast as `zebra run`. MLX batches more tokens
+per read of the weights and stays ahead from two chats on. With one or two chats at once, and with `--exact`, every Zebra reply is
 word for word what the request gets alone. With three or four chats Zebra uses
 faster products, and a reply can then differ from the solo one where the two
-best next words score almost the same (a near-tie under 0.05 is redone the
-exact way, but a closer one later in the text can still go the other way); in
-these runs all replies were the same as alone.
+best next words score almost the same (the faster products came within 0.001
+of the exact scores, and a near-tie under 0.01 is redone the exact way, so this
+is rare, not impossible); in these runs all replies were the same as alone.
 
 With the same weights, Zebra's 200-token summary is the same text as MLX's,
 character for character. Plain generation is level with MLX to 4% behind;
