@@ -454,23 +454,19 @@ struct AttArgs {
 
 // One thread group per (head, token): scores over every key so far, softmax, and the
 // weighted sum of the values. `sc` is scratch, `[token][head][ctx]`.
-kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
-                   const device half* vc [[buffer(2)]], device float* sc [[buffer(3)]],
-                   device float* out [[buffer(4)]], constant AttArgs& a [[buffer(5)]],
-                   uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
-                   uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]],
-                   uint nsg [[simdgroups_per_threadgroup]]) {
-    threadgroup float red_max[ATT_THREADS];
-    threadgroup float red_sum[ATT_THREADS];
+// The body of `attend`, with the scores `s` in thread group or device memory.
+template <typename S>
+inline void attend_impl(const device float* q, const device half* kc, const device half* vc, S s,
+                        device float* out, constant AttArgs& a, uint3 tg, uint tix, uint sgi, uint lid, uint nsg,
+                        threadgroup float* red_max, threadgroup float* red_sum, threadgroup float* qs,
+                        threadgroup float4* part) {
     uint h = tg.x, t = tg.y;
     uint n = a.pos0 + t + 1;
     uint qd = a.heads * a.hd;
     const device float* qh = q + t * qd + h * a.hd;
     uint ko = (h / a.group) * a.hd;
-    device float* s = sc + (t * a.heads + h) * a.ctx;
 
     // The query in thread group memory (heads up to 256 wide), read by every key.
-    threadgroup float qs[256];
     bool fast = a.hd <= 256 && a.hd % 4 == 0 && ATT_THREADS % (a.hd / 4) == 0;
     if (fast) {
         for (uint i = tix; i < a.hd; i += ATT_THREADS) {
@@ -526,7 +522,6 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
     if (fast) {
         // Every thread sums four dimensions over one slice of the keys (slice k takes
         // keys k, k + slices, ...); the slices are added in thread group memory.
-        threadgroup float4 part[ATT_THREADS];
         uint groups = a.hd / 4, slices = ATT_THREADS / groups;
         uint g = tix % groups, k = tix / groups;
         const device half* vp = vc + ko + g * 4;
@@ -551,6 +546,28 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
             o += s[j] * float(vp[j * a.kvd]);
         }
         out[t * qd + h * a.hd + e] = o * inv;
+    }
+}
+
+// Prompts up to ATT_TG_KEYS keys keep the scores in thread group memory.
+#define ATT_TG_KEYS 4096
+
+kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                   const device half* vc [[buffer(2)]], device float* sc [[buffer(3)]],
+                   device float* out [[buffer(4)]], constant AttArgs& a [[buffer(5)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                   uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]],
+                   uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float red_max[ATT_THREADS / 32];
+    threadgroup float red_sum[ATT_THREADS / 32];
+    threadgroup float qs[256];
+    threadgroup float4 part[ATT_THREADS];
+    threadgroup float st[ATT_TG_KEYS];
+    uint n = a.pos0 + tg.y + 1;
+    if (n <= ATT_TG_KEYS) {
+        attend_impl(q, kc, vc, (threadgroup float*)st, out, a, tg, tix, sgi, lid, nsg, red_max, red_sum, qs, part);
+    } else {
+        attend_impl(q, kc, vc, sc + (tg.y * a.heads + tg.x) * a.ctx, out, a, tg, tix, sgi, lid, nsg, red_max, red_sum, qs, part);
     }
 }
 
