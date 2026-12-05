@@ -202,7 +202,17 @@ fn model_matches_the_cpu() {
 /// in a batch, in the check pass and through the tiled prompt kernels.
 #[test]
 fn biases_and_head_norms_match_the_cpu() {
-    let Some(bytes) = fixture("tiny-qwen.gguf") else { return };
+    other_model_matches_the_cpu("tiny-qwen.gguf");
+}
+
+/// Mixture-of-experts layers (with biases and head norms too) on the GPU.
+#[test]
+fn experts_match_the_cpu() {
+    other_model_matches_the_cpu("tiny-moe.gguf");
+}
+
+fn other_model_matches_the_cpu(name: &str) {
+    let Some(bytes) = fixture(name) else { return };
     zebra::cpu::set_exact(true);
     let g = Gguf::parse(&bytes).unwrap();
     let m = Model::load(&g).unwrap();
@@ -225,14 +235,14 @@ fn biases_and_head_norms_match_the_cpu() {
     let mut a = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
     for (i, &t) in toks.iter().enumerate() {
         let d = diff(m.forward(&pool, &mut a, t), &rows[i * v..(i + 1) * v]);
-        assert!(d < tol, "token {i}: GPU differs from CPU by {d} (tolerance {tol})");
+        assert!(d < tol, "{name} token {i}: GPU differs from CPU by {d} (tolerance {tol})");
     }
 
     let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
     let l = m.prefill(&pool, &mut b, &toks[..6]).to_vec();
-    assert!(diff(&l, &rows[5 * v..6 * v]) < tol, "batch: differs by {}", diff(&l, &rows[5 * v..6 * v]));
+    assert!(diff(&l, &rows[5 * v..6 * v]) < tol, "{name} batch: differs by {}", diff(&l, &rows[5 * v..6 * v]));
     let all = m.verify(&pool, &mut b, &toks[6..]);
-    assert!(diff(&all, &rows[6 * v..]) < tol, "check pass: differs by {}", diff(&all, &rows[6 * v..]));
+    assert!(diff(&all, &rows[6 * v..]) < tol, "{name} check pass: differs by {}", diff(&all, &rows[6 * v..]));
 
     let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();
     let mut cpu = State::new(&m, 64);
@@ -243,7 +253,7 @@ fn biases_and_head_norms_match_the_cpu() {
     let mut d = State::with_accel(&m, 64, Box::new(gm.seq_sized(64, 8).unwrap()));
     let got = m.prefill(&pool, &mut d, &long).to_vec();
     let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
-    assert!(diff(&got, &want) < 5e-3 * peak, "long prompt: differs by {}", diff(&got, &want));
+    assert!(diff(&got, &want) < 5e-3 * peak, "{name} long prompt: differs by {}", diff(&got, &want));
 }
 
 /// Exact drafting: a check pass (every token's logits) gives bit for bit the logits

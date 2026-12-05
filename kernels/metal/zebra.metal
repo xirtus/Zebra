@@ -367,6 +367,112 @@ MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
 MAT_KERNEL(mat_a4_1, uint, a4_impl<1>)
 MAT_KERNEL(mat_a4_4, uint, a4_impl<4>)
 
+// Mixture of experts: one product per token and routed expert (`sel`, k a token) in
+// one dispatch, thread group (token, rows, slot). Each runs the one-token kernel on
+// its expert's rows, so every token is exactly what it would be alone. The input is
+// one row a token (gate and up) or, with `per_slot`, one a token and slot (down);
+// the output is [slot][token][rows].
+struct MoeArgs {
+    uint k;        // experts a token
+    uint stride;   // weight elements (words, halves or floats) an expert
+    uint per_slot; // the input holds one row per token and slot
+    uint pad0;
+};
+
+#define MOE_KERNEL(NAME, WT, CALL)                                                                                   \
+    kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], const device uint* sel [[buffer(5)]],                        \
+                     constant MoeArgs& m [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {           \
+        uint s = tg.z;                                                                                               \
+        const device WT* we = w + sel[tg.x * m.k + s] * m.stride;                                                    \
+        uint xo = m.per_slot != 0 ? s * a.n_tok * a.cols : 0;                                                        \
+        CALL(we, x + xo, x2 + xo, y + s * a.n_tok * a.rows, a, uint3(tg.x, tg.y, 0), sg, lid);                       \
+    }
+
+MOE_KERNEL(moe_q4k, uint, q4k_impl<1>)
+MOE_KERNEL(moe_q6k, uint, q6k_wide<1>)
+MOE_KERNEL(moe_a4, uint, a4_impl<1>)
+inline void dense_f32_1(const device float* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    dense_impl<float, 1>(w, x, x2, y, a, tg, sg, lid);
+}
+inline void dense_f16_1(const device half* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    dense_impl<half, 1>(w, x, x2, y, a, tg, sg, lid);
+}
+MOE_KERNEL(moe_f32, float, dense_f32_1)
+MOE_KERNEL(moe_f16, half, dense_f16_1)
+
+struct RouteArgs {
+    uint experts;
+    uint k;    // at most 8
+    uint norm; // 1: the k weights are divided by their sum
+    uint pad0;
+};
+
+// The router's choice for each token (one SIMD group a token): the k largest logits,
+// ties to the lower expert as on the CPU, each weighted by its softmax probability.
+kernel void moe_route(const device float* logits [[buffer(0)]], device uint* sel [[buffer(1)]],
+                      device float* wt [[buffer(2)]], constant RouteArgs& a [[buffer(3)]],
+                      uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_simdgroup]]) {
+    uint t = tg.x;
+    const device float* l = logits + t * a.experts;
+    float mx = -INFINITY;
+    for (uint e = lid; e < a.experts; e += 32) {
+        mx = max(mx, l[e]);
+    }
+    mx = simd_max(mx);
+    float sum = 0.0f;
+    for (uint e = lid; e < a.experts; e += 32) {
+        sum += exp(l[e] - mx);
+    }
+    sum = simd_sum(sum);
+    uint picked[8];
+    float p[8];
+    float total = 0.0f;
+    for (uint j = 0; j < a.k; j++) {
+        float bv = -INFINITY;
+        uint be = 0xffffffffu;
+        for (uint e = lid; e < a.experts; e += 32) {
+            bool taken = false;
+            for (uint i = 0; i < j; i++) {
+                taken = taken || picked[i] == e;
+            }
+            float v = l[e];
+            if (!taken && (v > bv || (v == bv && e < be))) {
+                bv = v;
+                be = e;
+            }
+        }
+        float m2 = simd_max(bv);
+        picked[j] = simd_min(bv == m2 ? be : 0xffffffffu);
+        p[j] = exp(m2 - mx) / sum;
+        total += p[j];
+    }
+    if (lid == 0) {
+        for (uint j = 0; j < a.k; j++) {
+            sel[t * a.k + j] = picked[j];
+            wt[t * a.k + j] = a.norm != 0 ? p[j] / total : p[j];
+        }
+    }
+}
+
+// x += the routed experts' outputs, weighted, added in the order they were picked.
+kernel void moe_sum(device float* x [[buffer(0)]], const device float* out [[buffer(1)]],
+                    const device float* wt [[buffer(2)]], constant uint4& a [[buffer(3)]],
+                    uint3 gid [[thread_position_in_grid]]) {
+    uint d = a.x, k = a.y, n = a.z;
+    uint i = gid.x, t = gid.y;
+    if (i >= d) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint s = 0; s < k; s++) {
+        acc += wt[t * k + s] * out[(s * n + t) * d + i];
+    }
+    x[t * d + i] += acc;
+}
+
 // Two tokens with exactly the one-token arithmetic (same lanes, same order): the
 // check passes of exact drafting, whose results must equal plain decoding's.
 inline void q4k_x2(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {

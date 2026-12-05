@@ -80,6 +80,22 @@ struct LayerW {
     /// Attention biases (q, k, v one after another), the q and k head norms, and
     /// the `qkv_prep` flags: only layers that have any (Qwen 2 and 3).
     prep: Option<(Buf, Buf, u32)>,
+    /// Mixture of experts: the router and the choice; `gate`, `up` and `down` then
+    /// hold every expert one after another (`rows` is one expert's).
+    moe: Option<MoeW>,
+}
+
+struct MoeW {
+    router: Wt,
+    experts: usize,
+    used: usize,
+    norm: bool,
+}
+
+/// Weight elements one expert of `w` takes (words, halves or floats).
+fn expert_stride(w: &Wt) -> u32 {
+    let elem = if w.kind == Kind::F16 { 2 } else { 4 };
+    (w.kind.row_bytes(w.cols) * w.rows / elem) as u32
 }
 
 /// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
@@ -97,6 +113,10 @@ struct Pipes {
     rmsnorm: Obj,
     rope_store: Obj,
     qkv_prep: Obj,
+    /// Mixture of experts: routed products per kind, the router's choice, the sum.
+    moe: [Obj; 5],
+    moe_route: Obj,
+    moe_sum: Obj,
     silu_mul: Obj,
     to_half: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
@@ -225,6 +245,8 @@ pub struct MetalModel {
     /// The output matrix is the embedding table (Q6_K or A4), so the GPU can look
     /// up the next token's embedding itself (greedy chain).
     tied: bool,
+    /// Experts, experts a token and an expert's feed-forward width (zeros: none).
+    moe_shape: (usize, usize, usize),
 }
 
 #[repr(C)]
@@ -339,8 +361,8 @@ impl MetalModel {
     pub fn new(m: &Model<'_>) -> Result<Arc<MetalModel>, String> {
         let c = &m.cfg;
         for l in &m.layers {
-            if matches!(l.ffn, Ffn::Moe { .. }) {
-                return Err("mixture-of-experts layers are not on the GPU yet".into());
+            if matches!(l.ffn, Ffn::Moe { .. }) && !(1..=8).contains(&c.experts_used) {
+                return Err("more than 8 experts a token is not on the GPU yet".into());
             }
         }
         if c.head_dim % 4 != 0 {
@@ -373,8 +395,35 @@ impl MetalModel {
                     Ok(Wt { buf, kind, rows: w.rows, cols: w.cols })
                 };
                 let mut layers = Vec::with_capacity(m.layers.len());
+                // Every expert of one matrix in one buffer, one after another.
+                let stack = |ws: &[Mat<'_>]| -> Result<Wt, String> {
+                    let (ty, cols, rows) = (ws[0].ty, ws[0].cols, ws[0].rows);
+                    let kind = Kind::of(ty);
+                    if matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4) && cols % 256 != 0 {
+                        return Err("a K-quant or 4-bit matrix whose width is not a multiple of 256".into());
+                    }
+                    let one = kind.row_bytes(cols) * rows;
+                    let mut buf = Buf::new(dev.0, one * ws.len())?;
+                    for (i, w) in ws.iter().enumerate() {
+                        if w.ty != ty || w.cols != cols || w.rows != rows {
+                            return Err("experts of one layer differ in shape or type".into());
+                        }
+                        repack::repack(w.ty, cols, rows, w.data, &mut buf.bytes_mut()[i * one..(i + 1) * one], threads);
+                    }
+                    Ok(Wt { buf, kind, rows, cols })
+                };
+                let mut moe_bytes = 0;
+                let mut ffns = Vec::with_capacity(m.layers.len());
                 for l in &m.layers {
-                    let Ffn::Dense { gate, up: fup, down } = &l.ffn else { unreachable!() };
+                    if let Ffn::Moe { router, gate, up, down } = &l.ffn {
+                        let (g, u, dn) = (stack(gate)?, stack(up)?, stack(down)?);
+                        moe_bytes += g.buf.len + u.buf.len + dn.buf.len;
+                        ffns.push(Some((g, u, dn, router)));
+                    } else {
+                        ffns.push(None);
+                    }
+                }
+                for (l, moe) in m.layers.iter().zip(ffns) {
                     let (hd, qd, kvd) = (c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim);
                     let biased = l.bq.is_some() || l.bk.is_some() || l.bv.is_some();
                     let flags = biased as u32 | (l.q_norm.is_some() as u32) << 1 | (l.k_norm.is_some() as u32) << 2;
@@ -396,7 +445,15 @@ impl MetalModel {
                         }
                         Some((b, nw, flags))
                     };
-                    layers.push(LayerW { q: up(&l.wq)?, k: up(&l.wk)?, v: up(&l.wv)?, o: up(&l.wo)?, gate: up(gate)?, up: up(fup)?, down: up(down)?, prep });
+                    let (gate, fup, down, moe) = match (&l.ffn, moe) {
+                        (Ffn::Dense { gate, up: fup, down }, _) => (up(gate)?, up(fup)?, up(down)?, None),
+                        (Ffn::Moe { .. }, Some((g, u, dn, router))) => {
+                            let moe = MoeW { router: up(router)?, experts: c.experts, used: c.experts_used, norm: c.expert_norm };
+                            (g, u, dn, Some(moe))
+                        }
+                        (Ffn::Moe { .. }, None) => unreachable!(),
+                    };
+                    layers.push(LayerW { q: up(&l.wq)?, k: up(&l.wk)?, v: up(&l.wv)?, o: up(&l.wo)?, gate, up: fup, down, prep, moe });
                 }
                 let output = up(&m.output)?;
                 let d = c.dim;
@@ -438,7 +495,8 @@ impl MetalModel {
                     rot: c.rope_dim,
                     neox: c.rope == RopeKind::Neox,
                     name,
-                    weight_bytes,
+                    weight_bytes: weight_bytes + moe_bytes,
+                    moe_shape: if c.experts > 0 { (c.experts, c.experts_used, c.expert_ff) } else { (0, 0, 0) },
                 }))
             }
         })
@@ -545,6 +603,9 @@ impl Pipes {
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             qkv_prep: pipe("qkv_prep")?,
+            moe: [pipe("moe_q4k")?, pipe("moe_q6k")?, pipe("moe_a4")?, pipe("moe_f32")?, pipe("moe_f16")?],
+            moe_route: pipe("moe_route")?,
+            moe_sum: pipe("moe_sum")?,
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
@@ -605,6 +666,14 @@ pub struct MetalSeq {
     att: Buf,
     hb: Buf,
     hb2: Buf,
+    /// Mixture of experts: router logits, the choice (expert, weight) per token and
+    /// slot, and the experts' gate, up and down outputs ([slot][token][width]).
+    rl: Buf,
+    sel: Buf,
+    wt: Buf,
+    mh: Buf,
+    mh2: Buf,
+    mo: Buf,
     /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
     xh: Buf,
     scores: Buf,
@@ -892,6 +961,12 @@ impl MetalSeq {
             att: f(batch * qd)?,
             hb: f(batch * m.ff)?,
             hb2: f(batch * m.ff)?,
+            rl: f(batch * m.moe_shape.0)?,
+            sel: f(batch * m.moe_shape.1)?,
+            wt: f(batch * m.moe_shape.1)?,
+            mh: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
+            mh2: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
+            mo: f(batch * m.moe_shape.1 * d)?,
             xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
@@ -1023,6 +1098,43 @@ impl MetalSeq {
 
     /// `y0 = w0 x` and `y1 = w1 x` for one token: one dispatch when both are K-quants
     /// of one kind (fewer, fuller dispatches while generating), else two.
+    /// A mixture-of-experts feed-forward for `n` tokens of `xb`, added to `x`.
+    fn experts(&self, e: &Enc<'_>, l: &LayerW, mo: &MoeW, n: usize) {
+        let m = &self.m;
+        e.class(5);
+        self.mat(e, &mo.router, &self.xb, 0, None, &self.rl, n, false);
+        e.pipeline(&m.pipes.moe_route);
+        e.buf(0, &self.rl, 0);
+        e.buf(1, &self.sel, 0);
+        e.buf(2, &self.wt, 0);
+        e.args(3, &[mo.experts as u32, mo.used as u32, mo.norm as u32, 0]);
+        e.dispatch((n, 1, 1), (32, 1, 1));
+        self.routed(e, &l.gate, &self.xb, None, &self.mh, n, mo.used);
+        self.routed(e, &l.up, &self.xb, None, &self.mh2, n, mo.used);
+        e.class(6);
+        self.routed(e, &l.down, &self.mh, Some(&self.mh2), &self.mo, n, mo.used);
+        e.pipeline(&m.pipes.moe_sum);
+        e.buf(0, &self.x, 0);
+        e.buf(1, &self.mo, 0);
+        e.buf(2, &self.wt, 0);
+        e.args(3, &[m.dim as u32, mo.used as u32, n as u32, 0]);
+        e.dispatch((m.dim.div_ceil(256), n, 1), (256, 1, 1));
+    }
+
+    /// Each token's `k` routed experts of `w` in one dispatch. With `up` the input is
+    /// silu(x) * up, one row a token and slot; without, `x` is one row a token.
+    fn routed(&self, e: &Enc<'_>, w: &Wt, x: &Buf, up: Option<&Buf>, y: &Buf, n: usize, k: usize) {
+        e.pipeline(&self.m.pipes.moe[kind_index(w.kind)]);
+        e.buf(0, &w.buf, 0);
+        e.buf(1, x, 0);
+        e.buf(2, up.unwrap_or(x), 0);
+        e.buf(3, y, 0);
+        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: up.is_some() as u32, pad: [0; 2] });
+        e.buf(5, &self.sel, 0);
+        e.args(6, &[k as u32, expert_stride(w), up.is_some() as u32, 0]);
+        e.dispatch((n, w.rows.div_ceil(MV_ROWS), k), (32, MV_SGS, 1));
+    }
+
     fn mat_pair(&self, e: &Enc<'_>, w0: &Wt, w1: &Wt, x: &Buf, y0: &Buf, y1: &Buf, n: usize) {
         let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
         if n != 1 || !same {
@@ -1095,7 +1207,7 @@ impl MetalSeq {
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
@@ -1547,6 +1659,10 @@ impl MetalSeq {
             self.mat(e, &l.o, &self.att, 0, None, &self.x, n, true);
             e.class(0);
             self.norm(e, &self.x, 0, 2 * li + 1, &self.xb, n);
+            if let Some(mo) = &l.moe {
+                self.experts(e, l, mo, n);
+                continue;
+            }
             e.class(5);
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             e.class(6);

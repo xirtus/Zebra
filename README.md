@@ -59,6 +59,8 @@ What "better" means here, today:
   no compatibility layer in between.
 
 On a Mac Zebra runs on the GPU (Metal) by default; `--cpu` keeps it on the CPU.
+Llama, Mistral, Qwen 2/3 and mixture-of-experts models (Mixtral, Qwen3-MoE) all run
+there; Q4_K, Q6_K and MLX 4-bit weights stay packed, other types are held as 16-bit.
 Measured on an M5 against Apple's MLX with the same weights (below): reading
 prompts is level, plain generation is level to a few percent behind, and with
 speculative decoding on text that repeats Zebra is well ahead.
