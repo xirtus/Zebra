@@ -90,6 +90,8 @@ struct Pipes {
     rmsnorm: Obj,
     rope_store: Obj,
     silu_mul: Obj,
+    /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
+    pair: [Obj; 2],
     attend: Obj,
 }
 
@@ -354,6 +356,7 @@ impl Pipes {
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             silu_mul: pipe("silu_mul")?,
+            pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?],
             attend: pipe("attend")?,
         })
     }
@@ -599,6 +602,28 @@ impl MetalSeq {
         self.cap = cap;
     }
 
+    /// `y0 = w0 x` and `y1 = w1 x` for one token: one dispatch when both are K-quants
+    /// of one kind (fewer, fuller dispatches while generating), else two.
+    fn mat_pair(&self, e: &Enc<'_>, w0: &Wt, w1: &Wt, x: &Buf, y0: &Buf, y1: &Buf, n: usize) {
+        let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k);
+        if n != 1 || !same {
+            self.mat(e, w0, x, 0, None, y0, n, false);
+            self.mat(e, w1, x, 0, None, y1, n, false);
+            return;
+        }
+        let args = |w: &Wt| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
+        e.pipeline(&self.m.pipes.pair[kind_index(w0.kind)]);
+        e.buf(0, &w0.buf, 0);
+        e.buf(1, x, 0);
+        e.buf(2, x, 0);
+        e.buf(3, y0, 0);
+        e.args(4, &args(w0));
+        e.buf(5, &w1.buf, 0);
+        e.buf(6, y1, 0);
+        e.args(7, &args(w1));
+        e.dispatch((1, w0.rows.div_ceil(8) + w1.rows.div_ceil(8), 1), (32, 2, 1));
+    }
+
     fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
         let m = &self.m;
         e.pipeline(&m.pipes.rmsnorm);
@@ -617,8 +642,7 @@ impl MetalSeq {
             e.class(0);
             self.norm(e, &self.x, 0, 2 * li, &self.xb, n);
             e.class(1);
-            self.mat(e, &l.q, &self.xb, 0, None, &self.q, n, false);
-            self.mat(e, &l.k, &self.xb, 0, None, &self.kt, n, false);
+            self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
             self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
 
             e.class(2);
@@ -647,8 +671,7 @@ impl MetalSeq {
             e.class(0);
             self.norm(e, &self.x, 0, 2 * li + 1, &self.xb, n);
             e.class(5);
-            self.mat(e, &l.gate, &self.xb, 0, None, &self.hb, n, false);
-            self.mat(e, &l.up, &self.xb, 0, None, &self.hb2, n, false);
+            self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             e.class(6);
             if self.tiled(&l.down, n) {
                 // The tiled kernels would redo silu for every tile of rows: do it once.

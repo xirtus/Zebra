@@ -212,6 +212,26 @@ MAT_KERNEL(mat_q4k_4, uint, q4k_impl<4>)
 MAT_KERNEL(mat_q6k_1, uint, q6k_impl<1>)
 MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
 
+// Two products of the same input in one dispatch (gate and up, query and key):
+// thread groups 0..split-1 do w0 -> y0, the rest w1 -> y1 with rows1 rows. One token.
+#define PAIR_KERNEL(NAME, WT, CALL)                                                                                  \
+    kernel void NAME(const device WT* w0 [[buffer(0)]], const device float* x [[buffer(1)]],                         \
+                     const device float* x2 [[buffer(2)]], device float* y0 [[buffer(3)]],                           \
+                     constant MatArgs& a [[buffer(4)]], const device WT* w1 [[buffer(5)]],                           \
+                     device float* y1 [[buffer(6)]], constant MatArgs& a1 [[buffer(7)]],                             \
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],          \
+                     uint lid [[thread_index_in_simdgroup]]) {                                                       \
+        uint split = (a.rows + ROWS * SGS - 1) / (ROWS * SGS);                                                       \
+        if (tg.y < split) {                                                                                          \
+            CALL(w0, x, x2, y0, a, tg, sg, lid);                                                                     \
+        } else {                                                                                                     \
+            CALL(w1, x, x2, y1, a1, uint3(tg.x, tg.y - split, tg.z), sg, lid);                                       \
+        }                                                                                                            \
+    }
+
+PAIR_KERNEL(pair_q4k_1, uint, q4k_impl<1>)
+PAIR_KERNEL(pair_q6k_1, uint, q6k_impl<1>)
+
 #define DENSE_KERNEL(NAME, WT, NT)                                                                                   \
     kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
                      const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
