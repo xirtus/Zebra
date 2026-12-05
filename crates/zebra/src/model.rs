@@ -308,6 +308,14 @@ pub trait Accel: Send {
     /// While greedy chaining is on: whether the next token's pass may be started
     /// ahead (`false` when the caller may check guesses next instead).
     fn chain_next(&mut self, _on: bool) {}
+    /// Runs the passes that follow with `set` of adapters (empty: the bare model):
+    /// after every corrected matrix's product the device adds
+    /// `adapter.scale * mount.scale * B (A x)`, as the CPU passes do. The keys and
+    /// values the device holds came from the set before; the caller starts the
+    /// sequence again. A device without a side path refuses a set that is not empty.
+    fn mount(&mut self, set: &[Mount]) -> core::result::Result<(), &'static str> {
+        if set.is_empty() { Ok(()) } else { Err("this device takes no adapters (start with --cpu)") }
+    }
 }
 
 /// Everything one sequence's decoding needs between tokens.
@@ -412,10 +420,11 @@ impl State {
     /// on. Keys and values computed under another set are another model's: the
     /// caller starts the sequence again (`reset`) when the set changes, as
     /// [`crate::session::Session::mount`] does. A sequence that runs on a device
-    /// takes no adapters yet.
+    /// hands the set to it; `Err` (the set before stays) when the device cannot
+    /// run it.
     pub fn mount(&mut self, set: Vec<Mount>) -> core::result::Result<(), &'static str> {
-        if self.accel.is_some() && !set.is_empty() {
-            return Err("adapters run on the CPU only for now (start with --cpu)");
+        if let Some(a) = self.accel.as_mut() {
+            a.mount(&set)?;
         }
         self.lora = set;
         Ok(())

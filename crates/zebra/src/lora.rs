@@ -12,8 +12,9 @@
 //! [`Adapter::from_mlx`] reads what mlx-lm's LoRA training writes
 //! (`adapters.safetensors` and `adapter_config.json`).
 //!
-//! CPU passes only for now: a [`crate::model::State`] that runs on a device
-//! refuses adapters.
+//! A [`crate::model::State`] that runs on a device hands its adapters to the
+//! device ([`crate::model::Accel::mount`]), which computes the same side path next
+//! to its own products.
 
 use crate::json::Json;
 use crate::model::{Ffn, Model};
@@ -39,6 +40,11 @@ pub enum Target {
 
 const TARGETS: usize = 7;
 
+impl Target {
+    /// Every target, in the order of their numbers.
+    pub const ALL: [Target; TARGETS] = [Target::Q, Target::K, Target::V, Target::O, Target::Gate, Target::Up, Target::Down];
+}
+
 /// One matrix's correction.
 pub struct Delta {
     pub rank: usize,
@@ -57,6 +63,16 @@ impl Delta {
     pub fn new(rank: usize, cols: usize, rows: usize, a: Vec<f32>, b: Vec<f32>) -> Delta {
         assert!(a.len() == rank * cols && b.len() == rows * rank, "LoRA factor sizes");
         Delta { rank, cols, rows, a, b }
+    }
+
+    /// `A`: `rank` rows of `cols`.
+    pub fn a(&self) -> &[f32] {
+        &self.a
+    }
+
+    /// `B`: `rows` rows of `rank`.
+    pub fn b(&self) -> &[f32] {
+        &self.b
     }
 
     /// `out += scale * B (A x)`; `z` is scratch.
@@ -90,6 +106,11 @@ impl Adapter {
 
     pub fn get(&self, layer: usize, target: Target) -> Option<&Delta> {
         self.layers.get(layer).and_then(|l| l[target as usize].as_ref())
+    }
+
+    /// Layers the adapter was made for.
+    pub fn layers(&self) -> usize {
+        self.layers.len()
     }
 
     /// Matrices corrected.

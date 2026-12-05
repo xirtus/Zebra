@@ -456,9 +456,6 @@ fn serve_cmd(path: &str, o: Opts) {
     // on the CPU they would only take turns, so there it stays one.
     let parallel = if gpu.is_some() { o.parallel } else { 1 };
     let crafts = load_crafts(m, &o.crafts);
-    if !crafts.is_empty() && gpu.is_some() {
-        eprintln!("[zebra] crafts run on the CPU only for now: requests that name one are refused on the GPU (start with --cpu)");
-    }
     #[cfg(target_os = "macos")]
     if let Some(g) = &gpu {
         g.set_parallel(parallel);
