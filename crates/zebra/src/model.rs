@@ -12,6 +12,7 @@ use crate::{Error, Result};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 #[derive(Clone, Debug)]
@@ -82,6 +83,14 @@ impl Config {
             "llama" => RopeKind::Normal,
             "qwen2" | "qwen3" | "qwen3moe" => RopeKind::Neox,
             other => return Err(Error::Key(format!("general.architecture = {other} (not supported yet)"))),
+        };
+        // Files Zebra imported from other layouts say how they pair rotated
+        // dimensions (GGUF llama files are permuted for adjacent pairs; the
+        // original checkpoints rotate halves).
+        let rope = match g.get("zebra.rope.pairs").and_then(|v| v.as_str()) {
+            Some("halves") => RopeKind::Neox,
+            Some("adjacent") => RopeKind::Normal,
+            _ => rope,
         };
         let p = |s: &str| format!("{arch}.{s}");
         let dim = key_u(g, &p("embedding_length"))?;
@@ -230,11 +239,18 @@ impl<'a> Model<'a> {
     /// these pages so the weights are in memory once. The token embedding is left
     /// out even when the output layer shares it, since lookups read its rows.
     pub fn packed_file_views(&self) -> Vec<&'a [u8]> {
+        self.file_views(false)
+    }
+
+    /// The file bytes of every dense matrix (`all`), or of the packed ones only: what
+    /// a host can drop once the weights live elsewhere (packed, or on a GPU). Never
+    /// the token embedding.
+    pub fn file_views(&self, all: bool) -> Vec<&'a [u8]> {
         let mut v = Vec::new();
         let mut take = |m: &Mat<'a>| {
             let e = self.embed.data.as_ptr_range();
             let d = m.data.as_ptr_range();
-            if m.pack.is_some() && (d.end <= e.start || d.start >= e.end) {
+            if (all || m.pack.is_some()) && (d.end <= e.start || d.start >= e.end) {
                 v.push(m.data);
             }
         };
@@ -269,6 +285,23 @@ impl<'a> Model<'a> {
     }
 }
 
+/// A device that runs the model's passes in place of the CPU code: a GPU back end
+/// (Metal on a Mac, Satin on SexOS). It owns the keys and values of its sequence
+/// and hands out and takes back a prompt's start in the form [`Saved`] keeps.
+pub trait Accel: Send {
+    /// Runs the tokens whose embeddings are `x` (`dim` floats each) at positions
+    /// `pos..`. `all` gets every token's logits (`tokens * vocab`), `last` the last
+    /// token's; with neither the output layer is skipped.
+    fn run(&mut self, pos: usize, x: &[f32], all: Option<&mut [f32]>, last: Option<&mut [f32]>);
+    /// Most tokens one `run` takes.
+    fn batch(&self) -> usize;
+    /// Appends the keys and the values of positions `0..n` to `k` and `v`, layer by
+    /// layer (`n * kv_dim` halves a layer).
+    fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>);
+    /// Puts back the first `n` positions of what `kv_save` took for `saved_n`.
+    fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]);
+}
+
 /// Everything one sequence's decoding needs between tokens.
 pub struct State {
     pub ctx: usize,
@@ -294,11 +327,32 @@ pub struct State {
     pub logits: Vec<f32>,
     /// How often each `[layer][expert]` was picked: the tiering planner's input.
     pub expert_hits: Vec<u32>,
+    /// Set by [`State::with_accel`]: the device that runs this sequence.
+    accel: Option<Box<dyn Accel>>,
 }
 
 impl State {
     pub fn new(m: &Model<'_>, ctx: usize) -> State {
+        State::build(m, ctx, None)
+    }
+
+    /// A state whose passes run on `accel`, which also holds its keys and values.
+    pub fn with_accel(m: &Model<'_>, ctx: usize, accel: Box<dyn Accel>) -> State {
+        State::build(m, ctx, Some(accel))
+    }
+
+    pub fn accelerated(&self) -> bool {
+        self.accel.is_some()
+    }
+
+    /// Prompt tokens read per pass.
+    pub fn batch(&self) -> usize {
+        self.accel.as_ref().map_or_else(Model::batch, |a| a.batch())
+    }
+
+    fn build(m: &Model<'_>, ctx: usize, accel: Option<Box<dyn Accel>>) -> State {
         let c = &m.cfg;
+        let own = if accel.is_some() { 0 } else { ctx };
         let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let ff = c.ff.max(c.expert_ff);
         State {
@@ -318,10 +372,11 @@ impl State {
             a_dim: Act::new(c.dim),
             a_q: Act::new(qd),
             a_ff: Act::new(ff),
-            kc: vec![0; c.layers * ctx * kvd],
-            vc: vec![0; c.layers * ctx * kvd],
+            kc: vec![0; c.layers * own * kvd],
+            vc: vec![0; c.layers * own * kvd],
             logits: vec![0.0; c.vocab],
             expert_hits: vec![0; c.layers * c.experts],
+            accel,
         }
     }
 
@@ -333,12 +388,18 @@ impl State {
     pub fn save(&self, n: usize) -> Saved {
         let n = n.min(self.pos).min(self.ctx);
         let per = self.k.len();
-        let layers = self.kc.len() / (self.ctx * per).max(1);
+        if let Some(a) = &self.accel {
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            a.kv_save(n, &mut k, &mut v);
+            return Saved { n, per, k, v };
+        }
+        let (kc, vc) = (&self.kc[..], &self.vc[..]);
+        let layers = kc.len() / (self.ctx * per).max(1);
         let (mut k, mut v) = (Vec::with_capacity(layers * n * per), Vec::with_capacity(layers * n * per));
         for l in 0..layers {
             let base = l * self.ctx * per;
-            k.extend_from_slice(&self.kc[base..base + n * per]);
-            v.extend_from_slice(&self.vc[base..base + n * per]);
+            k.extend_from_slice(&kc[base..base + n * per]);
+            v.extend_from_slice(&vc[base..base + n * per]);
         }
         Saved { n, per, k, v }
     }
@@ -352,10 +413,17 @@ impl State {
             self.pos = 0;
             return;
         }
+        let ctx = self.ctx;
+        if let Some(a) = &mut self.accel {
+            a.kv_restore(saved.n, n, &saved.k, &saved.v);
+            self.pos = n;
+            return;
+        }
+        let (kc, vc) = (&mut self.kc[..], &mut self.vc[..]);
         for (l, (k, v)) in saved.k.chunks(saved.n * per).zip(saved.v.chunks(saved.n * per)).enumerate() {
-            let base = l * self.ctx * per;
-            self.kc[base..base + n * per].copy_from_slice(&k[..n * per]);
-            self.vc[base..base + n * per].copy_from_slice(&v[..n * per]);
+            let base = l * ctx * per;
+            kc[base..base + n * per].copy_from_slice(&k[..n * per]);
+            vc[base..base + n * per].copy_from_slice(&v[..n * per]);
         }
         self.pos = n;
     }
@@ -440,6 +508,12 @@ impl Model<'_> {
     pub fn forward<'s>(&self, pool: &dyn Pool, s: &'s mut State, token: u32) -> &'s [f32] {
         let c = &self.cfg;
         assert!(s.pos < s.ctx, "context full");
+        if let Some(a) = s.accel.as_mut() {
+            self.embed.row_f32(token as usize, &mut s.x);
+            a.run(s.pos, &s.x, None, Some(&mut s.logits));
+            s.pos += 1;
+            return &s.logits;
+        }
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
         let group = c.heads / c.kv_heads;
         let pos = s.pos;
@@ -523,7 +597,7 @@ impl Model<'_> {
         if tokens.is_empty() {
             return &s.logits;
         }
-        let batch = Self::batch();
+        let batch = s.batch();
         let last = (tokens.len() - 1) / batch;
         for (i, chunk) in tokens.chunks(batch).enumerate() {
             self.prefill_chunk(pool, s, chunk, None, i == last);
@@ -542,7 +616,7 @@ impl Model<'_> {
     /// guess nobody reads (all but the last), it skips the output layer, which on
     /// small models is a large share of the weights.
     pub fn prefill_part(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) {
-        for chunk in tokens.chunks(Self::batch()) {
+        for chunk in tokens.chunks(s.batch()) {
             self.prefill_chunk(pool, s, chunk, None, false);
         }
     }
@@ -552,6 +626,14 @@ impl Model<'_> {
     /// check pass of speculative decoding. The caller rolls back by lowering `s.pos`.
     pub fn verify(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Vec<f32> {
         let mut all = vec![0f32; tokens.len() * self.cfg.vocab];
+        if s.accel.is_some() {
+            // The device takes `batch()` tokens a pass; a long draft goes in parts.
+            let (b, v) = (s.batch(), self.cfg.vocab);
+            for (toks, out) in tokens.chunks(b).zip(all.chunks_mut(b * v)) {
+                self.prefill_chunk(pool, s, toks, Some(out), true);
+            }
+            return all;
+        }
         self.prefill_chunk(pool, s, tokens, Some(&mut all), true);
         all
     }
@@ -559,6 +641,23 @@ impl Model<'_> {
     fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool) {
         let c = &self.cfg;
         let n = tokens.len();
+        if let Some(a) = s.accel.as_mut() {
+            assert!(s.pos + n <= s.ctx, "context full");
+            let d = c.dim;
+            let mut x = vec![0f32; n * d];
+            for (t, &tok) in tokens.iter().enumerate() {
+                self.embed.row_f32(tok as usize, &mut x[t * d..(t + 1) * d]);
+            }
+            match all {
+                Some(all) => {
+                    a.run(s.pos, &x, Some(&mut *all), None);
+                    s.logits.copy_from_slice(&all[(n - 1) * c.vocab..]);
+                }
+                None => a.run(s.pos, &x, None, if logits { Some(&mut s.logits) } else { None }),
+            }
+            s.pos += n;
+            return;
+        }
         if n == 1 {
             self.forward(pool, s, tokens[0]);
             if let Some(all) = all {
