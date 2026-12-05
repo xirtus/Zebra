@@ -34,6 +34,7 @@ pub mod json;
 pub mod logprob;
 pub mod lora;
 pub mod model;
+pub mod organ;
 pub mod ops;
 pub mod pack;
 pub mod quant;
