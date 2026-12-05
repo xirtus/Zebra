@@ -171,8 +171,13 @@ fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
         let t = Instant::now();
         match zebra_metal::MetalModel::new(m) {
             Ok(g) => {
+                // A throwaway pass now, so the first prompt does not pay the GPU's
+                // first use of the weights.
+                if let Err(e) = g.warm() {
+                    eprintln!("[zebra] GPU warm-up: {e}");
+                }
                 let freed = file.release(&m.file_views(true));
-                eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
+                eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded and warmed in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
                 return Some(g);
             }
             Err(e) => eprintln!("[zebra] GPU not used: {e}"),

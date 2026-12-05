@@ -347,6 +347,19 @@ impl MetalModel {
         MetalSeq::new(self.clone(), ctx, 1024)
     }
 
+    /// Runs two throwaway passes (64 tokens, then 1) so that the first real one does
+    /// not pay for the GPU's first use of the weights and pipelines (and its clock
+    /// ramp): on an M5 the first 128-token pass of a prompt took 380-400 ms against
+    /// 100-110 ms for the next ones.
+    pub fn warm(self: &Arc<Self>) -> Result<(), String> {
+        let mut s = MetalSeq::new(self.clone(), 128, 128)?;
+        let mut logits = vec![0f32; self.vocab];
+        let n = MPP_TOKENS.min(s.batch);
+        s.run(0, &vec![0f32; n * self.dim], None, Some(&mut logits));
+        s.run(n, &vec![0f32; self.dim], None, Some(&mut logits));
+        Ok(())
+    }
+
     /// Like `seq`, starting with room for `first` positions (it grows from there).
     pub fn seq_sized(self: &Arc<Self>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
         MetalSeq::new(self.clone(), ctx, first)
