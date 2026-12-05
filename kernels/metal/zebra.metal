@@ -368,6 +368,32 @@ MAT_KERNEL(mat_a4_4, uint, a4_impl<4>)
         }                                                                                                            \
     }
 
+// Three products of the same input in one dispatch (query, key and value): thread
+// groups split between them in order. One token.
+#define TRIPLE_KERNEL(NAME, WT, CALL)                                                                                \
+    kernel void NAME(const device WT* w0 [[buffer(0)]], const device float* x [[buffer(1)]],                         \
+                     const device float* x2 [[buffer(2)]], device float* y0 [[buffer(3)]],                           \
+                     constant MatArgs& a [[buffer(4)]], const device WT* w1 [[buffer(5)]],                           \
+                     device float* y1 [[buffer(6)]], constant MatArgs& a1 [[buffer(7)]],                             \
+                     const device WT* w2 [[buffer(8)]], device float* y2 [[buffer(9)]],                              \
+                     constant MatArgs& a2 [[buffer(10)]],                                                            \
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],          \
+                     uint lid [[thread_index_in_simdgroup]]) {                                                       \
+        uint s0 = (a.rows + ROWS * SGS - 1) / (ROWS * SGS);                                                          \
+        uint s1 = s0 + (a1.rows + ROWS * SGS - 1) / (ROWS * SGS);                                                    \
+        if (tg.y < s0) {                                                                                             \
+            CALL(w0, x, x2, y0, a, tg, sg, lid);                                                                     \
+        } else if (tg.y < s1) {                                                                                      \
+            CALL(w1, x, x2, y1, a1, uint3(tg.x, tg.y - s0, tg.z), sg, lid);                                          \
+        } else {                                                                                                     \
+            CALL(w2, x, x2, y2, a2, uint3(tg.x, tg.y - s1, tg.z), sg, lid);                                          \
+        }                                                                                                            \
+    }
+
+TRIPLE_KERNEL(triple_q4k_1, uint, q4k_impl<1>)
+TRIPLE_KERNEL(triple_q6k_1, uint, q6k_wide<1>)
+TRIPLE_KERNEL(triple_a4_1, uint, a4_impl<1>)
+
 PAIR_KERNEL(pair_q4k_1, uint, q4k_impl<1>)
 PAIR_KERNEL(pair_q6k_1, uint, q6k_wide<1>)
 PAIR_KERNEL(pair_a4_1, uint, a4_impl<1>)

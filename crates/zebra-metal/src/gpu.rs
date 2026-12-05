@@ -97,6 +97,8 @@ struct Pipes {
     to_half: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
     pair: [Obj; 3],
+    /// The same for three matrices (query, key, value).
+    triple: [Obj; 3],
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
@@ -433,6 +435,7 @@ impl Pipes {
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
+            triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
             attend: pipe("attend")?,
             attend_part: pipe("attend_part")?,
             attend_join: pipe("attend_join")?,
@@ -456,6 +459,8 @@ pub struct MetalSeq {
     gemm_min: usize,
     /// Whether one token's attention runs in chunks of keys (attend_part/join).
     split: bool,
+    /// Whether one token's query, key and value run in one dispatch when they can.
+    triple: bool,
     /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
     profile: Option<Box<Profile>>,
     x: Buf,
@@ -622,6 +627,7 @@ impl MetalSeq {
             batch,
             gemm_min: m.pipes.gemm_min(),
             split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
+            triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -718,6 +724,22 @@ impl MetalSeq {
         e.dispatch((1, w0.rows.div_ceil(8) + w1.rows.div_ceil(8), 1), (32, 2, 1));
     }
 
+    /// `y[i] = w[i] x` for one token through three block-format matrices of one kind
+    /// and width in one dispatch (query, key and value).
+    fn mat_triple(&self, e: &Enc<'_>, w: [&Wt; 3], x: &Buf, y: [&Buf; 3]) {
+        let args = |w: &Wt| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
+        e.pipeline(&self.m.pipes.triple[kind_index(w[0].kind)]);
+        e.buf(1, x, 0);
+        e.buf(2, x, 0);
+        for (i, (wi, yi)) in w.iter().zip(y).enumerate() {
+            let at = if i == 0 { 0 } else { 2 + 3 * i };
+            e.buf(at, &wi.buf, 0);
+            e.buf(if i == 0 { 3 } else { at + 1 }, yi, 0);
+            e.args(if i == 0 { 4 } else { at + 2 }, &args(wi));
+        }
+        e.dispatch((1, w.iter().map(|w| w.rows.div_ceil(8)).sum(), 1), (32, 2, 1));
+    }
+
     fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
         let m = &self.m;
         e.pipeline(&m.pipes.rmsnorm);
@@ -736,8 +758,13 @@ impl MetalSeq {
             e.class(0);
             self.norm(e, &self.x, 0, 2 * li, &self.xb, n);
             e.class(1);
-            self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
-            self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
+            let blocks = matches!(l.q.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+            if n == 1 && blocks && l.v.kind == l.q.kind && l.k.kind == l.q.kind && l.k.cols == l.q.cols && l.v.cols == l.q.cols && self.triple {
+                self.mat_triple(e, [&l.q, &l.k, &l.v], &self.xb, [&self.q, &self.kt, &self.vt]);
+            } else {
+                self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
+                self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
+            }
 
             e.class(2);
             e.pipeline(&m.pipes.rope_store);
