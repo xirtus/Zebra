@@ -29,6 +29,7 @@ pub mod f16;
 pub mod gguf;
 pub mod json;
 pub mod model;
+pub mod organ;
 pub mod ops;
 pub mod pack;
 pub mod quant;
