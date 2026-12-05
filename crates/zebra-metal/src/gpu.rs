@@ -98,6 +98,8 @@ struct Pipes {
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
     pair: [Obj; 2],
     attend: Obj,
+    /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
+    attend_tile: Option<[Obj; 2]>,
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
@@ -228,7 +230,8 @@ struct AttArgs {
     pos0: u32,
     ctx: u32,
     scale: f32,
-    pad: u32,
+    /// Tokens in the pass (attend_tile).
+    ntok: u32,
 }
 
 fn kind_index(k: Kind) -> usize {
@@ -422,6 +425,10 @@ impl Pipes {
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?],
             attend: pipe("attend")?,
+            attend_tile: match (std::env::var("ZEBRA_METAL_ATT_TILE").as_deref() != Ok("0"), pipe("attend_tile_64"), pipe("attend_tile_128")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
         })
     }
 }
@@ -736,8 +743,15 @@ impl MetalSeq {
             e.buf(2, &self.vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
-            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), pad: 0 });
-            e.dispatch((m.heads, n, 1), (256, 1, 1));
+            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 });
+            match &m.pipes.attend_tile {
+                // Prompt passes: query tiles of 32 on the matrix units.
+                Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
+                    e.pipeline(&p[(hd == 128) as usize]);
+                    e.dispatch((m.heads, n.div_ceil(32), 1), (32, 4, 1));
+                }
+                _ => e.dispatch((m.heads, n, 1), (256, 1, 1)),
+            }
 
             e.class(4);
             self.mat(e, &l.o, &self.att, 0, None, &self.x, n, true);

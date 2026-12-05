@@ -447,7 +447,7 @@ struct AttArgs {
     uint pos0;
     uint ctx;    // scores row length
     float scale;
-    uint pad0;
+    uint ntok;   // tokens in the pass (attend_tile)
 };
 
 #define ATT_THREADS 256
@@ -830,4 +830,122 @@ MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
 
 MPPW_KERNEL(mppw_q4k, gemm_load_q4k)
 MPPW_KERNEL(mppw_q6k, gemm_load_q6k)
+// ---------------------------------------------------------------------------------
+// Attention of a prompt pass on the matrix units, for heads 64 or 128 wide: a thread group
+// of four SIMD groups takes AQ queries of one head and walks the keys in blocks of AK
+// (flash attention): S = Q Kᵀ by matmul2d, the causal mask and a running softmax in
+// thread group memory, then O += P V by matmul2d with O rescaled as the maximum
+// grows. Queries and probabilities are halves, sums floats.
+// ---------------------------------------------------------------------------------
+#define AQ 32
+#define AK 64
+
+template <uint AHD>
+inline void attend_tile_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
+                             constant AttArgs& a, uint3 tg, uint tix, threadgroup half* Q, threadgroup float* S,
+                             threadgroup half* P, threadgroup float* mrow, threadgroup float* lrow, threadgroup float* arow) {
+    uint h = tg.x, t0 = tg.y * AQ;
+    uint qd = a.heads * AHD;
+    uint ko = (h / a.group) * AHD;
+    uint ntok = a.ntok;
+    for (uint i = tix; i < AQ * AHD; i += 128) {
+        uint r = i / AHD, e = i % AHD;
+        uint t = t0 + r;
+        Q[i] = t < ntok ? half(q[t * qd + h * AHD + e]) : half(0.0f);
+    }
+    if (tix < AQ) {
+        mrow[tix] = -3.0e38f;
+        lrow[tix] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto dqk = mpp::tensor_ops::matmul2d_descriptor(AQ, AK, AHD, false, true, false);
+    mpp::tensor_ops::matmul2d<dqk, execution_simdgroups<4>> opqk;
+    constexpr auto dpv = mpp::tensor_ops::matmul2d_descriptor(AQ, AHD, AK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<dpv, execution_simdgroups<4>> oppv;
+    auto tq = tensor<threadgroup half, extents<int32_t, AHD, AQ>, tensor_inline>(Q, extents<int32_t, AHD, AQ>());
+    auto ts = tensor<threadgroup float, extents<int32_t, AK, AQ>, tensor_inline>(S, extents<int32_t, AK, AQ>());
+    auto tp = tensor<threadgroup half, extents<int32_t, AK, AQ>, tensor_inline>(P, extents<int32_t, AK, AQ>());
+    using KT = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+    auto o = oppv.template get_destination_cooperative_tensor<decltype(tp), KT, float>();
+    for (uint16_t i = 0; i < o.get_capacity(); i++) {
+        o[i] = 0.0f;
+    }
+    uint t_last = min(t0 + AQ, ntok) - 1;
+    uint nk = a.pos0 + t_last + 1; // keys the last query of the tile sees
+    uint row = tix >> 2, quad = tix & 3;
+    uint limit = a.pos0 + t0 + row; // last key this row may see
+    for (uint j0 = 0; j0 < nk; j0 += AK) {
+        int32_t cnt = int32_t(min(uint(AK), nk - j0));
+        KT tk((device half*)(kc + j0 * a.kvd + ko), dextents<int32_t, 2>(AHD, cnt), array<int32_t, 2>{1, int32_t(a.kvd)});
+        auto sc = opqk.template get_destination_cooperative_tensor<decltype(tq), KT, float>();
+        opqk.run(tq, tk, sc);
+        sc.store(ts);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A quarter of a row a thread: mask, maximum, exponentials, sums.
+        float v[AK / 4];
+        float mx = -3.0e38f;
+        for (uint c = 0; c < AK / 4; c++) {
+            uint col = quad * (AK / 4) + c;
+            uint j = j0 + col;
+            float x = (j <= limit && int32_t(col) < cnt) ? S[row * AK + col] * a.scale : -3.0e38f;
+            v[c] = x;
+            mx = max(mx, x);
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 2));
+        float m_old = mrow[row];
+        float m_new = max(m_old, mx);
+        float sum = 0.0f;
+        for (uint c = 0; c < AK / 4; c++) {
+            float e = v[c] > -1.0e38f ? exp(v[c] - m_new) : 0.0f;
+            P[row * AK + quad * (AK / 4) + c] = half(e);
+            sum += e;
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (quad == 0) {
+            float al = exp(m_old - m_new);
+            arow[row] = al;
+            mrow[row] = m_new;
+            lrow[row] = lrow[row] * al + sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint16_t i = 0; i < o.get_capacity(); i++) {
+            if (o.is_valid_element(i)) {
+                o[i] *= arow[o.get_multidimensional_index(i)[1]];
+            }
+        }
+        KT tv((device half*)(vc + j0 * a.kvd + ko), dextents<int32_t, 2>(AHD, cnt), array<int32_t, 2>{1, int32_t(a.kvd)});
+        oppv.run(tp, tv, o);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < o.get_capacity(); i++) {
+        if (o.is_valid_element(i)) {
+            auto ix = o.get_multidimensional_index(i);
+            uint e = uint(ix[0]), r = uint(ix[1]);
+            uint t = t0 + r;
+            if (t < ntok) {
+                out[t * qd + h * AHD + e] = o[i] / lrow[r];
+            }
+        }
+    }
+}
+
+#define ATT_TILE_KERNEL(NAME, HD)                                                                                    \
+    kernel void NAME(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],                       \
+                     const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],                           \
+                     constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]]) {                                                     \
+        threadgroup half Q[AQ * HD];                                                                                 \
+        threadgroup float S[AQ * AK];                                                                                \
+        threadgroup half P[AQ * AK];                                                                                 \
+        threadgroup float mrow[AQ], lrow[AQ], arow[AQ];                                                              \
+        attend_tile_impl<HD>(q, kc, vc, out, a, tg, tix, Q, S, P, mrow, lrow, arow);                                 \
+    }
+
+ATT_TILE_KERNEL(attend_tile_64, 64)
+ATT_TILE_KERNEL(attend_tile_128, 128)
+
 #endif
