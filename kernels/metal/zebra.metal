@@ -833,7 +833,7 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-#define MPP_TOKS 64 // tokens per tile
+#define MPP_TOKS 128 // tokens per tile
 #define MN 32 // rows per tile
 #define MK 64 // columns per step
 
@@ -886,6 +886,9 @@ MPP_KERNEL(mpp_q6k, gemm_load_q6k, MPP_TOKS)
 MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
 
 // Long passes: the same product with the unpacking overlapped (eight SIMD groups).
+#define MPPW_WM 4 // SIMD groups along the tokens of a tile
+#define MPPW_WN 1 // ... and along its rows (MPPW_WM * MPPW_WN = 4)
+
 #define MPPW_KERNEL(NAME, LOAD)                                                                                      \
     kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
                      device float* y [[buffer(3)]],                                                                  \
@@ -901,16 +904,17 @@ MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
             LOAD<half, MN, true>(w, a, row0, 0, 0, tix - 128, B[0]);                                                 \
         }                                                                                                            \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                             \
-        constexpr uint QT = MPP_TOKS / 4;                                                                            \
+        constexpr uint QT = MPP_TOKS / MPPW_WM, QN = MN / MPPW_WN; /* a SIMD group's tokens, rows */                 \
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
-            QT, MN, MK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);        \
+            QT, QN, MK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);        \
         mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;                                                     \
-        using BTensor = tensor<threadgroup half, extents<int32_t, MK, MN>, tensor_inline>;                           \
+        using BTensor = tensor<threadgroup half, extents<int32_t, MK, QN>, tensor_inline>;                           \
         using ATensor = tensor<device half, extents<int32_t, MK, QT>, tensor_inline>;                                \
-        BTensor tb0(B[0], extents<int32_t, MK, MN>());                                                               \
-        BTensor tb1(B[1], extents<int32_t, MK, MN>());                                                               \
+        uint sm = (sg & 3) / MPPW_WN, sn = (sg & 3) % MPPW_WN;                                                       \
+        BTensor tb0(B[0] + sn * QN * MK, extents<int32_t, MK, QN>());                                                \
+        BTensor tb1(B[1] + sn * QN * MK, extents<int32_t, MK, QN>());                                                \
         auto c = op.get_destination_cooperative_tensor<ATensor, BTensor, float>();                                   \
-        uint t0 = tok0 + (sg & 3) * QT;                                                                              \
+        uint t0 = tok0 + sm * QT;                                                                                    \
         const device half* xt = x + t0 * a.cols;                                                                     \
         for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
             c[i] = 0.0f;                                                                                             \
@@ -932,7 +936,7 @@ MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
             for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                        \
                 if (c.is_valid_element(i)) {                                                                         \
                     auto ix = c.get_multidimensional_index(i);                                                       \
-                    uint row = row0 + uint(ix[0]), t = t0 + uint(ix[1]);                                             \
+                    uint row = row0 + sn * QN + uint(ix[0]), t = t0 + uint(ix[1]);                                   \
                     if (row < a.rows && t < a.n_tok) {                                                               \
                         uint o = t * a.rows + row;                                                                   \
                         y[o] = a.acc != 0 ? y[o] + c[i] : c[i];                                                      \
