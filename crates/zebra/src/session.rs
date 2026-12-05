@@ -5,6 +5,7 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
+use crate::lora::{self, Mount};
 use crate::model::{Model, Saved, State};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
@@ -83,6 +84,21 @@ impl<'m, 'a> Session<'m, 'a> {
 
     pub fn ctx(&self) -> usize {
         self.state.ctx
+    }
+
+    /// Runs the following requests with `set` of adapters (empty: the bare model).
+    /// A change of set forgets the cached conversation and the kept shared start:
+    /// their keys and values came from another set, which is another model.
+    pub fn mount(&mut self, set: Vec<Mount>) -> Result<(), &'static str> {
+        if lora::same(self.state.mounted(), &set) {
+            return Ok(());
+        }
+        self.state.mount(set)?;
+        self.state.reset();
+        self.history.clear();
+        self.last_prompt.clear();
+        self.kept = None;
+        Ok(())
     }
 
     /// Tokens of the kept shared start (0 when none).

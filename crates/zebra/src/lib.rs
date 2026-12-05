@@ -14,6 +14,7 @@
 //! - [`model`]: the llama family (Llama 2/3, Mistral, Mixtral, Qwen 2/3, Qwen3 MoE)
 //!   with a KV cache; MoE experts are separate views so a tiering layer can place
 //!   each one in VRAM, RAM or on NVMe.
+//! - [`lora`]: LoRA adapters kept apart from the weights, mounted per conversation.
 //! - [`tokenizer`], [`sampler`]: text in, text out.
 //!
 //! Threads come from the caller through [`ops::Pool`], so the same code runs on SexOS
@@ -28,6 +29,7 @@ pub mod cpu;
 pub mod f16;
 pub mod gguf;
 pub mod json;
+pub mod lora;
 pub mod model;
 pub mod ops;
 pub mod pack;

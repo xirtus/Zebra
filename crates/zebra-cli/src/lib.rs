@@ -27,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--craft ID=DIR]... [--crafts DIR] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -54,6 +54,9 @@ struct Opts {
     draft_exact: bool,
     /// zebra serve: requests that may run at the same time (one session each).
     parallel: usize,
+    /// LoRA adapters to load, as (id, folder): `--craft ID=DIR`, and every folder
+    /// in a `--crafts DIR` under its own name.
+    crafts: Vec<(String, std::path::PathBuf)>,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -75,7 +78,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, crafts: Vec::new() };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -92,6 +95,11 @@ fn opts(args: &[String]) -> Opts {
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--parallel" => o.parallel = v.parse::<usize>().unwrap_or_else(|_| usage()).clamp(1, 4),
+            "--craft" => match v.split_once('=') {
+                Some((id, dir)) if !id.is_empty() && !dir.is_empty() => o.crafts.push((id.into(), dir.into())),
+                _ => usage(),
+            },
+            "--crafts" => o.crafts.extend(craft_dirs(std::path::Path::new(&v))),
             "--no-pack" => {
                 o.pack = false;
                 i += 1;
@@ -236,6 +244,11 @@ fn run(path: &str, o: Opts) {
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
+    let mounts = load_crafts(&m, &o.crafts).into_iter().map(|adapter| zebra::lora::Mount { adapter, scale: 1.0 }).collect();
+    if let Err(e) = session.mount(mounts) {
+        eprintln!("zebra: {e}");
+        std::process::exit(1);
+    }
     let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
@@ -374,6 +387,50 @@ fn bench(o: Opts) {
     }
 }
 
+/// Where a craft folder keeps mlx-lm's adapter: in `adapters/` (a Soma craft) or
+/// at the top (a plain mlx-lm adapter folder).
+fn adapter_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    [dir.join("adapters").join("adapters.safetensors"), dir.join("adapters.safetensors")].into_iter().find(|p| p.is_file())
+}
+
+/// Every folder under `dir` that holds an adapter, named by the folder (without a
+/// `.craft` ending), in name order.
+fn craft_dirs(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        eprintln!("zebra: {}: cannot read the folder", dir.display());
+        std::process::exit(1);
+    };
+    let mut out: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| adapter_file(p).is_some())
+        .filter_map(|p| Some((p.file_name()?.to_str()?.trim_end_matches(".craft").to_string(), p)))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Reads the adapters for `m`; any that does not fit the model stops the program.
+fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<std::sync::Arc<zebra::lora::Adapter>> {
+    let mut out: Vec<std::sync::Arc<zebra::lora::Adapter>> = Vec::new();
+    for (id, dir) in crafts {
+        let die = |why: String| -> ! {
+            eprintln!("zebra: craft {id} ({}): {why}", dir.display());
+            std::process::exit(1);
+        };
+        if out.iter().any(|a| &a.id == id) {
+            die("the id is given twice".into());
+        }
+        let Some(file) = adapter_file(dir) else { die("no adapters.safetensors".into()) };
+        let weights = std::fs::read(&file).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+        let config = std::fs::read_to_string(file.with_file_name("adapter_config.json")).ok();
+        let a = zebra::lora::Adapter::from_mlx(id, &weights, config.as_deref(), m).unwrap_or_else(|e| die(e));
+        eprintln!("[zebra] craft {id}: {} matrices, scale {}, {} KiB", a.deltas(), a.scale, a.bytes() >> 10);
+        out.push(std::sync::Arc::new(a));
+    }
+    out
+}
+
 fn serve_cmd(path: &str, o: Opts) {
     // The server lives for the whole process, so the model is leaked to 'static.
     let file: &'static blob::Blob = Box::leak(Box::new(load(path)));
@@ -398,6 +455,10 @@ fn serve_cmd(path: &str, o: Opts) {
     // Several requests at once share each token's pass over the weights on the GPU;
     // on the CPU they would only take turns, so there it stays one.
     let parallel = if gpu.is_some() { o.parallel } else { 1 };
+    let crafts = load_crafts(m, &o.crafts);
+    if !crafts.is_empty() && gpu.is_some() {
+        eprintln!("[zebra] crafts run on the CPU only for now: requests that name one are refused on the GPU (start with --cpu)");
+    }
     #[cfg(target_os = "macos")]
     if let Some(g) = &gpu {
         g.set_parallel(parallel);
@@ -420,6 +481,7 @@ fn serve_cmd(path: &str, o: Opts) {
         ctx,
         timeout: std::time::Duration::from_secs(o.timeout),
         served: std::sync::atomic::AtomicUsize::new(0),
+        crafts,
     }));
     serve::serve(server, &o.host, o.port);
 }

@@ -249,6 +249,14 @@ and Zebra can serve those files directly.
   draft checks and shared steps on the GPU, so drafted replies equal `--draft 0`
   ones and side-by-side replies equal solo ones. On an M5 it is not faster than
   `--draft 0`; the default is.
+- `--craft ID=DIR` (repeatable) and `--crafts DIR` load LoRA adapters as mlx-lm
+  trains them (`adapters.safetensors` and `adapter_config.json`, at the top of the
+  folder or under `adapters/`, as in a Soma `.craft`). A request runs with the ones
+  it names: `"crafts": ["ID"]` or `[{"id": "ID", "scale": 0.5}]`; without the field
+  it runs the bare model, and an id the server does not hold is an error.
+  `/v1/models` lists the ids. Adapters are never written into the weights: the
+  model stays in memory once, and each request can use different ones. On the CPU
+  only for now (`--cpu` on a Mac); `zebra run` takes `--craft` too.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of
