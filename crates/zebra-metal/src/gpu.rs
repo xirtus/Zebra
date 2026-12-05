@@ -89,16 +89,21 @@ struct Pipes {
     mpp: Option<[Obj; 2]>,
     rmsnorm: Obj,
     rope_store: Obj,
+    silu_mul: Obj,
     attend: Obj,
 }
 
+/// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
+const MPP_ROWS: usize = 64;
+const MPP_TOKENS: usize = 32;
+
 impl Pipes {
-    /// The tiled prompt kernel for `kind` and the rows one of its thread groups owns
-    /// (every thread group covers 32 tokens with 128 threads).
-    fn tiled(&self, kind: Kind) -> (&Obj, usize) {
+    /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
+    /// groups (128 threads) owns.
+    fn tiled(&self, kind: Kind) -> (&Obj, usize, usize) {
         match &self.mpp {
-            Some(p) => (&p[kind_index(kind)], 64),
-            None => (&self.gemm[kind_index(kind)], 32),
+            Some(p) => (&p[kind_index(kind)], MPP_ROWS, MPP_TOKENS),
+            None => (&self.gemm[kind_index(kind)], 32, 32),
         }
     }
 }
@@ -348,6 +353,7 @@ impl Pipes {
             },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
+            silu_mul: pipe("silu_mul")?,
             attend: pipe("attend")?,
         })
     }
@@ -523,19 +529,24 @@ impl MetalSeq {
         })
     }
 
+    /// Whether `n` tokens through `w` take the tiled prompt kernels.
+    fn tiled(&self, w: &Wt, n: usize) -> bool {
+        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k)
+    }
+
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
         let m = &self.m;
         let many = n > 1;
         let nt = if many { 4 } else { 1 };
         // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
-        let tiled = n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k);
+        let tiled = self.tiled(w, n);
         let tile_rows = if tiled {
-            let (tile, rows) = m.pipes.tiled(w.kind);
+            let (tile, rows, toks) = m.pipes.tiled(w.kind);
             e.pipeline(tile);
-            rows
+            (rows, toks)
         } else {
             e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
-            0
+            (0, 0)
         };
         e.buf(0, &w.buf, 0);
         // With a gate the input is silu(gate) * x (the feed-forward's middle).
@@ -552,7 +563,7 @@ impl MetalSeq {
         e.buf(3, y, 0);
         e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
         if tiled {
-            e.dispatch((w.rows.div_ceil(tile_rows), n.div_ceil(32), 1), (32, 4, 1));
+            e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
         } else {
             e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
         }
@@ -632,7 +643,18 @@ impl MetalSeq {
             self.mat(e, &l.gate, &self.xb, 0, None, &self.hb, n, false);
             self.mat(e, &l.up, &self.xb, 0, None, &self.hb2, n, false);
             e.class(6);
-            self.mat(e, &l.down, &self.hb2, 0, Some(&self.hb), &self.x, n, true);
+            if self.tiled(&l.down, n) {
+                // The tiled kernels would redo silu for every tile of rows: do it once.
+                let len = (n * m.ff) as u32;
+                e.pipeline(&m.pipes.silu_mul);
+                e.buf(0, &self.hb, 0);
+                e.buf(1, &self.hb2, 0);
+                e.args(2, &len);
+                e.dispatch(((len as usize).div_ceil(256), 1, 1), (256, 1, 1));
+                self.mat(e, &l.down, &self.hb, 0, None, &self.x, n, true);
+            } else {
+                self.mat(e, &l.down, &self.hb2, 0, Some(&self.hb), &self.x, n, true);
+            }
         }
         let out_norm = 2 * m.layers.len();
         e.class(7);
@@ -746,12 +768,12 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             let nt = if many { 4 } else { 1 };
             let tiled = n >= 16 && matches!(kind, Kind::Q4k | Kind::Q6k);
             let tile_rows = if tiled {
-                let (tile, rows) = pipes.tiled(kind);
+                let (tile, rows, toks) = pipes.tiled(kind);
                 e.pipeline(tile);
-                rows
+                (rows, toks)
             } else {
                 e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
-                0
+                (0, 0)
             };
             e.buf(0, &w, 0);
             e.buf(1, &xb, 0);
@@ -759,7 +781,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             e.buf(3, &y, 0);
             e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
             if tiled {
-                e.dispatch((rows.div_ceil(tile_rows), n.div_ceil(32), 1), (32, 4, 1));
+                e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
             } else {
                 e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
             }

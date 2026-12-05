@@ -225,6 +225,16 @@ DENSE_KERNEL(mat_f32_4, float, 4)
 DENSE_KERNEL(mat_f16_1, half, 1)
 DENSE_KERNEL(mat_f16_4, half, 4)
 
+// x = silu(x) * g, element by element: the feed-forward's middle, computed once
+// before a tiled down projection instead of once per tile of rows.
+kernel void silu_mul(device float* x [[buffer(0)]], const device float* g [[buffer(1)]],
+                     constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) {
+        float v = x[i];
+        x[i] = v / (1.0f + exp(-v)) * g[i];
+    }
+}
+
 struct NormArgs {
     uint n;    // width
     float eps;
@@ -393,8 +403,8 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
 #define GK 64 // columns per step
 
 // Thread `tix` (0..127) writes 16 weights of rows `tix / 4`, `tix / 4 + 32`, ... below
-// NN: Q4_K. The tile `B` is [64 columns][NN rows] of T.
-template <typename T, uint NN>
+// NN: Q4_K. The tile `B` is [64 columns][NN rows] of T, or with NK [NN rows][64 columns].
+template <typename T, uint NN, bool NK = false>
 inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup T* B) {
     for (uint n = tix >> 2; n < NN; n += 32) {
         uint row = min(row0 + n, a.rows - 1);
@@ -412,8 +422,8 @@ inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, 
             uint q = blk[5 + j * 8 + wi];
             for (uint i = 0; i < 4; i++) {
                 uint k = wi * 4 + i;
-                B[k * NN + n] = T(s_lo * float((q >> (8 * i)) & 15u) + b_lo);
-                B[(k + 32) * NN + n] = T(s_hi * float((q >> (8 * i + 4)) & 15u) + b_hi);
+                B[NK ? n * 64 + k : k * NN + n] = T(s_lo * float((q >> (8 * i)) & 15u) + b_lo);
+                B[NK ? n * 64 + k + 32 : (k + 32) * NN + n] = T(s_hi * float((q >> (8 * i + 4)) & 15u) + b_hi);
             }
         }
     }
@@ -421,7 +431,7 @@ inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, 
 
 // The same for Q6_K: thread `tix` writes columns 16 * (tix % 4) .. + 16 of rows
 // `tix / 4`, `tix / 4 + 32`, ...
-template <typename T, uint NN>
+template <typename T, uint NN, bool NK = false>
 inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup T* B) {
     uint qd = tix & 3;
     uint sub = j * 4 + qd; // 16-column sub-block 0..15
@@ -438,7 +448,7 @@ inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, 
             for (uint i = 0; i < 8; i++) {
                 uint e = u * 8 + i;
                 uint q = ((lo >> (4 * i)) & 15u) | (((hi >> (2 * e)) & 3u) << 4);
-                B[(qd * 16 + e) * NN + n] = T(s * (float(q) - 32.0f));
+                B[NK ? n * 64 + qd * 16 + e : (qd * 16 + e) * NN + n] = T(s * (float(q) - 32.0f));
             }
         }
     }
@@ -519,7 +529,8 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 // ---------------------------------------------------------------------------------
 // The same product on the matrix units of Metal 4 (the M5's neural accelerators),
 // through MetalPerformancePrimitives' matmul2d: the weights are unpacked to halves
-// in thread group memory exactly as above, the activations rounded to halves, and
+// in thread group memory by the loaders above (row by row, the matmul reading them
+// transposed), the activations rounded to halves, and
 // the products summed in floats. Thread groups of four SIMD groups own an MM-token
 // by MN-row tile. Older systems compile without these kernels and keep `gemm_*`.
 // ---------------------------------------------------------------------------------
@@ -540,10 +551,10 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
         uint row0 = tg.x * MN;                                                                                       \
         uint tok0 = tg.y * MM;                                                                                       \
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
-            MM, MN, MK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);       \
+            MM, MN, MK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);       \
         mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;                                                 \
         auto ta = tensor<threadgroup half, extents<int32_t, MK, MM>, tensor_inline>(A, extents<int32_t, MK, MM>());  \
-        auto tb = tensor<threadgroup half, extents<int32_t, MN, MK>, tensor_inline>(B, extents<int32_t, MN, MK>());  \
+        auto tb = tensor<threadgroup half, extents<int32_t, MK, MN>, tensor_inline>(B, extents<int32_t, MK, MN>());  \
         auto c = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();                         \
         for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
             c[i] = 0.0f;                                                                                             \
@@ -562,7 +573,7 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
                     }                                                                                                \
                     *(threadgroup half4*)(A + am * MK + ak) = half4(v);                                              \
                 }                                                                                                    \
-                LOAD<half, MN>(w, a, row0, b, j, tix, B);                                                            \
+                LOAD<half, MN, true>(w, a, row0, b, j, tix, B);                                                            \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
                 op.run(ta, tb, c);                                                                                   \
             }                                                                                                        \
