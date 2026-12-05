@@ -102,13 +102,18 @@ tokens each, two rounds; total tokens per second over all chats):
 
 | Chats at once | Zebra | MLX |
 |---|---|---|
-| 1 | 59.2–59.5 | 51–56 |
-| 2 | 98–102 | 94–108 |
-| 3 | 80–90 | 138–142 |
-| 4 | 101–108 | 173–185 |
+| 1 | 54–58 | 58–61 |
+| 2 | 95–97 | 108–112 |
+| 3 | 99–100 | 143–148 |
+| 4 | 121–123 | 180–188 |
 
-Zebra gives each chat exactly the reply it gives alone; MLX batches more
-tokens per read of the weights and pulls ahead from three chats on.
+MLX batches more tokens per read of the weights and stays ahead from two chats
+on. With one or two chats at once, and with `--exact`, every Zebra reply is
+word for word what the request gets alone. With three or four chats Zebra uses
+faster products, and a reply can then differ from the solo one where the two
+best next words score almost the same (a near-tie under 0.05 is redone the
+exact way, but a closer one later in the text can still go the other way); in
+these runs all replies were the same as alone.
 
 With the same weights, Zebra's 200-token summary is the same text as MLX's,
 character for character. Plain generation is level with MLX to 4% behind;
@@ -232,16 +237,17 @@ and Zebra can serve those files directly.
   `0` turns it off). The API takes `"draft"` per request.
 - `--cpu` runs on the CPU on a Mac (the GPU is the default there).
 - `zebra serve --parallel N` (1 to 4) answers up to N requests at the same time.
-  On a Mac's GPU their tokens share each pass over the weights, and every reply is
-  word for word what the request gets alone; each slot holds about 142 MiB plus
+  On a Mac's GPU their tokens share each pass over the weights (see the table
+  above for how replies compare with solo ones); each slot holds about 142 MiB plus
   its key/value cache (up to 1.8 GiB at 16384 tokens of context for Llama 3.2
   3B). On the CPU, and with the default `--parallel 1`, requests take turns.
 - `zebra import MLX_FOLDER OUT.gguf` turns an MLX 4-bit Llama folder (for example
   one from `~/.cache/huggingface/hub/`) into a GGUF file Zebra runs with the
   weights unchanged.
-- `--draft-exact` (or `ZEBRA_DRAFT_EXACT=1`) makes the GPU's checking passes use
-  the same arithmetic as plain decoding, so the text is always the same as with
-  `--draft 0`. On an M5 it is not faster than `--draft 0`; the default is.
+- `--exact` (also `--draft-exact`, or `ZEBRA_DRAFT_EXACT=1`): exact arithmetic for
+  draft checks and shared steps on the GPU, so drafted replies equal `--draft 0`
+  ones and side-by-side replies equal solo ones. On an M5 it is not faster than
+  `--draft 0`; the default is.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of
