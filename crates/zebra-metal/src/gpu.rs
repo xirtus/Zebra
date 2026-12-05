@@ -84,9 +84,23 @@ struct Pipes {
     mat: [[Obj; 2]; 4],
     /// Tiled prompt kernels for Q4_K and Q6_K.
     gemm: [Obj; 2],
+    /// The same on Metal 4's matrix units (MetalPerformancePrimitives), where the
+    /// system compiles them; ZEBRA_METAL_MPP=0 turns them off.
+    mpp: Option<[Obj; 2]>,
     rmsnorm: Obj,
     rope_store: Obj,
     attend: Obj,
+}
+
+impl Pipes {
+    /// The tiled prompt kernel for `kind` and the rows one of its thread groups owns
+    /// (every thread group covers 32 tokens with 128 threads).
+    fn tiled(&self, kind: Kind) -> (&Obj, usize) {
+        match &self.mpp {
+            Some(p) => (&p[kind_index(kind)], 64),
+            None => (&self.gemm[kind_index(kind)], 32),
+        }
+    }
 }
 
 /// Selectors used on every pass, looked up once.
@@ -328,6 +342,10 @@ impl Pipes {
                 [pipe("mat_f16_1")?, pipe("mat_f16_4")?],
             ],
             gemm: [pipe("gemm_q4k")?, pipe("gemm_q6k")?],
+            mpp: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k"), pipe("mpp_q6k")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             attend: pipe("attend")?,
@@ -511,11 +529,14 @@ impl MetalSeq {
         let nt = if many { 4 } else { 1 };
         // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
         let tiled = n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k);
-        if tiled {
-            e.pipeline(&m.pipes.gemm[kind_index(w.kind)]);
+        let tile_rows = if tiled {
+            let (tile, rows) = m.pipes.tiled(w.kind);
+            e.pipeline(tile);
+            rows
         } else {
             e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
-        }
+            0
+        };
         e.buf(0, &w.buf, 0);
         // With a gate the input is silu(gate) * x (the feed-forward's middle).
         match gate {
@@ -531,7 +552,7 @@ impl MetalSeq {
         e.buf(3, y, 0);
         e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
         if tiled {
-            e.dispatch((w.rows.div_ceil(32), n.div_ceil(32), 1), (32, 4, 1));
+            e.dispatch((w.rows.div_ceil(tile_rows), n.div_ceil(32), 1), (32, 4, 1));
         } else {
             e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
         }
@@ -724,18 +745,21 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
             let tiled = n >= 16 && matches!(kind, Kind::Q4k | Kind::Q6k);
-            if tiled {
-                e.pipeline(&pipes.gemm[kind_index(kind)]);
+            let tile_rows = if tiled {
+                let (tile, rows) = pipes.tiled(kind);
+                e.pipeline(tile);
+                rows
             } else {
                 e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
-            }
+                0
+            };
             e.buf(0, &w, 0);
             e.buf(1, &xb, 0);
             e.buf(2, &gb, 0);
             e.buf(3, &y, 0);
             e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
             if tiled {
-                e.dispatch((rows.div_ceil(32), n.div_ceil(32), 1), (32, 4, 1));
+                e.dispatch((rows.div_ceil(tile_rows), n.div_ceil(32), 1), (32, 4, 1));
             } else {
                 e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
             }

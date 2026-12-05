@@ -56,6 +56,12 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
     let ob = kind.row_bytes(cols);
     let mut packed = vec![0u8; rows * ob];
     repack::repack(ty, cols, rows, &src, &mut packed, 1);
+    // Prompts of 16 tokens and more of the K-quants go through the tiled kernels, which
+    // on Metal 4 multiply halves (weights and activations each rounded to 11 bits) and
+    // add in floats: their bound is a share of sum |w x|, not of the result, which can
+    // be small after cancellation.
+    let halves = n >= 16 && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K);
+    let mut deq = vec![0f32; cols];
     for t in 0..n {
         // With a gate the kernel reads silu(x) * gate.
         let xin: Vec<f32> = (0..cols)
@@ -68,8 +74,13 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
             let row = &packed[r * ob..(r + 1) * ob];
             let want = repack::dot(kind, row, &xin);
             let g = got[t * rows + r];
-            let scale = want.abs().max(1.0);
-            assert!((g - want).abs() <= 2e-3 * scale, "{ty:?} {rows}x{cols} n={n} gated={gated}: token {t} row {r}: got {g}, want {want}");
+            let mut tol = 2e-3 * want.abs().max(1.0);
+            if halves {
+                zebra::quant::dequant_row(ty, &src[r * rb..(r + 1) * rb], &mut deq);
+                let mag: f32 = deq.iter().zip(&xin).map(|(w, x)| (w * x).abs()).sum();
+                tol = tol.max(1.5e-3 * mag);
+            }
+            assert!((g - want).abs() <= tol, "{ty:?} {rows}x{cols} n={n} gated={gated}: token {t} row {r}: got {g}, want {want}");
         }
     }
 }

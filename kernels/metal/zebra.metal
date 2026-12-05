@@ -392,48 +392,54 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
 #define GN 32 // rows per tile
 #define GK 64 // columns per step
 
-// Thread `tix` (0..127) writes 16 weights of row `tix / 4`: Q4_K.
-inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup float* B) {
-    uint n = tix >> 2;
-    uint row = min(row0 + n, a.rows - 1);
-    const device uint* blk = w + row * a.row_words + b * 37;
-    uint h = blk[0];
-    float d = float(as_type<half>(ushort(h & 0xffffu)));
-    float dmin = float(as_type<half>(ushort(h >> 16)));
-    uint sc = blk[1 + j];
-    float s_lo = d * float(sc & 0xffu);
-    float s_hi = d * float((sc >> 8) & 0xffu);
-    float b_lo = -dmin * float((sc >> 16) & 0xffu);
-    float b_hi = -dmin * float(sc >> 24);
-    for (uint u = 0; u < 2; u++) {
-        uint wi = (tix & 3) * 2 + u; // word 0..7 of this group's 32 bytes
-        uint q = blk[5 + j * 8 + wi];
-        for (uint i = 0; i < 4; i++) {
-            uint k = wi * 4 + i;
-            B[k * GN + n] = s_lo * float((q >> (8 * i)) & 15u) + b_lo;
-            B[(k + 32) * GN + n] = s_hi * float((q >> (8 * i + 4)) & 15u) + b_hi;
+// Thread `tix` (0..127) writes 16 weights of rows `tix / 4`, `tix / 4 + 32`, ... below
+// NN: Q4_K. The tile `B` is [64 columns][NN rows] of T.
+template <typename T, uint NN>
+inline void gemm_load_q4k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup T* B) {
+    for (uint n = tix >> 2; n < NN; n += 32) {
+        uint row = min(row0 + n, a.rows - 1);
+        const device uint* blk = w + row * a.row_words + b * 37;
+        uint h = blk[0];
+        float d = float(as_type<half>(ushort(h & 0xffffu)));
+        float dmin = float(as_type<half>(ushort(h >> 16)));
+        uint sc = blk[1 + j];
+        float s_lo = d * float(sc & 0xffu);
+        float s_hi = d * float((sc >> 8) & 0xffu);
+        float b_lo = -dmin * float((sc >> 16) & 0xffu);
+        float b_hi = -dmin * float(sc >> 24);
+        for (uint u = 0; u < 2; u++) {
+            uint wi = (tix & 3) * 2 + u; // word 0..7 of this group's 32 bytes
+            uint q = blk[5 + j * 8 + wi];
+            for (uint i = 0; i < 4; i++) {
+                uint k = wi * 4 + i;
+                B[k * NN + n] = T(s_lo * float((q >> (8 * i)) & 15u) + b_lo);
+                B[(k + 32) * NN + n] = T(s_hi * float((q >> (8 * i + 4)) & 15u) + b_hi);
+            }
         }
     }
 }
 
-// The same for Q6_K: thread `tix` writes columns 16 * (tix % 4) .. + 16 of row `tix / 4`.
-inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup float* B) {
-    uint n = tix >> 2;
+// The same for Q6_K: thread `tix` writes columns 16 * (tix % 4) .. + 16 of rows
+// `tix / 4`, `tix / 4 + 32`, ...
+template <typename T, uint NN>
+inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, uint b, uint j, uint tix, threadgroup T* B) {
     uint qd = tix & 3;
-    uint row = min(row0 + n, a.rows - 1);
-    const device uint* blk = w + row * a.row_words + b * 53;
-    float d = as_type<float>(blk[0]);
     uint sub = j * 4 + qd; // 16-column sub-block 0..15
-    int sci = int((blk[1 + (sub >> 2)] >> ((sub & 3) * 8)) & 0xffu);
-    sci = sci > 127 ? sci - 256 : sci;
-    float s = d * float(sci);
-    uint hi = blk[37 + sub];
-    for (uint u = 0; u < 2; u++) {
-        uint lo = blk[5 + sub * 2 + u];
-        for (uint i = 0; i < 8; i++) {
-            uint e = u * 8 + i;
-            uint q = ((lo >> (4 * i)) & 15u) | (((hi >> (2 * e)) & 3u) << 4);
-            B[(qd * 16 + e) * GN + n] = s * (float(q) - 32.0f);
+    for (uint n = tix >> 2; n < NN; n += 32) {
+        uint row = min(row0 + n, a.rows - 1);
+        const device uint* blk = w + row * a.row_words + b * 53;
+        float d = as_type<float>(blk[0]);
+        int sci = int((blk[1 + (sub >> 2)] >> ((sub & 3) * 8)) & 0xffu);
+        sci = sci > 127 ? sci - 256 : sci;
+        float s = d * float(sci);
+        uint hi = blk[37 + sub];
+        for (uint u = 0; u < 2; u++) {
+            uint lo = blk[5 + sub * 2 + u];
+            for (uint i = 0; i < 8; i++) {
+                uint e = u * 8 + i;
+                uint q = ((lo >> (4 * i)) & 15u) | (((hi >> (2 * e)) & 3u) << 4);
+                B[(qd * 16 + e) * NN + n] = T(s * (float(q) - 32.0f));
+            }
         }
     }
 }
@@ -471,7 +477,7 @@ inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, 
                         A[am * GK + ak + i] = xp[i];                                                                 \
                     }                                                                                                \
                 }                                                                                                    \
-                LOAD(w, a, row0, b, j, tix, B);                                                                      \
+                LOAD<float, GN>(w, a, row0, b, j, tix, B);                                                                      \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
                 for (uint kk = 0; kk < GK / 8; kk++) {                                                               \
                     simdgroup_float8x8 a0, a1, b0, b1;                                                               \
@@ -509,3 +515,70 @@ inline void gemm_load_q6k(const device uint* w, constant MatArgs& a, uint row0, 
 
 GEMM_KERNEL(gemm_q4k, gemm_load_q4k, 37)
 GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
+
+// ---------------------------------------------------------------------------------
+// The same product on the matrix units of Metal 4 (the M5's neural accelerators),
+// through MetalPerformancePrimitives' matmul2d: the weights are unpacked to halves
+// in thread group memory exactly as above, the activations rounded to halves, and
+// the products summed in floats. Thread groups of four SIMD groups own an MM-token
+// by MN-row tile. Older systems compile without these kernels and keep `gemm_*`.
+// ---------------------------------------------------------------------------------
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+#define MM 32 // tokens per tile
+#define MN 64 // rows per tile
+#define MK 64 // columns per step
+
+#define MPP_KERNEL(NAME, LOAD)                                                                                       \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]]) {                                                     \
+        threadgroup half A[MM * MK];                                                                                 \
+        threadgroup half B[MK * MN];                                                                                 \
+        uint row0 = tg.x * MN;                                                                                       \
+        uint tok0 = tg.y * MM;                                                                                       \
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
+            MM, MN, MK, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);       \
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;                                                 \
+        auto ta = tensor<threadgroup half, extents<int32_t, MK, MM>, tensor_inline>(A, extents<int32_t, MK, MM>());  \
+        auto tb = tensor<threadgroup half, extents<int32_t, MN, MK>, tensor_inline>(B, extents<int32_t, MN, MK>());  \
+        auto c = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();                         \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            c[i] = 0.0f;                                                                                             \
+        }                                                                                                            \
+        uint nb = a.cols / 256;                                                                                      \
+        for (uint b = 0; b < nb; b++) {                                                                              \
+            for (uint j = 0; j < 4; j++) {                                                                           \
+                threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+                for (uint e = tix; e < MM * MK / 4; e += 128) {                                                      \
+                    uint am = e / (MK / 4), ak = (e % (MK / 4)) * 4;                                                 \
+                    uint at = min(tok0 + am, a.n_tok - 1);                                                           \
+                    uint col = b * 256 + j * 64 + ak;                                                                \
+                    float4 v = *(const device float4*)(x + at * a.cols + col);                                       \
+                    if (a.silu != 0) {                                                                               \
+                        v = v / (1.0f + exp(-v)) * *(const device float4*)(x2 + at * a.cols + col);                  \
+                    }                                                                                                \
+                    *(threadgroup half4*)(A + am * MK + ak) = half4(v);                                              \
+                }                                                                                                    \
+                LOAD<half, MN>(w, a, row0, b, j, tix, B);                                                            \
+                threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+                op.run(ta, tb, c);                                                                                   \
+            }                                                                                                        \
+        }                                                                                                            \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            if (c.is_valid_element(i)) {                                                                             \
+                auto ix = c.get_multidimensional_index(i);                                                           \
+                uint row = row0 + uint(ix[0]), t = tok0 + uint(ix[1]);                                               \
+                if (row < a.rows && t < a.n_tok) {                                                                   \
+                    uint o = t * a.rows + row;                                                                       \
+                    y[o] = a.acc != 0 ? y[o] + c[i] : c[i];                                                          \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+    }
+
+MPP_KERNEL(mpp_q4k, gemm_load_q4k)
+MPP_KERNEL(mpp_q6k, gemm_load_q6k)
+#endif
