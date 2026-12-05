@@ -76,6 +76,11 @@ impl<'m, 'a> Session<'m, 'a> {
         Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64 }
     }
 
+    /// A session over a state made elsewhere (one that runs on a GPU, say).
+    pub fn with_state(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, state: State) -> Session<'m, 'a> {
+        Session { state, ..Session::new(model, tok, 0) }
+    }
+
     pub fn ctx(&self) -> usize {
         self.state.ctx
     }
@@ -142,7 +147,7 @@ impl<'m, 'a> Session<'m, 'a> {
         self.history.truncate(same);
         self.state.pos = same;
         let rest = &ids[same..];
-        let batch = Model::batch();
+        let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
         for (i, chunk) in rest.chunks(batch).enumerate() {
             if !alive() {
@@ -176,6 +181,9 @@ impl<'m, 'a> Session<'m, 'a> {
         // After guesses that all missed, plain decoding for a while (doubling each
         // time), so text the guesser cannot predict costs almost nothing extra.
         let (mut rest, mut cool) = (0usize, 1usize);
+        // Near-tie guard: greedy decoding on a device whose check passes round
+        // differently from its single-token passes.
+        let guard = self.state.accelerated() && p.temperature <= 0.0;
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
             if !alive() {
@@ -217,9 +225,19 @@ impl<'m, 'a> Session<'m, 'a> {
             self.history.push(next);
             let mut took = 0;
             let mut stop_hit = false;
+            // A GPU check pass rounds differently from one token at a time (halves on
+            // the matrix units): where its top two logits are this close, plain
+            // decoding might pick the other one, so that position is redone the way
+            // plain decoding does it.
+            let mut recheck = false;
             for (i, &guess) in draft.iter().enumerate() {
+                let row = &all[i * vocab..(i + 1) * vocab];
+                if guard && top2_margin(row) < NEAR_TIE {
+                    recheck = true;
+                    break;
+                }
                 // Exactly what plain decoding would pick after toks[..=i].
-                let x = sampler.sample(&all[i * vocab..(i + 1) * vocab], &self.history);
+                let x = sampler.sample(row, &self.history);
                 if x != guess {
                     pending = Some(x);
                     break;
@@ -243,7 +261,12 @@ impl<'m, 'a> Session<'m, 'a> {
             }
             // Keep the keys and values of `next` and the accepted guesses only.
             self.state.pos = base + 1 + took;
-            if pending.is_none() && !stop_hit {
+            if recheck {
+                // The last kept token again, alone: its logits as plain decoding has them.
+                self.state.pos -= 1;
+                logits = self.model.forward(pool, &mut self.state, toks[took]).to_vec();
+                stats.rechecks += 1;
+            } else if pending.is_none() && !stop_hit {
                 logits = all[took * vocab..(took + 1) * vocab].to_vec();
             }
             let accepted_from = self.history.len() - took;
@@ -287,11 +310,32 @@ pub struct SpecStats {
     /// Guessed tokens offered, and how many of them the model agreed with.
     pub drafted: usize,
     pub accepted: usize,
+    /// Check-pass positions redone one token at a time (near-ties on a GPU).
+    pub rechecks: usize,
 }
 
 /// Prompt lookup: finds the latest earlier place where the text ended the way it
 /// ends now (`history` + `next`) and guesses that what followed then follows again.
 /// Free to compute, and right surprisingly often: code, edits, quoting, lists.
+/// Top-1 minus top-2 logit below which a GPU check pass's choice is not trusted. The
+/// largest difference measured between check-pass and single-token logits (Llama 3.2
+/// 3B, Q4_K_M and MLX 4-bit, two prompts, Apple M5) was 0.012 on a margin and 0.010
+/// on a logit; two of those can meet, and 0.05 leaves more than twice that again.
+const NEAR_TIE: f32 = 0.05;
+
+fn top2_margin(l: &[f32]) -> f32 {
+    let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &v in l {
+        if v > a {
+            b = a;
+            a = v;
+        } else if v > b {
+            b = v;
+        }
+    }
+    a - b
+}
+
 fn lookup(history: &[u32], next: u32, max: usize) -> Vec<u32> {
     const NGRAM_MAX: usize = 4;
     const NGRAM_MIN: usize = 2;

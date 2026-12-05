@@ -11,4 +11,12 @@ name = "zebra-cli"
 version = "0.1.0"
 dependencies = [
  "zebra",
+ "zebra-metal",
+]
+
+[[package]]
+name = "zebra-metal"
+version = "0.1.0"
+dependencies = [
+ "zebra",
 ]

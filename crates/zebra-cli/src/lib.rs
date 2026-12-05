@@ -11,6 +11,7 @@
 //! The model file is read into memory once (on SexOS the same core runs over a sexfs
 //! mapping instead).
 
+pub mod import;
 mod pull;
 mod blob;
 mod serve;
@@ -26,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -40,22 +41,28 @@ struct Opts {
     scalar: bool,
     host: String,
     port: u16,
-    draft: usize,
+    /// Tokens guessed ahead per check pass. Not given: 8, except on a Mac's CPU,
+    /// where the check pass measured slower than it saves (M5: 16.7 against 25.5 tok/s).
+    draft: Option<usize>,
     pack: bool,
     timeout: u64,
     keep: usize,
+    /// Use the GPU when this machine and model can (`--cpu` or ZEBRA_GPU=0 turn it off).
+    gpu: bool,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
-/// thread, so on hybrid chips (Apple M-series) only the performance cores are used:
-/// adding efficiency cores made generation slower, not faster.
+/// thread, so on hybrid chips (Apple M-series) not every core is used: the
+/// performance cores plus two.
 fn default_threads() -> usize {
     let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output() {
         if let Some(p) = std::str::from_utf8(&out.stdout).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
             if p > 0 {
-                return p.min(all);
+                // Measured on an M5 (4 performance + 6 efficiency cores): 5 to 6
+                // threads are fastest, 4 is slower and all 10 no better.
+                return (p + 2).min(all);
             }
         }
     }
@@ -63,7 +70,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: 8, pack: true, timeout: 600, keep: 64 };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0") };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -76,11 +83,16 @@ fn opts(args: &[String]) -> Opts {
             "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
             "--host" => o.host = v,
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
-            "--draft" => o.draft = v.parse().unwrap_or_else(|_| usage()),
+            "--draft" => o.draft = Some(v.parse().unwrap_or_else(|_| usage())),
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--no-pack" => {
                 o.pack = false;
+                i += 1;
+                continue;
+            }
+            "--cpu" => {
+                o.gpu = false;
                 i += 1;
                 continue;
             }
@@ -145,6 +157,49 @@ fn pack(m: &mut Model<'_>, pool: &Threads, on: bool, file: &blob::Blob) {
     }
 }
 
+/// The model on this machine's GPU, when there is one that can run it.
+#[cfg(target_os = "macos")]
+type Gpu = Option<std::sync::Arc<zebra_metal::MetalModel>>;
+#[cfg(not(target_os = "macos"))]
+type Gpu = Option<()>;
+
+/// Puts the weights on the GPU (Metal on a Mac) unless told not to; the file's copy
+/// of them is then handed back, so they are in memory once. `None`: stay on the CPU.
+#[allow(unused_variables)]
+fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
+    #[cfg(target_os = "macos")]
+    if on {
+        let t = Instant::now();
+        match zebra_metal::MetalModel::new(m) {
+            Ok(g) => {
+                // A throwaway pass now, so the first prompt does not pay the GPU's
+                // first use of the weights.
+                if let Err(e) = g.warm() {
+                    eprintln!("[zebra] GPU warm-up: {e}");
+                }
+                let freed = file.release(&m.file_views(true));
+                eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded and warmed in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
+                return Some(g);
+            }
+            Err(e) => eprintln!("[zebra] GPU not used: {e}"),
+        }
+    }
+    None
+}
+
+/// A session on the GPU when there is one, else on the CPU.
+#[allow(unused_variables)]
+fn session<'m, 'a>(m: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize, gpu: &Gpu) -> Session<'m, 'a> {
+    #[cfg(target_os = "macos")]
+    if let Some(g) = gpu {
+        match g.seq(ctx) {
+            Ok(seq) => return Session::with_state(m, tok, zebra::model::State::with_accel(m, ctx, Box::new(seq))),
+            Err(e) => eprintln!("[zebra] GPU not used for this session: {e}"),
+        }
+    }
+    Session::new(m, tok, ctx)
+}
+
 fn fail(e: zebra::Error) -> ! {
     eprintln!("zebra: {e}");
     std::process::exit(1)
@@ -158,12 +213,15 @@ fn run(path: &str, o: Opts) {
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    pack(&mut m, &pool, o.pack, &bytes);
+    let gpu = gpu(&m, o.gpu && !o.scalar, &bytes);
+    if gpu.is_none() {
+        pack(&mut m, &pool, o.pack, &bytes);
+    }
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
-    let mut session = Session::new(&m, &tok, ctx);
-    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft, ..Params::default() };
+    let mut session = session(&m, &tok, ctx, &gpu);
+    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
     let _ = out.write_all(tok.decode(&ids).as_bytes());
@@ -184,7 +242,7 @@ fn run(path: &str, o: Opts) {
     let _ = writeln!(out);
     let st = session.spec_stats();
     eprintln!(
-        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s) · guesses {}/{} accepted in {} checks",
+        "[zebra] prompt {} tokens in {:.2}s ({:.1} tok/s) · generated {} in {:.2}s ({:.1} tok/s) · guesses {}/{} accepted in {} checks, {} near-ties redone",
         ids.len(),
         prompt_s,
         ids.len() as f32 / prompt_s.max(1e-6),
@@ -193,7 +251,8 @@ fn run(path: &str, o: Opts) {
         made as f32 / gen_s.max(1e-6),
         st.accepted,
         st.drafted,
-        st.checks
+        st.checks,
+        st.rechecks
     );
 }
 
@@ -307,7 +366,10 @@ fn serve_cmd(path: &str, o: Opts) {
     let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
     let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    pack(&mut model, &pool, o.pack, file);
+    let gpu = gpu(&model, o.gpu, file);
+    if gpu.is_none() {
+        pack(&mut model, &pool, o.pack, file);
+    }
     let m: &'static Model<'static> = Box::leak(Box::new(model));
     let tok: &'static Tokenizer<'static> = Box::leak(Box::new(Tokenizer::from_gguf(g).unwrap_or_else(|e| fail(e))));
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
@@ -316,7 +378,7 @@ fn serve_cmd(path: &str, o: Opts) {
     let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
         session: std::sync::Mutex::new({
-            let mut s = zebra::session::Session::new(m, tok, ctx);
+            let mut s = session(m, tok, ctx, &gpu);
             s.keep_min = o.keep;
             s
         }),
@@ -355,6 +417,12 @@ pub fn main() {
             Err(e) => { eprintln!("zebra: pull: {e}"); std::process::exit(1) }
         },
         Some("serve") if args.len() >= 2 => serve_cmd(&args[1], opts(&args[2..])),
+        Some("import") if args.len() == 3 => {
+            if let Err(e) = import::import(&args[1], &args[2]) {
+                eprintln!("zebra: import: {e}");
+                std::process::exit(1)
+            }
+        }
         _ => usage(),
     }
 }

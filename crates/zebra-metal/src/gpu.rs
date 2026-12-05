@@ -1,0 +1,982 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The model on a Metal device: weights uploaded once (still quantised), and one
+//! command buffer per pass that runs every layer on the GPU.
+//!
+//! Apple Silicon memory is unified, so every buffer here is shared: the CPU writes
+//! the embeddings and reads the logits and the key/value cache in place, with no
+//! copies between "host" and "device".
+
+use crate::objc::{self, error_text, msg, nsstring, sel, Id, MtlSize, Obj, Sel};
+use crate::repack::{self, Kind};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::time::Instant;
+use std::sync::Arc;
+use zebra::model::{Accel, Ffn, Model};
+use zebra::ops::{self, Mat, RopeKind};
+
+/// A shared-storage Metal buffer and its CPU address.
+struct Buf {
+    obj: Obj,
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the memory is owned by the Metal buffer; access is coordinated by the
+// owner (written by the CPU only while no command buffer is in flight).
+unsafe impl Send for Buf {}
+unsafe impl Sync for Buf {}
+
+impl Buf {
+    fn new(dev: Id, len: usize) -> Result<Buf, String> {
+        let len = len.max(16);
+        // SAFETY: a plain allocation call; options 0 = shared storage, zero-filled.
+        let obj = unsafe { msg!(Id; dev, sel("newBufferWithLength:options:"), usize: len, usize: 0) };
+        if obj.is_null() {
+            return Err(format!("Metal could not allocate {} MiB", len >> 20));
+        }
+        // SAFETY: shared buffers have a CPU address for their whole life.
+        let ptr = unsafe { msg!(*mut c_void; obj, sel("contents")) } as *mut u8;
+        Ok(Buf { obj: Obj(obj), ptr, len })
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr..ptr+len` is this buffer's storage.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+    fn f32s(&self) -> &[f32] {
+        // SAFETY: Metal buffer storage is page-aligned.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len / 4) }
+    }
+    fn f32s_mut(&mut self) -> &mut [f32] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.len / 4) }
+    }
+    fn u16s(&self) -> &[u16] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u16, self.len / 2) }
+    }
+    fn u16s_mut(&mut self) -> &mut [u16] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u16, self.len / 2) }
+    }
+}
+
+/// One weight matrix on the device.
+struct Wt {
+    buf: Buf,
+    kind: Kind,
+    rows: usize,
+    cols: usize,
+}
+
+struct LayerW {
+    q: Wt,
+    k: Wt,
+    v: Wt,
+    o: Wt,
+    gate: Wt,
+    up: Wt,
+    down: Wt,
+}
+
+/// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
+struct Pipes {
+    mat: [[Obj; 2]; 5],
+    /// Tiled prompt kernels for Q4_K and Q6_K.
+    gemm: [Obj; 3],
+    /// The same on Metal 4's matrix units (MetalPerformancePrimitives), where the
+    /// system compiles them; ZEBRA_METAL_MPP=0 turns them off.
+    mpp: Option<[Obj; 3]>,
+    /// The same with 16-token tiles, for short passes (drafting's check pass).
+    mpp_small: Option<[Obj; 3]>,
+    /// The long-pass Metal 4 kernels with the unpacking overlapped: eight SIMD groups.
+    mppw: Option<[Obj; 3]>,
+    rmsnorm: Obj,
+    rope_store: Obj,
+    silu_mul: Obj,
+    to_half: Obj,
+    /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
+    pair: [Obj; 3],
+    /// The same for three matrices (query, key, value).
+    triple: [Obj; 3],
+    attend: Obj,
+    /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
+    attend_tile: Option<[Obj; 2]>,
+    /// One token's attention in chunks of keys, then the chunks added.
+    attend_part: Obj,
+    attend_join: Obj,
+}
+
+/// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
+/// Keys a thread group of `attend_part` takes (DCH in the kernel source).
+const DCH: usize = 64;
+const MPP_ROWS: usize = 32;
+const MPP_TOKENS: usize = 128;
+/// Tokens a tile of the short-pass kernels (`mpp_*_s`).
+const MPP_SMALL_TOKENS: usize = 16;
+
+impl Pipes {
+    /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
+    /// groups (128 threads) owns.
+    /// ... and the SIMD groups of a thread group.
+    fn tiled(&self, kind: Kind, n: usize) -> (&Obj, (usize, usize, usize)) {
+        match (&self.mpp, &self.mpp_small, &self.mppw) {
+            (Some(_), Some(p), _) if n <= MPP_SMALL_TOKENS => (&p[kind_index(kind)], (MPP_ROWS, MPP_SMALL_TOKENS, 4)),
+            (Some(_), _, Some(p)) => (&p[kind_index(kind)], (MPP_ROWS, MPP_TOKENS, 8)),
+            (Some(p), _, _) => (&p[kind_index(kind)], (MPP_ROWS, MPP_TOKENS, 4)),
+            _ => (&self.gemm[kind_index(kind)], (32, 32, 4)),
+        }
+    }
+
+    /// Fewest tokens a pass needs for the tiled kernels: 4 with the Metal 4 ones (the
+    /// check pass of drafting reads every weight once instead of once per 4 tokens:
+    /// M5, 9-token checks, 60.7 -> 69.9 tok/s), 16 with the others.
+    fn gemm_min(&self) -> usize {
+        std::env::var("ZEBRA_METAL_GEMM_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.mpp.is_some() { 4 } else { 16 })
+    }
+}
+
+/// Selectors used on every pass, looked up once.
+struct Sels {
+    set_pipeline: Sel,
+    set_buffer: Sel,
+    set_bytes: Sel,
+    dispatch: Sel,
+}
+
+// SAFETY: selectors are interned, immutable runtime constants.
+unsafe impl Send for Sels {}
+unsafe impl Sync for Sels {}
+
+/// The weights and kernels of one model on the default Metal device. Shared by every
+/// sequence that runs it.
+pub struct MetalModel {
+    dev: Obj,
+    queue: Obj,
+    pipes: Pipes,
+    sels: Sels,
+    layers: Vec<LayerW>,
+    output: Wt,
+    /// `[attn_norm, ffn_norm]` per layer, then the output norm, `dim` floats each.
+    norms: Buf,
+    freqs: Vec<f32>,
+    dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    ff: usize,
+    vocab: usize,
+    eps: f32,
+    rot: usize,
+    neox: bool,
+    name: String,
+    weight_bytes: usize,
+}
+
+#[repr(C)]
+struct HalfArgs {
+    n: u32,
+    silu: u32,
+}
+
+/// The activations of `n` tokens of a tiled Metal 4 product as halves in `xh`
+/// (`silu(gate) * x` with a gate). `xh` has room for whole tiles of tokens.
+fn to_half(e: &Enc<'_>, pipes: &Pipes, x: &Buf, x_off: usize, gate: Option<&Buf>, xh: &Buf, len: usize) {
+    e.pipeline(&pipes.to_half);
+    match gate {
+        Some(g) => {
+            e.buf(0, g, 0);
+            e.buf(1, x, x_off);
+        }
+        None => {
+            e.buf(0, x, x_off);
+            e.buf(1, x, x_off);
+        }
+    }
+    e.buf(2, xh, 0);
+    e.args(3, &HalfArgs { n: len as u32, silu: gate.is_some() as u32 });
+    e.dispatch((len.div_ceil(256), 1, 1), (256, 1, 1));
+}
+
+#[repr(C)]
+struct MatArgs {
+    cols: u32,
+    rows: u32,
+    n_tok: u32,
+    acc: u32,
+    row_words: u32,
+    silu: u32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+struct NormArgs {
+    n: u32,
+    eps: f32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+struct RopeArgs {
+    heads: u32,
+    kv_heads: u32,
+    hd: u32,
+    rot: u32,
+    neox: u32,
+    pos0: u32,
+    kvd: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct AttArgs {
+    heads: u32,
+    group: u32,
+    hd: u32,
+    kvd: u32,
+    pos0: u32,
+    ctx: u32,
+    scale: f32,
+    /// Tokens in the pass (attend_tile).
+    ntok: u32,
+}
+
+/// Index of a kind in the pipeline tables: the block formats first (the tiled and
+/// pair tables hold only those three), then the plain ones.
+fn kind_index(k: Kind) -> usize {
+    match k {
+        Kind::Q4k => 0,
+        Kind::Q6k => 1,
+        Kind::A4 => 2,
+        Kind::F32 => 3,
+        Kind::F16 => 4,
+    }
+}
+
+impl MetalModel {
+    /// Uploads `m` to the default Metal device. `Err` says why this model or this
+    /// machine cannot use the GPU (the caller then stays on the CPU).
+    pub fn new(m: &Model<'_>) -> Result<Arc<MetalModel>, String> {
+        let c = &m.cfg;
+        for l in &m.layers {
+            if l.bq.is_some() || l.bk.is_some() || l.bv.is_some() {
+                return Err("attention biases are not on the GPU yet".into());
+            }
+            if l.q_norm.is_some() || l.k_norm.is_some() {
+                return Err("per-head q/k norms are not on the GPU yet".into());
+            }
+            if matches!(l.ffn, Ffn::Moe { .. }) {
+                return Err("mixture-of-experts layers are not on the GPU yet".into());
+            }
+        }
+        if c.head_dim % 4 != 0 {
+            return Err("head width is not a multiple of 4".into());
+        }
+        objc::pool(|| {
+            // SAFETY: plain Metal calls with checked results; objects are owned by `Obj`.
+            unsafe {
+                let dev = MTLCreateSystemDefaultDevice_checked()?;
+                let queue = Obj(msg!(Id; dev.0, sel("newCommandQueue")));
+                if queue.0.is_null() {
+                    return Err("Metal: no command queue".into());
+                }
+                let name = {
+                    let n: Id = msg!(Id; dev.0, sel("name"));
+                    let p = msg!(*const std::ffi::c_char; n, sel("UTF8String"));
+                    if p.is_null() { String::from("Metal device") } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+                };
+                let pipes = Pipes::build(dev.0)?;
+                let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+                let mut weight_bytes = 0;
+                let mut up = |w: &Mat<'_>| -> Result<Wt, String> {
+                    let kind = Kind::of(w.ty);
+                    if matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4) && w.cols % 256 != 0 {
+                        return Err("a K-quant or 4-bit matrix whose width is not a multiple of 256".into());
+                    }
+                    let mut buf = Buf::new(dev.0, kind.row_bytes(w.cols) * w.rows)?;
+                    repack::repack(w.ty, w.cols, w.rows, w.data, buf.bytes_mut(), threads);
+                    weight_bytes += buf.len;
+                    Ok(Wt { buf, kind, rows: w.rows, cols: w.cols })
+                };
+                let mut layers = Vec::with_capacity(m.layers.len());
+                for l in &m.layers {
+                    let Ffn::Dense { gate, up: fup, down } = &l.ffn else { unreachable!() };
+                    layers.push(LayerW { q: up(&l.wq)?, k: up(&l.wk)?, v: up(&l.wv)?, o: up(&l.wo)?, gate: up(gate)?, up: up(fup)?, down: up(down)? });
+                }
+                let output = up(&m.output)?;
+                let d = c.dim;
+                let mut norms = Buf::new(dev.0, (2 * m.layers.len() + 1) * d * 4)?;
+                {
+                    let n = norms.f32s_mut();
+                    for (i, l) in m.layers.iter().enumerate() {
+                        n[2 * i * d..(2 * i + 1) * d].copy_from_slice(&l.attn_norm);
+                        n[(2 * i + 1) * d..(2 * i + 2) * d].copy_from_slice(&l.ffn_norm);
+                    }
+                    let at = 2 * m.layers.len() * d;
+                    n[at..at + d].copy_from_slice(&m.out_norm);
+                }
+                Ok(Arc::new(MetalModel {
+                    dev,
+                    queue,
+                    pipes,
+                    sels: Sels {
+                        set_pipeline: sel("setComputePipelineState:"),
+                        set_buffer: sel("setBuffer:offset:atIndex:"),
+                        set_bytes: sel("setBytes:length:atIndex:"),
+                        dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+                    },
+                    layers,
+                    output,
+                    norms,
+                    freqs: m.freqs.clone(),
+                    dim: d,
+                    heads: c.heads,
+                    kv_heads: c.kv_heads,
+                    hd: c.head_dim,
+                    ff: c.ff,
+                    vocab: c.vocab,
+                    eps: c.eps,
+                    rot: c.rope_dim,
+                    neox: c.rope == RopeKind::Neox,
+                    name,
+                    weight_bytes,
+                }))
+            }
+        })
+    }
+
+    /// The device's name ("Apple M5", ...).
+    pub fn device(&self) -> &str {
+        &self.name
+    }
+
+    /// Bytes of weights held on the device.
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+
+    /// A sequence with room for `ctx` positions.
+    pub fn seq(self: &Arc<Self>, ctx: usize) -> Result<MetalSeq, String> {
+        MetalSeq::new(self.clone(), ctx, 1024)
+    }
+
+    /// Runs two throwaway passes (64 tokens, then 1) so that the first real one does
+    /// not pay for the GPU's first use of the weights and pipelines (and its clock
+    /// ramp): on an M5 the first 128-token pass of a prompt took 380-400 ms against
+    /// 100-110 ms for the next ones.
+    pub fn warm(self: &Arc<Self>) -> Result<(), String> {
+        let mut s = MetalSeq::new(self.clone(), 256, 256)?;
+        let mut logits = vec![0f32; self.vocab];
+        let n = MPP_TOKENS.min(s.batch);
+        s.run(0, &vec![0f32; n * self.dim], None, Some(&mut logits));
+        s.run(n, &vec![0f32; self.dim], None, Some(&mut logits));
+        Ok(())
+    }
+
+    /// Like `seq`, starting with room for `first` positions (it grows from there).
+    pub fn seq_sized(self: &Arc<Self>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
+        MetalSeq::new(self.clone(), ctx, first)
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn MTLCreateSystemDefaultDevice_checked() -> Result<Obj, String> {
+    let d = objc::MTLCreateSystemDefaultDevice();
+    if d.is_null() {
+        return Err("no Metal device on this machine".into());
+    }
+    Ok(Obj(d))
+}
+
+impl Pipes {
+    unsafe fn build(dev: Id) -> Result<Pipes, String> {
+        let src = nsstring(crate::KERNELS);
+        let mut err: Id = std::ptr::null_mut();
+        let lib = Obj(msg!(Id; dev, sel("newLibraryWithSource:options:error:"), Id: src.0, Id: std::ptr::null_mut(), *mut Id: &mut err));
+        if lib.0.is_null() {
+            return Err(format!("Metal kernels did not compile: {}", error_text(err)));
+        }
+        let pipe = |name: &str| -> Result<Obj, String> {
+            let n = nsstring(name);
+            let f = Obj(msg!(Id; lib.0, sel("newFunctionWithName:"), Id: n.0));
+            if f.0.is_null() {
+                return Err(format!("Metal kernel {name} is missing"));
+            }
+            let mut err: Id = std::ptr::null_mut();
+            let p = Obj(msg!(Id; dev, sel("newComputePipelineStateWithFunction:error:"), Id: f.0, *mut Id: &mut err));
+            if p.0.is_null() {
+                return Err(format!("Metal kernel {name}: {}", error_text(err)));
+            }
+            Ok(p)
+        };
+        Ok(Pipes {
+            mat: [
+                [pipe("mat_q4k_1")?, pipe("mat_q4k_4")?],
+                [pipe("mat_q6k_1")?, pipe("mat_q6k_4")?],
+                [pipe("mat_a4_1")?, pipe("mat_a4_4")?],
+                [pipe("mat_f32_1")?, pipe("mat_f32_4")?],
+                [pipe("mat_f16_1")?, pipe("mat_f16_4")?],
+            ],
+            gemm: [pipe("gemm_q4k")?, pipe("gemm_q6k")?, pipe("gemm_a4")?],
+            mpp: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k"), pipe("mpp_q6k"), pipe("mpp_a4")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
+                _ => None,
+            },
+            mppw: match (std::env::var("ZEBRA_METAL_MPPW").as_deref() != Ok("0"), pipe("mppw_q4k"), pipe("mppw_q6k"), pipe("mppw_a4")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
+                _ => None,
+            },
+            mpp_small: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("mpp_q4k_s"), pipe("mpp_q6k_s"), pipe("mpp_a4_s")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
+                _ => None,
+            },
+            rmsnorm: pipe("rmsnorm")?,
+            rope_store: pipe("rope_store")?,
+            silu_mul: pipe("silu_mul")?,
+            to_half: pipe("to_half")?,
+            pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
+            triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
+            attend: pipe("attend")?,
+            attend_part: pipe("attend_part")?,
+            attend_join: pipe("attend_join")?,
+            attend_tile: match (std::env::var("ZEBRA_METAL_ATT_TILE").as_deref() != Ok("0"), pipe("attend_tile_64"), pipe("attend_tile_128")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
+        })
+    }
+}
+
+/// One sequence on the device: its activations, scratch and key/value cache.
+pub struct MetalSeq {
+    m: Arc<MetalModel>,
+    ctx: usize,
+    /// Positions the key/value cache and the attention scratch have room for now;
+    /// grown as the text gets longer, so a short chat does not pay for a long context.
+    cap: usize,
+    batch: usize,
+    /// Fewest tokens a pass needs to use the tiled prompt kernels.
+    gemm_min: usize,
+    /// Whether one token's attention runs in chunks of keys (attend_part/join).
+    split: bool,
+    /// Whether one token's query, key and value run in one dispatch when they can.
+    triple: bool,
+    /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
+    profile: Option<Box<Profile>>,
+    x: Buf,
+    xb: Buf,
+    q: Buf,
+    kt: Buf,
+    vt: Buf,
+    att: Buf,
+    hb: Buf,
+    hb2: Buf,
+    /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
+    xh: Buf,
+    scores: Buf,
+    tab: Buf,
+    logits: Buf,
+    /// Rows `logits` holds (grown the first time every token's logits are asked for).
+    logit_rows: usize,
+    kc: Buf,
+    vc: Buf,
+}
+
+/// With ZEBRA_METAL_PROFILE=1 every kernel class runs in command buffers of its own
+/// and is timed (slower overall; only the shares mean something).
+#[derive(Default)]
+struct Profile {
+    passes: usize,
+    tokens: usize,
+    secs: [f64; CLASSES.len()],
+}
+
+const CLASSES: [&str; 8] = ["norm", "q/k/v", "rope+store", "attention", "out proj", "gate/up", "down", "logits"];
+
+/// An encoder plus the cached selectors: the handful of calls a pass is made of.
+struct Enc<'a> {
+    queue: Id,
+    cb: Cell<Id>,
+    enc: Cell<Id>,
+    s: &'a Sels,
+    /// When profiling: the class being encoded, when its buffer started, the totals.
+    timing: Option<RefCell<(usize, Instant, [f64; CLASSES.len()])>>,
+}
+
+impl<'a> Enc<'a> {
+    /// Opens a command buffer on `queue`. Must run inside an autorelease pool.
+    fn begin(queue: Id, s: &'a Sels, profile: bool) -> Enc<'a> {
+        let e = Enc { queue, cb: Cell::new(std::ptr::null_mut()), enc: Cell::new(std::ptr::null_mut()), s, timing: profile.then(|| RefCell::new((0, Instant::now(), [0.0; CLASSES.len()]))) };
+        e.open();
+        e
+    }
+
+    fn open(&self) {
+        // SAFETY: a live queue; both objects are autoreleased into the caller's pool.
+        unsafe {
+            let cb: Id = msg!(Id; self.queue, sel("commandBuffer"));
+            let enc: Id = msg!(Id; cb, sel("computeCommandEncoder"));
+            assert!(!cb.is_null() && !enc.is_null(), "Metal: no command buffer");
+            self.cb.set(cb);
+            self.enc.set(enc);
+        }
+    }
+
+    /// Ends the encoder, runs the buffer and waits for it.
+    /// Ends, commits and waits for the open command buffer; returns the seconds the
+    /// GPU spent on it.
+    fn flush(&self) -> f64 {
+        // SAFETY: the buffer and encoder opened by `open`.
+        unsafe {
+            msg!((); self.enc.get(), sel("endEncoding"));
+            msg!((); self.cb.get(), sel("commit"));
+            msg!((); self.cb.get(), sel("waitUntilCompleted"));
+            // 4 = completed, 5 = error
+            let status: usize = msg!(usize; self.cb.get(), sel("status"));
+            if status != 4 {
+                let err: Id = msg!(Id; self.cb.get(), sel("error"));
+                panic!("Metal pass failed (status {status}): {}", error_text(err));
+            }
+            let start: f64 = msg!(f64; self.cb.get(), sel("GPUStartTime"));
+            let end: f64 = msg!(f64; self.cb.get(), sel("GPUEndTime"));
+            end - start
+        }
+    }
+
+    /// Says which kernel class comes next (only matters when profiling: each class
+    /// then runs, and is timed, in buffers of its own).
+    fn class(&self, c: usize) {
+        if let Some(t) = &self.timing {
+            let mut t = t.borrow_mut();
+            if t.0 != c {
+                let old = t.0;
+                t.2[old] += self.flush();
+                self.open();
+                t.0 = c;
+                t.1 = Instant::now();
+            }
+        }
+    }
+
+    /// Runs what is left; returns the per-class seconds when profiling.
+    fn finish(self) -> Option<[f64; CLASSES.len()]> {
+        let gpu = self.flush();
+        self.timing.map(|t| {
+            let mut t = t.into_inner();
+            t.2[t.0] += gpu;
+            t.2
+        })
+    }
+
+    fn pipeline(&self, p: &Obj) {
+        // SAFETY: a live encoder and pipeline state.
+        unsafe { msg!((); self.enc.get(), self.s.set_pipeline, Id: p.0) }
+    }
+    fn buf(&self, index: usize, b: &Buf, offset: usize) {
+        debug_assert!(offset < b.len && offset % 4 == 0);
+        // SAFETY: a live encoder and buffer; the offset is inside the buffer.
+        unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
+    }
+    fn args<T>(&self, index: usize, a: &T) {
+        // SAFETY: Metal copies `size_of::<T>()` bytes before returning.
+        unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
+    }
+    fn dispatch(&self, groups: (usize, usize, usize), threads: (usize, usize, usize)) {
+        let g = MtlSize { w: groups.0, h: groups.1, d: groups.2 };
+        let t = MtlSize { w: threads.0, h: threads.1, d: threads.2 };
+        // SAFETY: a live encoder with pipeline and buffers set.
+        unsafe { msg!((); self.enc.get(), self.s.dispatch, MtlSize: g, MtlSize: t) }
+    }
+}
+
+impl MetalSeq {
+    fn new(m: Arc<MetalModel>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
+        let ctx = ctx.max(1);
+        let (d, qd, kvd) = (m.dim, m.heads * m.hd, m.kv_heads * m.hd);
+        // The attention scratch is [token][head][ctx] floats: keep it under 256 MiB.
+        let fit = (256usize << 20) / (m.heads * ctx * 4).max(1);
+        // Tokens a pass: 128 with the Metal 4 prompt kernels (M5: 716 against 663 tok/s
+        // at 64), 64 with the others.
+        let dflt = if m.pipes.mpp.is_some() { 128 } else { 64 };
+        let want = std::env::var("ZEBRA_METAL_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dflt);
+        let cap = ctx.min(first.max(1));
+        let mut batch = want.min(fit).min(ctx).max(1);
+        if batch >= 4 {
+            batch -= batch % 4;
+        }
+        let dev = m.dev.0;
+        let f = |n: usize| Buf::new(dev, n * 4);
+        Ok(MetalSeq {
+            x: f(batch * d)?,
+            xb: f(batch * d)?,
+            q: f(batch * qd)?,
+            kt: f(batch * kvd)?,
+            vt: f(batch * kvd)?,
+            att: f(batch * qd)?,
+            hb: f(batch * m.ff)?,
+            hb2: f(batch * m.ff)?,
+            xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
+            scores: f(batch * m.heads * cap)?,
+            tab: f(batch * m.hd)?,
+            logits: f(m.vocab)?,
+            logit_rows: 1,
+            kc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
+            vc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
+            ctx,
+            cap,
+            batch,
+            gemm_min: m.pipes.gemm_min(),
+            split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
+            triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
+            profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
+            m,
+        })
+    }
+
+    /// Whether `n` tokens through `w` take the tiled prompt kernels.
+    fn tiled(&self, w: &Wt, n: usize) -> bool {
+        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+    }
+
+    fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
+        let m = &self.m;
+        let many = n > 1;
+        let nt = if many { 4 } else { 1 };
+        // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
+        let tiled = self.tiled(w, n);
+        // The Metal 4 ones read the activations as halves, converted here once.
+        let halves = tiled && m.pipes.mpp.is_some();
+        if halves {
+            to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
+        }
+        let tile_rows = if tiled {
+            let (tile, shape) = m.pipes.tiled(w.kind, n);
+            e.pipeline(tile);
+            shape
+        } else {
+            e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
+            (0, 0, 0)
+        };
+        e.buf(0, &w.buf, 0);
+        // With a gate the input is silu(gate) * x (the feed-forward's middle).
+        match (halves, gate) {
+            (true, _) => e.buf(1, &self.xh, 0),
+            (false, Some(g)) => {
+                e.buf(1, g, 0);
+                e.buf(2, x, x_off);
+            }
+            (false, None) => {
+                e.buf(1, x, x_off);
+                e.buf(2, x, x_off);
+            }
+        }
+        e.buf(3, y, 0);
+        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
+        if tiled {
+            e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
+        } else {
+            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
+        }
+    }
+
+    /// Makes room for positions `0..need`, keeping the first `keep`.
+    fn reserve(&mut self, need: usize, keep: usize) {
+        if need <= self.cap {
+            return;
+        }
+        let m = self.m.clone();
+        let kvd = m.kv_heads * m.hd;
+        let cap = need.max(self.cap * 2).min(self.ctx);
+        let dev = m.dev.0;
+        let mut kc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: key cache");
+        let mut vc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: value cache");
+        let keep = keep.min(self.cap) * kvd;
+        for l in 0..m.layers.len() {
+            let (from, to) = (l * self.cap * kvd, l * cap * kvd);
+            kc.u16s_mut()[to..to + keep].copy_from_slice(&self.kc.u16s()[from..from + keep]);
+            vc.u16s_mut()[to..to + keep].copy_from_slice(&self.vc.u16s()[from..from + keep]);
+        }
+        self.kc = kc;
+        self.vc = vc;
+        self.scores = Buf::new(dev, self.batch * m.heads * cap * 4).expect("Metal: attention scratch");
+        self.cap = cap;
+    }
+
+    /// `y0 = w0 x` and `y1 = w1 x` for one token: one dispatch when both are K-quants
+    /// of one kind (fewer, fuller dispatches while generating), else two.
+    fn mat_pair(&self, e: &Enc<'_>, w0: &Wt, w1: &Wt, x: &Buf, y0: &Buf, y1: &Buf, n: usize) {
+        let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+        if n != 1 || !same {
+            self.mat(e, w0, x, 0, None, y0, n, false);
+            self.mat(e, w1, x, 0, None, y1, n, false);
+            return;
+        }
+        let args = |w: &Wt| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
+        e.pipeline(&self.m.pipes.pair[kind_index(w0.kind)]);
+        e.buf(0, &w0.buf, 0);
+        e.buf(1, x, 0);
+        e.buf(2, x, 0);
+        e.buf(3, y0, 0);
+        e.args(4, &args(w0));
+        e.buf(5, &w1.buf, 0);
+        e.buf(6, y1, 0);
+        e.args(7, &args(w1));
+        e.dispatch((1, w0.rows.div_ceil(8) + w1.rows.div_ceil(8), 1), (32, 2, 1));
+    }
+
+    /// `y[i] = w[i] x` for one token through three block-format matrices of one kind
+    /// and width in one dispatch (query, key and value).
+    fn mat_triple(&self, e: &Enc<'_>, w: [&Wt; 3], x: &Buf, y: [&Buf; 3]) {
+        let args = |w: &Wt| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
+        e.pipeline(&self.m.pipes.triple[kind_index(w[0].kind)]);
+        e.buf(1, x, 0);
+        e.buf(2, x, 0);
+        for (i, (wi, yi)) in w.iter().zip(y).enumerate() {
+            let at = if i == 0 { 0 } else { 2 + 3 * i };
+            e.buf(at, &wi.buf, 0);
+            e.buf(if i == 0 { 3 } else { at + 1 }, yi, 0);
+            e.args(if i == 0 { 4 } else { at + 2 }, &args(wi));
+        }
+        e.dispatch((1, w.iter().map(|w| w.rows.div_ceil(8)).sum(), 1), (32, 2, 1));
+    }
+
+    fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
+        let m = &self.m;
+        e.pipeline(&m.pipes.rmsnorm);
+        e.buf(0, x, x_off);
+        e.buf(1, &m.norms, which * m.dim * 4);
+        e.buf(2, y, 0);
+        e.args(3, &NormArgs { n: m.dim as u32, eps: m.eps, pad: [0; 2] });
+        e.dispatch((n, 1, 1), (256, 1, 1));
+    }
+
+    fn encode(&mut self, e: &Enc<'_>, pos: usize, n: usize, all: bool, last: bool) {
+        let m = &*self.m;
+        let (d, hd, kvd) = (m.dim, m.hd, m.kv_heads * m.hd);
+        let layer_bytes = self.cap * kvd * 2;
+        for (li, l) in m.layers.iter().enumerate() {
+            e.class(0);
+            self.norm(e, &self.x, 0, 2 * li, &self.xb, n);
+            e.class(1);
+            let blocks = matches!(l.q.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+            if n == 1 && blocks && l.v.kind == l.q.kind && l.k.kind == l.q.kind && l.k.cols == l.q.cols && l.v.cols == l.q.cols && self.triple {
+                self.mat_triple(e, [&l.q, &l.k, &l.v], &self.xb, [&self.q, &self.kt, &self.vt]);
+            } else {
+                self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
+                self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
+            }
+
+            e.class(2);
+            e.pipeline(&m.pipes.rope_store);
+            e.buf(0, &self.q, 0);
+            e.buf(1, &self.kt, 0);
+            e.buf(2, &self.vt, 0);
+            e.buf(3, &self.kc, li * layer_bytes);
+            e.buf(4, &self.vc, li * layer_bytes);
+            e.buf(5, &self.tab, 0);
+            e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
+            e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
+
+            e.class(3);
+            e.pipeline(&m.pipes.attend);
+            e.buf(0, &self.q, 0);
+            e.buf(1, &self.kc, li * layer_bytes);
+            e.buf(2, &self.vc, li * layer_bytes);
+            e.buf(3, &self.scores, 0);
+            e.buf(4, &self.att, 0);
+            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 });
+            match &m.pipes.attend_tile {
+                // Prompt passes: query tiles of 32 on the matrix units.
+                Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
+                    e.pipeline(&p[(hd == 128) as usize]);
+                    e.dispatch((m.heads, n.div_ceil(32), 1), (32, 4, 1));
+                }
+                // One token after a long context: chunks of DCH keys on many thread
+                // groups. The parts (heads * chunks * (hd + 2) floats) fit the scores'
+                // scratch (heads * cap). ZEBRA_METAL_SPLIT=0 keeps one group a head.
+                _ if n == 1 && pos + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split => {
+                    e.pipeline(&m.pipes.attend_part);
+                    e.dispatch((m.heads, (pos + 1).div_ceil(DCH), 1), (256, 1, 1));
+                    e.pipeline(&m.pipes.attend_join);
+                    e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                }
+                _ => e.dispatch((m.heads, n, 1), (256, 1, 1)),
+            }
+
+            e.class(4);
+            self.mat(e, &l.o, &self.att, 0, None, &self.x, n, true);
+            e.class(0);
+            self.norm(e, &self.x, 0, 2 * li + 1, &self.xb, n);
+            e.class(5);
+            self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
+            e.class(6);
+            if self.tiled(&l.down, n) && m.pipes.mpp.is_none() {
+                // The tiled kernels would redo silu for every tile of rows: do it once.
+                let len = (n * m.ff) as u32;
+                e.pipeline(&m.pipes.silu_mul);
+                e.buf(0, &self.hb, 0);
+                e.buf(1, &self.hb2, 0);
+                e.args(2, &len);
+                e.dispatch(((len as usize).div_ceil(256), 1, 1), (256, 1, 1));
+                self.mat(e, &l.down, &self.hb, 0, None, &self.x, n, true);
+            } else {
+                self.mat(e, &l.down, &self.hb2, 0, Some(&self.hb), &self.x, n, true);
+            }
+        }
+        let out_norm = 2 * m.layers.len();
+        e.class(7);
+        if all {
+            self.norm(e, &self.x, 0, out_norm, &self.xb, n);
+            self.mat(e, &m.output, &self.xb, 0, None, &self.logits, n, false);
+        } else if last {
+            self.norm(e, &self.x, (n - 1) * d * 4, out_norm, &self.xb, 1);
+            self.mat(e, &m.output, &self.xb, 0, None, &self.logits, 1, false);
+        }
+    }
+}
+
+impl Accel for MetalSeq {
+    fn run(&mut self, pos: usize, x: &[f32], all: Option<&mut [f32]>, last: Option<&mut [f32]>) {
+        let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
+        let n = x.len() / d;
+        assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
+        self.reserve(pos + n, pos);
+        if all.is_some() && self.logit_rows < n {
+            self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
+            self.logit_rows = self.batch;
+        }
+        self.x.f32s_mut()[..n * d].copy_from_slice(x);
+        // (cos, sin) of every rotated pair, the same numbers the CPU path uses.
+        {
+            let (rot, freqs) = (self.m.rot, &self.m.freqs);
+            let tab = self.tab.f32s_mut();
+            for t in 0..n {
+                for p in 0..rot / 2 {
+                    let a = (pos + t) as f32 * freqs[p];
+                    tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
+                    tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
+                }
+            }
+        }
+        let times = objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, self.profile.is_some());
+            self.encode(&e, pos, n, all.is_some(), last.is_some());
+            e.finish()
+        });
+        if let (Some(p), Some(t)) = (self.profile.as_mut(), times) {
+            p.passes += 1;
+            p.tokens += n;
+            for (a, b) in p.secs.iter_mut().zip(t) {
+                *a += b;
+            }
+        }
+        if let Some(all) = all {
+            all[..n * vocab].copy_from_slice(&self.logits.f32s()[..n * vocab]);
+        } else if let Some(last) = last {
+            last[..vocab].copy_from_slice(&self.logits.f32s()[..vocab]);
+        }
+    }
+
+    fn batch(&self) -> usize {
+        self.batch
+    }
+
+    fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        let kvd = self.m.kv_heads * self.m.hd;
+        let n = n.min(self.cap);
+        for l in 0..self.m.layers.len() {
+            let at = l * self.cap * kvd;
+            k.extend_from_slice(&self.kc.u16s()[at..at + n * kvd]);
+            v.extend_from_slice(&self.vc.u16s()[at..at + n * kvd]);
+        }
+    }
+
+    fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
+        let kvd = self.m.kv_heads * self.m.hd;
+        self.reserve(n, 0);
+        let cap = self.cap;
+        for l in 0..self.m.layers.len() {
+            let (at, from) = (l * cap * kvd, l * saved_n * kvd);
+            self.kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[from..from + n * kvd]);
+            self.vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[from..from + n * kvd]);
+        }
+    }
+}
+
+/// Runs one matrix kernel alone: `y[t] = W x[t]` for `x.len() / cols` tokens, with
+/// the gated input `silu(x) * gate` when `gate` is given. For the kernel tests.
+pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u8], x: &[f32], gate: Option<&[f32]>) -> Result<Vec<f32>, String> {
+    let n = x.len() / cols;
+    objc::pool(|| {
+        // SAFETY: plain Metal calls with checked results.
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice_checked()?;
+            let queue = Obj(msg!(Id; dev.0, sel("newCommandQueue")));
+            let pipes = Pipes::build(dev.0)?;
+            let kind = Kind::of(ty);
+            let mut w = Buf::new(dev.0, kind.row_bytes(cols) * rows)?;
+            repack::repack(ty, cols, rows, data, w.bytes_mut(), 2);
+            let mut xb = Buf::new(dev.0, x.len() * 4)?;
+            xb.f32s_mut()[..x.len()].copy_from_slice(x);
+            let mut gb = Buf::new(dev.0, x.len() * 4)?;
+            if let Some(g) = gate {
+                gb.f32s_mut()[..g.len()].copy_from_slice(g);
+            }
+            let y = Buf::new(dev.0, n * rows * 4)?;
+            let xh = Buf::new(dev.0, n.next_multiple_of(MPP_TOKENS) * cols * 2)?;
+            let sels = Sels {
+                set_pipeline: sel("setComputePipelineState:"),
+                set_buffer: sel("setBuffer:offset:atIndex:"),
+                set_bytes: sel("setBytes:length:atIndex:"),
+                dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            };
+            let e = Enc::begin(queue.0, &sels, false);
+            let many = n > 1;
+            let nt = if many { 4 } else { 1 };
+            let tiled = n >= pipes.gemm_min() && matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+            let halves = tiled && pipes.mpp.is_some();
+            if halves {
+                // Here `x` is the silu side and the gate the multiplier.
+                match gate {
+                    Some(_) => to_half(&e, &pipes, &gb, 0, Some(&xb), &xh, n * cols),
+                    None => to_half(&e, &pipes, &xb, 0, None, &xh, n * cols),
+                }
+            }
+            let tile_rows = if tiled {
+                let (tile, shape) = pipes.tiled(kind, n);
+                e.pipeline(tile);
+                shape
+            } else {
+                e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
+                (0, 0, 0)
+            };
+            e.buf(0, &w, 0);
+            e.buf(1, if halves { &xh } else { &xb }, 0);
+            e.buf(2, &gb, 0);
+            e.buf(3, &y, 0);
+            e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
+            if tiled {
+                e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
+            } else {
+                e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
+            }
+            e.finish();
+            Ok(y.f32s()[..n * rows].to_vec())
+        }
+    })
+}
+
+impl Drop for MetalSeq {
+    fn drop(&mut self) {
+        if let Some(p) = &self.profile {
+            let total: f64 = p.secs.iter().sum();
+            if p.passes > 0 && total > 0.0 {
+                eprintln!("[zebra] Metal profile: {} passes, {} tokens, {:.3} s of GPU time (each class in its own command buffers)", p.passes, p.tokens, total);
+                for (name, s) in CLASSES.iter().zip(p.secs) {
+                    eprintln!("[zebra]   {name:<11} {:>8.1} ms  {:>5.1}%", s * 1e3, s / total * 100.0);
+                }
+            }
+        }
+    }
+}
