@@ -286,6 +286,22 @@ kernel void silu_mul(device float* x [[buffer(0)]], const device float* g [[buff
     }
 }
 
+struct HalfArgs {
+    uint n;    // values
+    uint silu; // 1: y = silu(x) * x2
+};
+
+// The activations of a tiled Metal 4 product as halves, once a product instead of
+// once a tile of rows; with silu the feed-forward's middle on the way.
+kernel void to_half(const device float* x [[buffer(0)]], const device float* x2 [[buffer(1)]],
+                    device half* y [[buffer(2)]], constant HalfArgs& a [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i < a.n) {
+        float v = x[i];
+        y[i] = half(a.silu != 0 ? v / (1.0f + exp(-v)) * x2[i] : v);
+    }
+}
+
 struct NormArgs {
     uint n;    // width
     float eps;
@@ -644,20 +660,22 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 #define MK 64 // columns per step
 
 #define MPP_KERNEL(NAME, LOAD)                                                                                       \
-    kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
-                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
+                     device float* y [[buffer(3)]],                                                                  \
                      constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
                      uint tix [[thread_index_in_threadgroup]]) {                                                     \
-        threadgroup half A[MM * MK];                                                                                 \
         threadgroup half B[MK * MN];                                                                                 \
         uint row0 = tg.x * MN;                                                                                       \
         uint tok0 = tg.y * MM;                                                                                       \
         constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
             MM, MN, MK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);       \
         mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;                                                 \
-        auto ta = tensor<threadgroup half, extents<int32_t, MK, MM>, tensor_inline>(A, extents<int32_t, MK, MM>());  \
         auto tb = tensor<threadgroup half, extents<int32_t, MK, MN>, tensor_inline>(B, extents<int32_t, MK, MN>());  \
-        auto c = op.get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();                         \
+        /* The activations are read straight from device memory, as halves (to_half). */                           \
+        /* Rows past the last token read the buffer's spare rows and are not stored. */                              \
+        const device half* xt = x + tok0 * a.cols;                                                                   \
+        using ATensor = tensor<device half, extents<int32_t, MK, MM>, tensor_inline>;                                \
+        auto c = op.get_destination_cooperative_tensor<ATensor, decltype(tb), float>();                              \
         for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
             c[i] = 0.0f;                                                                                             \
         }                                                                                                            \
@@ -665,18 +683,9 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
         for (uint b = 0; b < nb; b++) {                                                                              \
             for (uint j = 0; j < 4; j++) {                                                                           \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
-                for (uint e = tix; e < MM * MK / 4; e += 128) {                                                      \
-                    uint am = e / (MK / 4), ak = (e % (MK / 4)) * 4;                                                 \
-                    uint at = min(tok0 + am, a.n_tok - 1);                                                           \
-                    uint col = b * 256 + j * 64 + ak;                                                                \
-                    float4 v = *(const device float4*)(x + at * a.cols + col);                                       \
-                    if (a.silu != 0) {                                                                               \
-                        v = v / (1.0f + exp(-v)) * *(const device float4*)(x2 + at * a.cols + col);                  \
-                    }                                                                                                \
-                    *(threadgroup half4*)(A + am * MK + ak) = half4(v);                                              \
-                }                                                                                                    \
                 LOAD<half, MN, true>(w, a, row0, b, j, tix, B);                                                            \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+                ATensor ta((device half*)(xt + b * 256 + j * 64), extents<int32_t, MK, MM>(), array<int32_t, 2>{1, int32_t(a.cols)}); \
                 op.run(ta, tb, c);                                                                                   \
             }                                                                                                        \
         }                                                                                                            \

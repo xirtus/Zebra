@@ -90,6 +90,7 @@ struct Pipes {
     rmsnorm: Obj,
     rope_store: Obj,
     silu_mul: Obj,
+    to_half: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
     pair: [Obj; 2],
     attend: Obj,
@@ -145,6 +146,31 @@ pub struct MetalModel {
     neox: bool,
     name: String,
     weight_bytes: usize,
+}
+
+#[repr(C)]
+struct HalfArgs {
+    n: u32,
+    silu: u32,
+}
+
+/// The activations of `n` tokens of a tiled Metal 4 product as halves in `xh`
+/// (`silu(gate) * x` with a gate). `xh` has room for whole tiles of tokens.
+fn to_half(e: &Enc<'_>, pipes: &Pipes, x: &Buf, x_off: usize, gate: Option<&Buf>, xh: &Buf, len: usize) {
+    e.pipeline(&pipes.to_half);
+    match gate {
+        Some(g) => {
+            e.buf(0, g, 0);
+            e.buf(1, x, x_off);
+        }
+        None => {
+            e.buf(0, x, x_off);
+            e.buf(1, x, x_off);
+        }
+    }
+    e.buf(2, xh, 0);
+    e.args(3, &HalfArgs { n: len as u32, silu: gate.is_some() as u32 });
+    e.dispatch((len.div_ceil(256), 1, 1), (256, 1, 1));
 }
 
 #[repr(C)]
@@ -356,6 +382,7 @@ impl Pipes {
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             silu_mul: pipe("silu_mul")?,
+            to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?],
             attend: pipe("attend")?,
         })
@@ -382,6 +409,8 @@ pub struct MetalSeq {
     att: Buf,
     hb: Buf,
     hb2: Buf,
+    /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
+    xh: Buf,
     scores: Buf,
     tab: Buf,
     logits: Buf,
@@ -524,6 +553,7 @@ impl MetalSeq {
             att: f(batch * qd)?,
             hb: f(batch * m.ff)?,
             hb2: f(batch * m.ff)?,
+            xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
             logits: f(m.vocab)?,
@@ -550,6 +580,11 @@ impl MetalSeq {
         let nt = if many { 4 } else { 1 };
         // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
         let tiled = self.tiled(w, n);
+        // The Metal 4 ones read the activations as halves, converted here once.
+        let halves = tiled && m.pipes.mpp.is_some();
+        if halves {
+            to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
+        }
         let tile_rows = if tiled {
             let (tile, rows, toks) = m.pipes.tiled(w.kind);
             e.pipeline(tile);
@@ -560,18 +595,19 @@ impl MetalSeq {
         };
         e.buf(0, &w.buf, 0);
         // With a gate the input is silu(gate) * x (the feed-forward's middle).
-        match gate {
-            Some(g) => {
+        match (halves, gate) {
+            (true, _) => e.buf(1, &self.xh, 0),
+            (false, Some(g)) => {
                 e.buf(1, g, 0);
                 e.buf(2, x, x_off);
             }
-            None => {
+            (false, None) => {
                 e.buf(1, x, x_off);
                 e.buf(2, x, x_off);
             }
         }
         e.buf(3, y, 0);
-        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
+        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
         if tiled {
             e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
         } else {
@@ -673,7 +709,7 @@ impl MetalSeq {
             e.class(5);
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             e.class(6);
-            if self.tiled(&l.down, n) {
+            if self.tiled(&l.down, n) && m.pipes.mpp.is_none() {
                 // The tiled kernels would redo silu for every tile of rows: do it once.
                 let len = (n * m.ff) as u32;
                 e.pipeline(&m.pipes.silu_mul);
@@ -787,6 +823,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 gb.f32s_mut()[..g.len()].copy_from_slice(g);
             }
             let y = Buf::new(dev.0, n * rows * 4)?;
+            let xh = Buf::new(dev.0, n.next_multiple_of(MPP_TOKENS) * cols * 2)?;
             let sels = Sels {
                 set_pipeline: sel("setComputePipelineState:"),
                 set_buffer: sel("setBuffer:offset:atIndex:"),
@@ -797,6 +834,14 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
             let tiled = n >= 16 && matches!(kind, Kind::Q4k | Kind::Q6k);
+            let halves = tiled && pipes.mpp.is_some();
+            if halves {
+                // Here `x` is the silu side and the gate the multiplier.
+                match gate {
+                    Some(_) => to_half(&e, &pipes, &gb, 0, Some(&xb), &xh, n * cols),
+                    None => to_half(&e, &pipes, &xb, 0, None, &xh, n * cols),
+                }
+            }
             let tile_rows = if tiled {
                 let (tile, rows, toks) = pipes.tiled(kind);
                 e.pipeline(tile);
@@ -806,10 +851,10 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 (0, 0)
             };
             e.buf(0, &w, 0);
-            e.buf(1, &xb, 0);
+            e.buf(1, if halves { &xh } else { &xb }, 0);
             e.buf(2, &gb, 0);
             e.buf(3, &y, 0);
-            e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
+            e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
             if tiled {
                 e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, 4, 1));
             } else {
