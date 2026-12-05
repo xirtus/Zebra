@@ -61,10 +61,11 @@ inline void store(device float* y, constant MatArgs& a, thread float* acc, uint 
 //   words 1..4  per 64 columns: scale(lo 32), scale(hi 32), min(lo 32), min(hi 32), a byte each
 //   words 5..36 the 128 nibble bytes as ggml stores them (low nibbles = first 32
 //               columns of each 64, high nibbles = the next 32)
-// QW words a lane: one token reads 4 (a quarter SIMD group a block), several 2.
+// QW words a lane: one token reads 4 (a quarter SIMD group a block), several 1 (2
+// ran out of registers with 4 tokens: the check pass of drafting got 40% slower).
 template <int NT>
 inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    constexpr uint QW = NT == 1 ? 4 : 2;
+    constexpr uint QW = NT == 1 ? 4 : 1;
     constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
@@ -132,11 +133,57 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
 //   words 5..36   the low 4 bits of every value, column i at nibble i
 //   words 37..52  the high 2 bits of every value, column i at bits 2*(i % 16) of word 37 + i / 16
 // A value is d * scale * (q - 32).
-// QW low words a lane (8 columns each): one token reads 4 (a quarter SIMD group a
-// block), several 2.
+// Several tokens: one low word (8 columns) a lane, one block at a time.
 template <int NT>
 inline void q6k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    constexpr uint QW = NT == 1 ? 4 : 2;
+    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint tok0 = tg.x * NT;
+    uint c0 = lid * 8;
+    uint nb = a.cols / 256;
+    float acc[ROWS * NT];
+    for (uint i = 0; i < ROWS * NT; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint b = 0; b < nb; b++) {
+        float4 xl[NT];
+        float4 xh[NT];
+        float sx[NT];
+        for (uint k = 0; k < NT; k++) {
+            uint t = min(tok0 + k, a.n_tok - 1);
+            load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 4, xl[k], xh[k]);
+            sx[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w + xh[k].x + xh[k].y + xh[k].z + xh[k].w;
+        }
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device uint* blk = w + row * a.row_words + b * 53;
+            float d = as_type<float>(blk[0]);
+            uint sw = blk[1 + (lid >> 3)];
+            int sci = int((sw >> (((lid >> 1) & 3) * 8)) & 0xffu);
+            sci = sci > 127 ? sci - 256 : sci;
+            float s = d * float(sci);
+            uint lo = blk[5 + lid];
+            uint hi = (blk[37 + (lid >> 1)] >> ((lid & 1) * 16)) & 0xffffu;
+            uint4 l0 = (uint4(lo) >> uint4(0, 4, 8, 12)) & uint4(15);
+            uint4 l1 = (uint4(lo) >> uint4(16, 20, 24, 28)) & uint4(15);
+            uint4 h0 = (uint4(hi) >> uint4(0, 2, 4, 6)) & uint4(3);
+            uint4 h1 = (uint4(hi) >> uint4(8, 10, 12, 14)) & uint4(3);
+            float4 q0 = float4(l0 | (h0 << uint4(4)));
+            float4 q1 = float4(l1 | (h1 << uint4(4)));
+            for (uint k = 0; k < NT; k++) {
+                acc[r * NT + k] += s * (dot(xl[k], q0) + dot(xh[k], q1) - 32.0f * sx[k]);
+            }
+        }
+    }
+    store<NT>(y, a, acc, row0, tok0, lid);
+}
+
+// One token: QW = 4 low words a lane (8 columns each), a quarter SIMD group a block.
+template <int NT>
+inline void q6k_wide(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    constexpr uint QW = 4;
     constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
@@ -240,7 +287,7 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
 
 MAT_KERNEL(mat_q4k_1, uint, q4k_impl<1>)
 MAT_KERNEL(mat_q4k_4, uint, q4k_impl<4>)
-MAT_KERNEL(mat_q6k_1, uint, q6k_impl<1>)
+MAT_KERNEL(mat_q6k_1, uint, q6k_wide<1>)
 MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
 
 // Two products of the same input in one dispatch (gate and up, query and key):
@@ -261,7 +308,7 @@ MAT_KERNEL(mat_q6k_4, uint, q6k_impl<4>)
     }
 
 PAIR_KERNEL(pair_q4k_1, uint, q4k_impl<1>)
-PAIR_KERNEL(pair_q6k_1, uint, q6k_impl<1>)
+PAIR_KERNEL(pair_q6k_1, uint, q6k_wide<1>)
 
 #define DENSE_KERNEL(NAME, WT, NT)                                                                                   \
     kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
