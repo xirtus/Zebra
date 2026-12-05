@@ -255,8 +255,27 @@ and Zebra can serve those files directly.
   it names: `"crafts": ["ID"]` or `[{"id": "ID", "scale": 0.5}]`; without the field
   it runs the bare model, and an id the server does not hold is an error.
   `/v1/models` lists the ids. Adapters are never written into the weights: the
-  model stays in memory once, and each request can use different ones. On the CPU
-  only for now (`--cpu` on a Mac); `zebra run` takes `--craft` too.
+  model stays in memory once, and each request can use different ones. They run
+  on the CPU and on a Mac's GPU, in every kind of pass (prompt reading, drafting,
+  `--parallel` slots with different crafts each); `zebra run` takes `--craft` too.
+
+  With an adapter trained by mlx-lm (rank 8 on all seven matrices of 16 layers of
+  Llama 3.2 3B, MLX 4-bit), greedy replies of 200 tokens to three prompts equal
+  mlx-lm's character for character, on the CPU and on the GPU, with and without
+  drafting. Speed on an M5 against mlx-lm with the same adapter, unfused (tok/s,
+  median of seven alternating rounds; the record and the ranges are in
+  [docs/perf](docs/perf/MAC_M5_2026_12.md)):
+
+  | | Prompt reading, 575 tokens | Prompt reading, 54 tokens | Generation |
+  |---|---|---|---|
+  | mlx-lm, bare | 2062 | 953 | 60.0–62.4 |
+  | Zebra, bare, `--draft 0` | 1580 | 1142 | 56.3–61.5 |
+  | mlx-lm, adapter | 1632 | 670 | 54.1 |
+  | Zebra, adapter, `--draft 0` | 1381 | 968 | 54.0–55.4 |
+  | Zebra, adapter, default (drafting) | 1392 | 1010 | 54.0–78.6 |
+
+  The adapter costs Zebra 4–10% of generation speed and about 13–15% of prompt
+  reading; it costs mlx-lm 10–13% and 21–30%.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of
