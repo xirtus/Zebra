@@ -5,6 +5,7 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
+use crate::lora::{self, Mount};
 use crate::model::{Model, Saved, State};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
@@ -112,6 +113,23 @@ impl<'m, 'a> Session<'m, 'a> {
         self.state.ctx
     }
 
+    /// Runs the following requests with `set` of adapters (empty: the bare model).
+    /// A change of set forgets the cached conversation and the kept shared start:
+    /// their keys and values came from another set, which is another model. For
+    /// the same reason the outside store (`store`) is used by the bare model only.
+    pub fn mount(&mut self, set: Vec<Mount>) -> Result<(), &'static str> {
+        if lora::same(self.state.mounted(), &set) {
+            return Ok(());
+        }
+        self.state.mount(set)?;
+        self.state.reset();
+        self.history.clear();
+        self.last_prompt.clear();
+        self.to_offer.clear();
+        self.kept = None;
+        Ok(())
+    }
+
     /// Tokens of the kept shared start (0 when none).
     pub fn kept(&self) -> usize {
         self.kept.as_ref().map_or(0, |k| k.0.len())
@@ -171,7 +189,10 @@ impl<'m, 'a> Session<'m, 'a> {
             }
         }
         // A start held outside (another conversation's, or one from before a restart).
-        if let Some(store) = self.store.as_mut() {
+        // The store holds the bare model's keys and values only: with adapters
+        // mounted it is neither read nor written.
+        let bare = self.state.mounted().is_empty();
+        if let Some(store) = self.store.as_mut().filter(|_| bare) {
             let (layers, per) = self.state.kv_shape();
             let found = store.find(&ids, same, layers, per).filter(|&n| n > same && n <= ids.len() && n <= ctx);
             // What the cache holds now goes to the store first, if it is long and
@@ -218,7 +239,7 @@ impl<'m, 'a> Session<'m, 'a> {
         // A long read is worth keeping outside: the next program run, or the request
         // after another conversation's, gets it back without reading it again. It is
         // written once the reply is done, so writing does not hold up the first token.
-        if read_now >= self.store_min && self.store.is_some() {
+        if bare && read_now >= self.store_min && self.store.is_some() {
             self.to_offer = ids.clone();
         }
 
