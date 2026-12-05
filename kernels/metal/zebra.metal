@@ -14,8 +14,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define ROWS 4 // rows per SIMD group
-#define SGS 2  // SIMD groups per thread group
+#define ROWS 2 // rows per SIMD group
+#define SGS 4  // SIMD groups per thread group
 
 struct MatArgs {
     uint cols;      // columns (the activation width)
@@ -1137,7 +1137,8 @@ MPP_KERNEL(mpp_a4_s, gemm_load_a4, 16)
             c[i] = 0.0f;                                                                                             \
         }                                                                                                            \
         for (uint s = 0; s < steps; s++) {                                                                           \
-            if (sg < 4) {                                                                                            \
+            /* A SIMD group whose tokens all lie past the pass skips its products. */                                \
+            if (sg < 4 && t0 < a.n_tok) {                                                                            \
                 ATensor ta((device half*)(xt + s * 64), extents<int32_t, MK, QT>(), array<int32_t, 2>{1, int32_t(a.cols)});\
                 if ((s & 1) == 0) {                                                                                  \
                     op.run(ta, tb0, c);                                                                              \
@@ -1149,7 +1150,7 @@ MPP_KERNEL(mpp_a4_s, gemm_load_a4, 16)
             }                                                                                                        \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
         }                                                                                                            \
-        if (sg < 4) {                                                                                                \
+        if (sg < 4 && t0 < a.n_tok) {                                                                                \
             for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                        \
                 if (c.is_valid_element(i)) {                                                                         \
                     auto ix = c.get_multidimensional_index(i);                                                       \
