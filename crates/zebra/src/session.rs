@@ -76,6 +76,8 @@ pub struct Session<'m, 'a> {
     /// A prompt whose newly read part is at least this long is offered to `store`,
     /// and so is a cache this long that another conversation is about to replace.
     pub store_min: usize,
+    /// A prompt read in full by this request, offered to `store` when it is done.
+    to_offer: Vec<u32>,
 }
 
 /// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
@@ -92,7 +94,7 @@ pub trait PrefixStore {
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024 }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new() }
     }
 
     /// A session over a state made elsewhere (one that runs on a GPU, say).
@@ -204,12 +206,10 @@ impl<'m, 'a> Session<'m, 'a> {
         let mut logits = self.state.logits.to_vec();
         self.keep_shared(&ids);
         // A long read is worth keeping outside: the next program run, or the request
-        // after another conversation's, gets it back without reading it again.
-        if read_now >= self.store_min {
-            if let Some(store) = self.store.as_mut() {
-                let state = &self.state;
-                store.offer(&ids, &mut |m| state.save(m));
-            }
+        // after another conversation's, gets it back without reading it again. It is
+        // written once the reply is done, so writing does not hold up the first token.
+        if read_now >= self.store_min && self.store.is_some() {
+            self.to_offer = ids.clone();
         }
 
         let mut sampler = Sampler::new(p.temperature, p.seed);
@@ -358,6 +358,12 @@ impl<'m, 'a> Session<'m, 'a> {
     fn done(&mut self, text: String, finish: Finish, prompt_tokens: usize, cached: usize, made: usize, stats: SpecStats) -> Outcome {
         self.state.chain_greedy(false);
         self.last_spec = stats;
+        // The prompt's positions are as they were read; the reply only came after them.
+        let toks = core::mem::take(&mut self.to_offer);
+        if let (false, Some(store)) = (toks.is_empty(), self.store.as_mut()) {
+            let state = &self.state;
+            store.offer(&toks, &mut |m| state.save(m));
+        }
         Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
     }
 
