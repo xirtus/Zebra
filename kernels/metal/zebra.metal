@@ -61,30 +61,40 @@ inline void store(device float* y, constant MatArgs& a, thread float* acc, uint 
 //   words 1..4  per 64 columns: scale(lo 32), scale(hi 32), min(lo 32), min(hi 32), a byte each
 //   words 5..36 the 128 nibble bytes as ggml stores them (low nibbles = first 32
 //               columns of each 64, high nibbles = the next 32)
+// QW words a lane: one token reads 4 (a quarter SIMD group a block), several 2.
 template <int NT>
 inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    constexpr uint QW = NT == 1 ? 4 : 2;
+    constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
-    uint j = lid >> 3;
-    uint c0 = j * 64 + (lid & 7) * 4;
+    // Lane l of its block owns words QW*l .. QW*l + QW - 1 of the 32 nibble words:
+    // 4*QW columns of 64-column group j and the 4*QW columns 32 further.
+    uint l = lid % LANES;
+    uint j = (QW * l) / 8;
+    uint c0 = j * 64 + (QW * l % 8) * 4;
     uint nb = a.cols / 256;
     float acc[ROWS * NT];
     for (uint i = 0; i < ROWS * NT; i++) {
         acc[i] = 0.0f;
     }
-    for (uint b = 0; b < nb; b++) {
-        float4 xl[NT];
-        float4 xh[NT];
+    for (uint b = lid / LANES; b < nb; b += QW) {
+        float4 xl[NT][QW], xh[NT][QW];
         float sl[NT];
         float sh[NT];
         for (uint k = 0; k < NT; k++) {
             uint t = min(tok0 + k, a.n_tok - 1);
-            load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 32, xl[k], xh[k]);
-            sl[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w;
-            sh[k] = xh[k].x + xh[k].y + xh[k].z + xh[k].w;
+            float4 lo = 0.0f, hi = 0.0f;
+            for (uint u = 0; u < QW; u++) {
+                load8(x, x2, a, t, b * 256 + c0 + 4 * u, b * 256 + c0 + 32 + 4 * u, xl[k][u], xh[k][u]);
+                lo += xl[k][u];
+                hi += xh[k][u];
+            }
+            sl[k] = lo.x + lo.y + lo.z + lo.w;
+            sh[k] = hi.x + hi.y + hi.z + hi.w;
         }
         for (uint r = 0; r < ROWS; r++) {
             uint row = min(row0 + r, a.rows - 1);
@@ -97,11 +107,19 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
             float s_hi = d * float((sc >> 8) & 0xffu);
             float b_lo = -dmin * float((sc >> 16) & 0xffu);
             float b_hi = -dmin * float(sc >> 24);
-            uint q = blk[5 + lid];
-            float4 ql = float4((uint4(q) >> uint4(0, 8, 16, 24)) & uint4(15));
-            float4 qh = float4((uint4(q) >> uint4(4, 12, 20, 28)) & uint4(15));
+            float4 ql[QW], qh[QW];
+            for (uint u = 0; u < QW; u++) {
+                uint q = blk[5 + QW * l + u];
+                ql[u] = float4((uint4(q) >> uint4(0, 8, 16, 24)) & uint4(15));
+                qh[u] = float4((uint4(q) >> uint4(4, 12, 20, 28)) & uint4(15));
+            }
             for (uint k = 0; k < NT; k++) {
-                acc[r * NT + k] += s_lo * dot(xl[k], ql) + s_hi * dot(xh[k], qh) + b_lo * sl[k] + b_hi * sh[k];
+                float dl = 0.0f, dh = 0.0f;
+                for (uint u = 0; u < QW; u++) {
+                    dl += dot(xl[k][u], ql[u]);
+                    dh += dot(xh[k][u], qh[u]);
+                }
+                acc[r * NT + k] += s_lo * dl + s_hi * dh + b_lo * sl[k] + b_hi * sh[k];
             }
         }
     }
