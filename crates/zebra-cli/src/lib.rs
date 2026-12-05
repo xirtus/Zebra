@@ -28,7 +28,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -60,6 +60,9 @@ struct Opts {
     draft_exact: bool,
     /// zebra serve: requests that may run at the same time (one session each).
     parallel: usize,
+    /// zebra serve --no-think: Qwen3-style models answer without a thinking block unless
+    /// a request sets `chat_template_kwargs.enable_thinking` to true.
+    no_think: bool,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -81,7 +84,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, no_think: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -112,6 +115,11 @@ fn opts(args: &[String]) -> Opts {
             }
             "--draft-exact" | "--exact" => {
                 o.draft_exact = true;
+                i += 1;
+                continue;
+            }
+            "--no-think" => {
+                o.no_think = true;
                 i += 1;
                 continue;
             }
@@ -468,6 +476,7 @@ fn serve_cmd(path: &str, o: Opts) {
         ctx,
         timeout: std::time::Duration::from_secs(o.timeout),
         served: std::sync::atomic::AtomicUsize::new(0),
+        think: !o.no_think,
     }));
     serve::serve(server, &o.host, o.port);
 }

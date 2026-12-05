@@ -34,6 +34,8 @@ pub struct Server {
     /// Longest a request may take, queueing included.
     pub timeout: Duration,
     pub served: AtomicUsize,
+    /// Whether ChatML models may think when a request does not say (`--no-think` sets false).
+    pub think: bool,
 }
 
 /// Watches whether the client is still there, without blocking or taking data.
@@ -303,7 +305,19 @@ impl Server {
         let prompt = if is_chat {
             let Some(msgs) = b.get("messages").and_then(|m| m.arr()) else { return error(stream, 400, "messages is required") };
             let msgs: Vec<Message> = msgs.iter().map(Message::from_json).collect();
-            chat::render(self.family, &msgs, tools, true)
+            // Same switch as the Qwen3 template and vLLM/mlx-lm servers:
+            // chat_template_kwargs.enable_thinking (or a top-level enable_thinking).
+            let think = b
+                .get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+                .or_else(|| b.get("enable_thinking"))
+                .and_then(|v| v.bool())
+                .unwrap_or(self.think);
+            let mut p = chat::render(self.family, &msgs, tools, true);
+            if !think && self.family == Family::ChatMl {
+                p.push_str(chat::NO_THINK);
+            }
+            p
         } else {
             match b.get("prompt") {
                 Some(Json::Str(s)) => s.clone(),

@@ -117,6 +117,10 @@ fn call_json(c: &ToolCall, args_key: &str) -> String {
 
 /// The prompt text for `msgs` (without BOS: the tokenizer adds it), ending with the
 /// assistant's turn opened when `generate` is set.
+/// Appended after the assistant header to answer without thinking: what the Qwen3
+/// chat template writes when `enable_thinking` is false.
+pub const NO_THINK: &str = "<think>\n\n</think>\n\n";
+
 pub fn render(f: Family, msgs: &[Message], tools: &[Json], generate: bool) -> String {
     let mut out = String::new();
     let mut system: String = msgs.iter().filter(|m| m.role == "system").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
