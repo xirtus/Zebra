@@ -110,6 +110,11 @@ struct Pipes {
     mpp_small: Option<[Obj; 3]>,
     /// The long-pass Metal 4 kernels with the unpacking overlapped: eight SIMD groups.
     mppw: Option<[Obj; 3]>,
+    /// Long-pass Metal 4 kernels for MLX 4-bit weights after MLX's staged schedule
+    /// (`prefill.metal`): 64 and 128 tokens by 64 rows a thread group.
+    staged: Option<[Obj; 2]>,
+    /// Which long-pass kernel A4 products take (ZEBRA_METAL_GEMM).
+    choice: GemmChoice,
     rmsnorm: Obj,
     rope_store: Obj,
     qkv_prep: Obj,
@@ -138,6 +143,39 @@ struct Pipes {
     /// A shared step's rope and chunked attention for every sequence in one dispatch
     /// each (rope_store_m, attend_part_m, attend_join_m); ZEBRA_STEP_BATCH=0 is off.
     members: Option<[Obj; 3]>,
+}
+
+/// The long-pass kernel of MLX 4-bit products: `mppw` (128 tokens x 32 rows, four
+/// SIMD groups unpacking while four multiply), or the staged ones of `prefill.metal`
+/// with 64 (`s64`) or 128 (`s128`) tokens by 64 rows. ZEBRA_METAL_GEMM picks one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GemmChoice {
+    Mppw,
+    S64,
+    S128,
+}
+
+impl GemmChoice {
+    pub fn parse(s: &str) -> Option<GemmChoice> {
+        match s {
+            "mppw" => Some(GemmChoice::Mppw),
+            "s64" | "staged" => Some(GemmChoice::S64),
+            "s128" => Some(GemmChoice::S128),
+            _ => None,
+        }
+    }
+
+    fn from_env() -> GemmChoice {
+        match std::env::var("ZEBRA_METAL_GEMM") {
+            Ok(v) => GemmChoice::parse(&v).unwrap_or_else(|| {
+                eprintln!("[zebra] ZEBRA_METAL_GEMM={v}: not one of mppw, s64, s128; using {:?}", GemmChoice::DEFAULT);
+                GemmChoice::DEFAULT
+            }),
+            Err(_) => GemmChoice::DEFAULT,
+        }
+    }
+
+    const DEFAULT: GemmChoice = GemmChoice::Mppw;
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
@@ -183,7 +221,14 @@ impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
     /// groups (128 threads) owns.
     /// ... and the SIMD groups of a thread group.
-    fn tiled(&self, kind: Kind, n: usize) -> (&Obj, (usize, usize, usize)) {
+    fn tiled(&self, kind: Kind, n: usize, rows: usize) -> (&Obj, (usize, usize, usize)) {
+        if let (Some(p), Kind::A4, true, true) = (&self.staged, kind, n > MPP_SMALL_TOKENS, rows % 64 == 0) {
+            match self.choice {
+                GemmChoice::S64 => return (&p[0], (64, 64, 4)),
+                GemmChoice::S128 => return (&p[1], (64, 128, 4)),
+                GemmChoice::Mppw => {}
+            }
+        }
         match (&self.mpp, &self.mpp_small, &self.mppw) {
             (Some(_), Some(p), _) if n <= MPP_SMALL_TOKENS => (&p[kind_index(kind)], (MPP_ROWS, MPP_SMALL_TOKENS, 4)),
             (Some(_), _, Some(p)) => (&p[kind_index(kind)], (MPP_ROWS, MPP_TOKENS, 8)),
@@ -579,7 +624,10 @@ impl Pipes {
             }
             Ok(p)
         };
+        let staged = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { None } else { Self::build_staged(dev) };
         Ok(Pipes {
+            staged,
+            choice: GemmChoice::from_env(),
             mat: [
                 [pipe("mat_q4k_1")?, pipe("mat_q4k_4")?],
                 [pipe("mat_q6k_1")?, pipe("mat_q6k_4")?],
@@ -630,6 +678,40 @@ impl Pipes {
     }
 }
 
+impl Pipes {
+    /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
+    /// were asked for) where the system does not compile them.
+    unsafe fn build_staged(dev: Id) -> Option<[Obj; 2]> {
+        let asked = std::env::var("ZEBRA_METAL_GEMM").is_ok_and(|v| v.starts_with('s'));
+        let src = nsstring(crate::PREFILL_KERNELS);
+        let mut err: Id = std::ptr::null_mut();
+        let lib = Obj(msg!(Id; dev, sel("newLibraryWithSource:options:error:"), Id: src.0, Id: std::ptr::null_mut(), *mut Id: &mut err));
+        if lib.0.is_null() {
+            if asked {
+                eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
+            }
+            return None;
+        }
+        let pipe = |name: &str| -> Option<Obj> {
+            let n = nsstring(name);
+            let f = Obj(msg!(Id; lib.0, sel("newFunctionWithName:"), Id: n.0));
+            if f.0.is_null() {
+                return None;
+            }
+            let mut err: Id = std::ptr::null_mut();
+            let p = Obj(msg!(Id; dev, sel("newComputePipelineStateWithFunction:error:"), Id: f.0, *mut Id: &mut err));
+            if p.0.is_null() {
+                if asked {
+                    eprintln!("[zebra] prefill.metal {name}: {}", error_text(err));
+                }
+                return None;
+            }
+            Some(p)
+        };
+        Some([pipe("mpps_a4")?, pipe("mpps2_a4")?])
+    }
+}
+
 /// One sequence on the device: its activations, scratch and key/value cache.
 pub struct MetalSeq {
     m: Arc<MetalModel>,
@@ -677,6 +759,9 @@ pub struct MetalSeq {
     /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
     xh: Buf,
     scores: Buf,
+    /// Tokens the attention scratch has room for (`batch`, or 16 where prompt passes
+    /// attend on the matrix units).
+    scratch: usize,
     tab: Buf,
     /// Logits of the last pass (one token's, or every token's when asked for).
     logits: Buf,
@@ -940,7 +1025,10 @@ impl MetalSeq {
         let ctx = ctx.max(1);
         let (d, qd, kvd) = (m.dim, m.heads * m.hd, m.kv_heads * m.hd);
         // The attention scratch is [token][head][ctx] floats: keep it under 256 MiB.
-        let fit = (256usize << 20) / (m.heads * ctx * 4).max(1);
+        // Prompt passes of 16 tokens and more attend on the matrix units, which need
+        // no scratch: there it is sized for 16 tokens and does not bound the pass.
+        let tile_att = m.pipes.attend_tile.is_some() && (m.hd == 64 || m.hd == 128);
+        let fit = if tile_att { usize::MAX } else { (256usize << 20) / (m.heads * ctx * 4).max(1) };
         // Tokens a pass: 128 with the Metal 4 prompt kernels (M5: 716 against 663 tok/s
         // at 64), 64 with the others.
         let dflt = if m.pipes.mpp.is_some() { 128 } else { 64 };
@@ -950,6 +1038,7 @@ impl MetalSeq {
         if batch >= 4 {
             batch -= batch % 4;
         }
+        let scratch = if tile_att { batch.min(16) } else { batch };
         let dev = m.dev.0;
         let f = |n: usize| Buf::new(dev, n * 4);
         Ok(MetalSeq {
@@ -968,7 +1057,8 @@ impl MetalSeq {
             mh2: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
             mo: f(batch * m.moe_shape.1 * d)?,
             xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
-            scores: f(batch * m.heads * cap)?,
+            scores: f(scratch * m.heads * cap)?,
+            scratch,
             tab: f(batch * m.hd)?,
             logits: f(m.vocab)?,
             kc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
@@ -1041,7 +1131,7 @@ impl MetalSeq {
             to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
         }
         let tile_rows = if tiled {
-            let (tile, shape) = m.pipes.tiled(w.kind, n);
+            let (tile, shape) = m.pipes.tiled(w.kind, n, w.rows);
             e.pipeline(tile);
             shape
         } else if exact {
@@ -1092,7 +1182,7 @@ impl MetalSeq {
         }
         self.kc = kc;
         self.vc = vc;
-        self.scores = Buf::new(dev, self.batch * m.heads * cap * 4).expect("Metal: attention scratch");
+        self.scores = Buf::new(dev, self.scratch * m.heads * cap * 4).expect("Metal: attention scratch");
         self.cap = cap;
     }
 
@@ -1828,13 +1918,39 @@ impl Accel for MetalSeq {
 /// Runs one matrix kernel alone: `y[t] = W x[t]` for `x.len() / cols` tokens, with
 /// the gated input `silu(x) * gate` when `gate` is given. For the kernel tests.
 pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u8], x: &[f32], gate: Option<&[f32]>) -> Result<Vec<f32>, String> {
+    probe_mat_with(None, ty, cols, rows, data, x, gate)
+}
+
+/// `probe_mat` with the long-pass kernel of MLX 4-bit products named (`mppw`, `s64`,
+/// `s128`) instead of read from ZEBRA_METAL_GEMM. Errs if a staged kernel is named
+/// and the system did not compile `prefill.metal`.
+pub fn probe_mat_with(choice: Option<&str>, ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u8], x: &[f32], gate: Option<&[f32]>) -> Result<Vec<f32>, String> {
+    let r = run_mat(choice, ty, cols, rows, data, x, gate, 0)?;
+    Ok(r.0)
+}
+
+/// GPU seconds of one `n`-token product through a `rows` x `cols` matrix (the median
+/// of `reps` command buffers, after two to warm up), with the named long-pass kernel.
+/// For prompt-reading benchmarks (examples/prefill_gemm.rs).
+pub fn bench_mat(choice: Option<&str>, ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u8], x: &[f32], reps: usize) -> Result<f64, String> {
+    Ok(run_mat(choice, ty, cols, rows, data, x, None, reps.max(1))?.1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mat(choice: Option<&str>, ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u8], x: &[f32], gate: Option<&[f32]>, reps: usize) -> Result<(Vec<f32>, f64), String> {
     let n = x.len() / cols;
     objc::pool(|| {
         // SAFETY: plain Metal calls with checked results.
         unsafe {
             let dev = MTLCreateSystemDefaultDevice_checked()?;
             let queue = Obj(msg!(Id; dev.0, sel("newCommandQueue")));
-            let pipes = Pipes::build(dev.0)?;
+            let mut pipes = Pipes::build(dev.0)?;
+            if let Some(c) = choice {
+                pipes.choice = GemmChoice::parse(c).ok_or_else(|| format!("unknown kernel choice {c}"))?;
+                if pipes.choice != GemmChoice::Mppw && pipes.staged.is_none() {
+                    return Err(format!("{c}: prefill.metal did not compile on this system (run with ZEBRA_METAL_GEMM={c} to see why)"));
+                }
+            }
             let kind = Kind::of(ty);
             let mut w = Buf::new(dev.0, kind.row_bytes(cols) * rows)?;
             repack::repack(ty, cols, rows, data, w.bytes_mut(), 2);
@@ -1852,38 +1968,54 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
                 set_bytes: sel("setBytes:length:atIndex:"),
                 dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
             };
-            let e = Enc::begin(queue.0, &sels, false);
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
             let tiled = n >= pipes.gemm_min() && matches!(kind, Kind::Q4k | Kind::Q6k | Kind::A4);
             let halves = tiled && pipes.mpp.is_some();
-            if halves {
-                // Here `x` is the silu side and the gate the multiplier.
-                match gate {
-                    Some(_) => to_half(&e, &pipes, &gb, 0, Some(&xb), &xh, n * cols),
-                    None => to_half(&e, &pipes, &xb, 0, None, &xh, n * cols),
+            let encode = |e: &Enc<'_>, convert: bool| {
+                if halves && convert {
+                    // Here `x` is the silu side and the gate the multiplier.
+                    match gate {
+                        Some(_) => to_half(e, &pipes, &gb, 0, Some(&xb), &xh, n * cols),
+                        None => to_half(e, &pipes, &xb, 0, None, &xh, n * cols),
+                    }
+                }
+                let tile_rows = if tiled {
+                    let (tile, shape) = pipes.tiled(kind, n, rows);
+                    e.pipeline(tile);
+                    shape
+                } else {
+                    e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
+                    (0, 0, 0)
+                };
+                e.buf(0, &w, 0);
+                e.buf(1, if halves { &xh } else { &xb }, 0);
+                e.buf(2, &gb, 0);
+                e.buf(3, &y, 0);
+                e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
+                if tiled {
+                    e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
+                } else {
+                    e.dispatch((n.div_ceil(nt), rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
+                }
+            };
+            let e = Enc::begin(queue.0, &sels, false);
+            encode(&e, true);
+            e.finish();
+            let out = y.f32s()[..n * rows].to_vec();
+            let mut secs = Vec::new();
+            for i in 0..reps + 2 {
+                let e = Enc::begin(queue.0, &sels, false);
+                encode(&e, false);
+                let cb = e.commit();
+                wait(&cb);
+                let t = msg!(f64; cb.0, sel("GPUEndTime")) - msg!(f64; cb.0, sel("GPUStartTime"));
+                if i >= 2 {
+                    secs.push(t);
                 }
             }
-            let tile_rows = if tiled {
-                let (tile, shape) = pipes.tiled(kind, n);
-                e.pipeline(tile);
-                shape
-            } else {
-                e.pipeline(&pipes.mat[kind_index(kind)][many as usize]);
-                (0, 0, 0)
-            };
-            e.buf(0, &w, 0);
-            e.buf(1, if halves { &xh } else { &xb }, 0);
-            e.buf(2, &gb, 0);
-            e.buf(3, &y, 0);
-            e.args(4, &MatArgs { cols: cols as u32, rows: rows as u32, n_tok: n as u32, acc: 0, row_words: kind.row_words(cols) as u32, silu: (gate.is_some() && !halves) as u32, pad: [0; 2] });
-            if tiled {
-                e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
-            } else {
-                e.dispatch((n.div_ceil(nt), rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
-            }
-            e.finish();
-            Ok(y.f32s()[..n * rows].to_vec())
+            secs.sort_by(|a, b| a.total_cmp(b));
+            Ok((out, secs.get(secs.len() / 2).copied().unwrap_or(0.0)))
         }
     })
 }

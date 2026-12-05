@@ -27,6 +27,10 @@ fn no_device(e: &str) -> bool {
 }
 
 fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
+    mat_case_with(None, ty, cols, rows, n, gated)
+}
+
+fn mat_case_with(choice: Option<&str>, ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
     let mut seed = 0x1234_5678_9abc_def1u64 ^ ((cols * 31 + rows * 7 + n) as u64);
     let rb = ty.row_bytes(cols);
     let mut src = vec![0u8; rows * rb];
@@ -52,9 +56,13 @@ fn mat_case(ty: GgmlType, cols: usize, rows: usize, n: usize, gated: bool) {
     }
     let x: Vec<f32> = (0..n * cols).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
     let gate: Vec<f32> = (0..n * cols).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
-    let got = match zebra_metal::probe_mat(ty, cols, rows, &src, &x, gated.then_some(&gate[..])) {
+    let got = match zebra_metal::probe_mat_with(choice, ty, cols, rows, &src, &x, gated.then_some(&gate[..])) {
         Ok(v) => v,
         Err(e) if no_device(&e) => return,
+        Err(e) if e.contains("prefill.metal did not compile") && std::env::var("ZEBRA_METAL4_REQUIRED").as_deref() != Ok("1") => {
+            eprintln!("skipped: {e}");
+            return;
+        }
         Err(e) => panic!("{e}"),
     };
     let kind = Kind::of(ty);
@@ -102,6 +110,20 @@ fn matrix_kernels_match_the_reference() {
         mat_case(ty, cols, 13, 1, true);
         mat_case(ty, cols, 13, 5, true);
         mat_case(ty, cols, 45, 37, true);
+    }
+}
+
+/// The staged long-pass kernels of MLX 4-bit products (prefill.metal): edge tiles of
+/// tokens, several tiles of rows and tokens, the gated input and adding to y.
+#[test]
+fn staged_prompt_kernels_match_the_reference() {
+    for choice in ["s64", "s128"] {
+        for (cols, rows) in [(512, 64), (256, 192), (1024, 128)] {
+            for n in [17, 64, 70, 130, 257] {
+                mat_case_with(Some(choice), GgmlType::A4_64, cols, rows, n, false);
+            }
+        }
+        mat_case_with(Some(choice), GgmlType::A4_64, 512, 128, 100, true);
     }
 }
 

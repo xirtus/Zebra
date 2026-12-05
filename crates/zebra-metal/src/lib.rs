@@ -16,7 +16,11 @@ mod objc;
 mod gpu;
 
 #[cfg(target_os = "macos")]
-pub use gpu::{probe_mat, MetalModel, MetalSeq};
+pub use gpu::{bench_mat, probe_mat, probe_mat_with, MetalModel, MetalSeq};
 
 /// The kernels' source text.
 pub const KERNELS: &str = include_str!("../../../kernels/metal/zebra.metal");
+
+/// The long-prompt products of MLX 4-bit weights, compiled as a library of their own
+/// (Metal 4 only; without them the kernels of `KERNELS` are used).
+pub const PREFILL_KERNELS: &str = include_str!("../../../kernels/metal/prefill.metal");
