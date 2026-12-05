@@ -114,6 +114,11 @@ struct Pipes {
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
+/// Rows a thread group of the matrix-vector kernels covers and its SIMD groups
+/// (ROWS * SGS and SGS in the kernel source).
+const MV_ROWS: usize = 8;
+const MV_SGS: usize = 4;
+
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
 const DCH: usize = 64;
 const MPP_ROWS: usize = 32;
@@ -751,7 +756,7 @@ impl MetalSeq {
                 }
                 e.buf(3, y, t * w.rows * 4);
                 e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
-                e.dispatch((1, w.rows.div_ceil(8), 1), (32, 2, 1));
+                e.dispatch((1, w.rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
             }
             return;
         }
@@ -789,7 +794,7 @@ impl MetalSeq {
         if tiled {
             e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
         } else {
-            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(8), 1), (32, 2, 1));
+            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
         }
     }
 
@@ -835,7 +840,7 @@ impl MetalSeq {
         e.buf(5, &w1.buf, 0);
         e.buf(6, y1, 0);
         e.args(7, &args(w1));
-        e.dispatch((1, w0.rows.div_ceil(8) + w1.rows.div_ceil(8), 1), (32, 2, 1));
+        e.dispatch((1, w0.rows.div_ceil(MV_ROWS) + w1.rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
     }
 
     /// `y[i] = w[i] x` for one token through three block-format matrices of one kind
@@ -851,7 +856,7 @@ impl MetalSeq {
             e.buf(if i == 0 { 3 } else { at + 1 }, yi, 0);
             e.args(if i == 0 { 4 } else { at + 2 }, &args(wi));
         }
-        e.dispatch((1, w.iter().map(|w| w.rows.div_ceil(8)).sum(), 1), (32, 2, 1));
+        e.dispatch((1, w.iter().map(|w| w.rows.div_ceil(MV_ROWS)).sum(), 1), (32, MV_SGS, 1));
     }
 
     fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
@@ -1230,7 +1235,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             if tiled {
                 e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
             } else {
-                e.dispatch((n.div_ceil(nt), rows.div_ceil(8), 1), (32, 2, 1));
+                e.dispatch((n.div_ceil(nt), rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
             }
             e.finish();
             Ok(y.f32s()[..n * rows].to_vec())

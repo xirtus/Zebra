@@ -14,8 +14,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define ROWS 4 // rows per SIMD group
-#define SGS 2  // SIMD groups per thread group
+#define ROWS 2 // rows per SIMD group
+#define SGS 4  // SIMD groups per thread group
 
 struct MatArgs {
     uint cols;      // columns (the activation width)
