@@ -132,46 +132,59 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
 //   words 5..36   the low 4 bits of every value, column i at nibble i
 //   words 37..52  the high 2 bits of every value, column i at bits 2*(i % 16) of word 37 + i / 16
 // A value is d * scale * (q - 32).
+// QW low words a lane (8 columns each): one token reads 4 (a quarter SIMD group a
+// block), several 2.
 template <int NT>
 inline void q6k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    constexpr uint QW = NT == 1 ? 4 : 2;
+    constexpr uint LANES = 32 / QW; // lanes a block
     uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
-    uint c0 = lid * 8;
+    uint m0 = (lid % LANES) * QW; // first low word (and 8-column group) of this lane
     uint nb = a.cols / 256;
     float acc[ROWS * NT];
     for (uint i = 0; i < ROWS * NT; i++) {
         acc[i] = 0.0f;
     }
-    for (uint b = 0; b < nb; b++) {
-        float4 xl[NT];
-        float4 xh[NT];
-        float sx[NT];
+    for (uint b = lid / LANES; b < nb; b += QW) {
+        float4 xl[NT][QW], xh[NT][QW];
+        float sx[NT][QW / 2];
         for (uint k = 0; k < NT; k++) {
             uint t = min(tok0 + k, a.n_tok - 1);
-            load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 4, xl[k], xh[k]);
-            sx[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w + xh[k].x + xh[k].y + xh[k].z + xh[k].w;
+            for (uint u = 0; u < QW; u++) {
+                uint c = b * 256 + (m0 + u) * 8;
+                load8(x, x2, a, t, c, c + 4, xl[k][u], xh[k][u]);
+            }
+            // Sums of x per 16-column sub-block (one scale each).
+            for (uint v = 0; v < QW / 2; v++) {
+                float4 t4 = xl[k][2 * v] + xh[k][2 * v] + xl[k][2 * v + 1] + xh[k][2 * v + 1];
+                sx[k][v] = t4.x + t4.y + t4.z + t4.w;
+            }
         }
         for (uint r = 0; r < ROWS; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device uint* blk = w + row * a.row_words + b * 53;
             float d = as_type<float>(blk[0]);
-            uint sw = blk[1 + (lid >> 3)];
-            int sci = int((sw >> (((lid >> 1) & 3) * 8)) & 0xffu);
-            sci = sci > 127 ? sci - 256 : sci;
-            float s = d * float(sci);
-            uint lo = blk[5 + lid];
-            uint hi = (blk[37 + (lid >> 1)] >> ((lid & 1) * 16)) & 0xffffu;
-            uint4 l0 = (uint4(lo) >> uint4(0, 4, 8, 12)) & uint4(15);
-            uint4 l1 = (uint4(lo) >> uint4(16, 20, 24, 28)) & uint4(15);
-            uint4 h0 = (uint4(hi) >> uint4(0, 2, 4, 6)) & uint4(3);
-            uint4 h1 = (uint4(hi) >> uint4(8, 10, 12, 14)) & uint4(3);
-            float4 q0 = float4(l0 | (h0 << uint4(4)));
-            float4 q1 = float4(l1 | (h1 << uint4(4)));
-            for (uint k = 0; k < NT; k++) {
-                acc[r * NT + k] += s * (dot(xl[k], q0) + dot(xh[k], q1) - 32.0f * sx[k]);
+            for (uint v = 0; v < QW / 2; v++) {
+                uint sub = m0 / 2 + v; // 16-column sub-block 0..15
+                int sci = int((blk[1 + (sub >> 2)] >> ((sub & 3) * 8)) & 0xffu);
+                sci = sci > 127 ? sci - 256 : sci;
+                float s = d * float(sci);
+                uint hi = blk[37 + sub];
+                float4 q[4];
+                for (uint u = 0; u < 2; u++) {
+                    uint lo = blk[5 + 2 * sub + u];
+                    uint hu = hi >> (16 * u);
+                    q[2 * u] = float4(((uint4(lo) >> uint4(0, 4, 8, 12)) & uint4(15)) | (((uint4(hu) >> uint4(0, 2, 4, 6)) & uint4(3)) << uint4(4)));
+                    q[2 * u + 1] = float4(((uint4(lo) >> uint4(16, 20, 24, 28)) & uint4(15)) | (((uint4(hu) >> uint4(8, 10, 12, 14)) & uint4(3)) << uint4(4)));
+                }
+                for (uint k = 0; k < NT; k++) {
+                    float dq = dot(xl[k][2 * v], q[0]) + dot(xh[k][2 * v], q[1]) + dot(xl[k][2 * v + 1], q[2]) + dot(xh[k][2 * v + 1], q[3]);
+                    acc[r * NT + k] += s * (dq - 32.0f * sx[k][v]);
+                }
             }
         }
     }
