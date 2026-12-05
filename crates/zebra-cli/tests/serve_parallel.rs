@@ -36,7 +36,19 @@ fn parallel_requests_answer_as_they_do_alone() {
         return;
     }
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let child = Command::new(env!("CARGO_BIN_EXE_zebra"))
+    // Under a cross runner (CI's qemu-aarch64) the server binary needs the same
+    // runner the test itself was started with; the kernel cannot run it directly.
+    let runner = std::env::vars().find(|(k, _)| k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER")).map(|(_, v)| v);
+    let mut cmd = match &runner {
+        Some(r) => {
+            let mut parts = r.split_whitespace();
+            let mut c = Command::new(parts.next().expect("empty runner"));
+            c.args(parts).arg(env!("CARGO_BIN_EXE_zebra"));
+            c
+        }
+        None => Command::new(env!("CARGO_BIN_EXE_zebra")),
+    };
+    let child = cmd
         .args(["serve", fix.to_str().unwrap(), "--port", &port.to_string(), "--parallel", "4", "--exact", "-c", "64"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -45,7 +57,7 @@ fn parallel_requests_answer_as_they_do_alone() {
     let _server = Server(child);
     let t = Instant::now();
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(t.elapsed() < Duration::from_secs(30), "server did not start");
+        assert!(t.elapsed() < Duration::from_secs(60), "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
     let prompts = ["the cat sat", "a b c d e f", "once upon a time there", "zebra"];
