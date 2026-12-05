@@ -242,19 +242,33 @@ struct NormArgs {
     uint pad1;
 };
 
-// y = x * w / sqrt(mean(x^2) + eps), one SIMD group per token.
+// y = x * w / sqrt(mean(x^2) + eps), one thread group of NORM_THREADS per token: a
+// single SIMD group walking 3072 values one after another made every norm a long
+// serial wait while generating, 57 times a token.
+#define NORM_THREADS 256
+
 kernel void rmsnorm(const device float* x [[buffer(0)]], const device float* w [[buffer(1)]],
                     device float* y [[buffer(2)]], constant NormArgs& a [[buffer(3)]],
-                    uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_simdgroup]]) {
+                    uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                    uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float part[NORM_THREADS / 32];
     const device float* xp = x + tg.x * a.n;
     device float* yp = y + tg.x * a.n;
     float ss = 0.0f;
-    for (uint i = lid; i < a.n; i += 32) {
+    for (uint i = tix; i < a.n; i += NORM_THREADS) {
         ss += xp[i] * xp[i];
     }
     ss = simd_sum(ss);
+    if (lid == 0) {
+        part[sgi] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0.0f;
+    for (uint i = 0; i < NORM_THREADS / 32; i++) {
+        ss += part[i];
+    }
     float inv = 1.0f / sqrt(ss / float(a.n) + a.eps);
-    for (uint i = lid; i < a.n; i += 32) {
+    for (uint i = tix; i < a.n; i += NORM_THREADS) {
         yp[i] = xp[i] * inv * w[i];
     }
 }

@@ -429,7 +429,9 @@ impl<'a> Enc<'a> {
     }
 
     /// Ends the encoder, runs the buffer and waits for it.
-    fn flush(&self) {
+    /// Ends, commits and waits for the open command buffer; returns the seconds the
+    /// GPU spent on it.
+    fn flush(&self) -> f64 {
         // SAFETY: the buffer and encoder opened by `open`.
         unsafe {
             msg!((); self.enc.get(), sel("endEncoding"));
@@ -441,6 +443,9 @@ impl<'a> Enc<'a> {
                 let err: Id = msg!(Id; self.cb.get(), sel("error"));
                 panic!("Metal pass failed (status {status}): {}", error_text(err));
             }
+            let start: f64 = msg!(f64; self.cb.get(), sel("GPUStartTime"));
+            let end: f64 = msg!(f64; self.cb.get(), sel("GPUEndTime"));
+            end - start
         }
     }
 
@@ -450,9 +455,8 @@ impl<'a> Enc<'a> {
         if let Some(t) = &self.timing {
             let mut t = t.borrow_mut();
             if t.0 != c {
-                self.flush();
-                let (old, since) = (t.0, t.1);
-                t.2[old] += since.elapsed().as_secs_f64();
+                let old = t.0;
+                t.2[old] += self.flush();
                 self.open();
                 t.0 = c;
                 t.1 = Instant::now();
@@ -462,10 +466,10 @@ impl<'a> Enc<'a> {
 
     /// Runs what is left; returns the per-class seconds when profiling.
     fn finish(self) -> Option<[f64; CLASSES.len()]> {
-        self.flush();
+        let gpu = self.flush();
         self.timing.map(|t| {
             let mut t = t.into_inner();
-            t.2[t.0] += t.1.elapsed().as_secs_f64();
+            t.2[t.0] += gpu;
             t.2
         })
     }
@@ -602,7 +606,7 @@ impl MetalSeq {
         e.buf(1, &m.norms, which * m.dim * 4);
         e.buf(2, y, 0);
         e.args(3, &NormArgs { n: m.dim as u32, eps: m.eps, pad: [0; 2] });
-        e.dispatch((n, 1, 1), (32, 1, 1));
+        e.dispatch((n, 1, 1), (256, 1, 1));
     }
 
     fn encode(&mut self, e: &Enc<'_>, pos: usize, n: usize, all: bool, last: bool) {
@@ -799,7 +803,7 @@ impl Drop for MetalSeq {
         if let Some(p) = &self.profile {
             let total: f64 = p.secs.iter().sum();
             if p.passes > 0 && total > 0.0 {
-                eprintln!("[zebra] Metal profile: {} passes, {} tokens, {:.3} s (each class in its own command buffers)", p.passes, p.tokens, total);
+                eprintln!("[zebra] Metal profile: {} passes, {} tokens, {:.3} s of GPU time (each class in its own command buffers)", p.passes, p.tokens, total);
                 for (name, s) in CLASSES.iter().zip(p.secs) {
                     eprintln!("[zebra]   {name:<11} {:>8.1} ms  {:>5.1}%", s * 1e3, s / total * 100.0);
                 }
