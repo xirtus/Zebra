@@ -136,7 +136,13 @@ flowchart TB
 - **Speculative decoding.** Zebra looks for the current text earlier in the
   conversation and guesses that what followed before will follow again. One
   pass over the weights then checks every guess. Wrong guesses cost almost
-  nothing, and the output is identical either way.
+  nothing. On the CPU, and on a Mac's GPU with `--draft-exact`, the output is
+  identical either way. On a Mac's GPU by default the checking pass runs on the
+  matrix units in half precision, which is much faster on text that repeats,
+  but it rounds slightly differently from plain decoding: where the two best
+  next tokens score within 0.05 of each other, Zebra redoes that token the plain
+  way, yet a near-tie closer than about 0.001 can very rarely still go the
+  other way later in the text.
 - **Flash-style prompt attention.** Sixteen queries share every key and value
   load, with an online softmax, so long prompts do not stall on attention.
 - **f16 memory cache.** Keys and values are stored as halves, which halves both
@@ -170,6 +176,9 @@ and Zebra can serve those files directly.
 
 - `--draft N` sets how many tokens speculative decoding guesses at most (default 8;
   `0` turns it off). The API takes `"draft"` per request.
+- `--draft-exact` (or `ZEBRA_DRAFT_EXACT=1`) makes the GPU's checking passes use
+  the same arithmetic as plain decoding, so the text is always the same as with
+  `--draft 0`. On an M5 it is not faster than `--draft 0`; the default is.
 - `--timeout SECS` caps each request (default 600). Every request prints one log
   line: prompt and cached tokens, reply length, queue time and tok/s.
 - `--no-pack` keeps the file layout; `ZEBRA_NO_MMAP=1` reads the file instead of

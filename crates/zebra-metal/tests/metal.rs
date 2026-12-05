@@ -182,3 +182,33 @@ fn model_matches_the_cpu() {
     let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
     assert!(diff(&got, &want) < 5e-3 * peak, "long prompt: differs by {}", diff(&got, &want));
 }
+
+/// Exact drafting: a check pass (every token's logits) gives bit for bit the logits
+/// the one-token passes give, so drafted text equals plain decoding's.
+#[test]
+fn exact_check_passes_equal_one_token_passes() {
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    gm.set_exact_drafting(true);
+    let pool = zebra::host::Threads::new(2);
+    let toks = [1u32, 300, 301, 7, 42, 299, 3, 260, 5, 17, 290, 11, 12];
+    // The same prompt pass for both, then one token at a time against one check pass.
+    let mut one = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    m.prefill(&pool, &mut one, &toks[..4]);
+    let mut rows = Vec::new();
+    for &t in &toks[4..] {
+        rows.extend_from_slice(m.forward(&pool, &mut one, t));
+    }
+    let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    m.prefill(&pool, &mut b, &toks[..4]);
+    let all = m.verify(&pool, &mut b, &toks[4..]);
+    let want = &rows[..];
+    let worst = all.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(all == want, "check pass differs from one-token passes by up to {worst}");
+}

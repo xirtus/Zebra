@@ -99,6 +99,8 @@ struct Pipes {
     pair: [Obj; 3],
     /// The same for three matrices (query, key, value).
     triple: [Obj; 3],
+    /// Two tokens with the one-token arithmetic (exact drafting's check passes).
+    exact: [Obj; 3],
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
@@ -171,6 +173,9 @@ pub struct MetalModel {
     neox: bool,
     name: String,
     weight_bytes: usize,
+    /// Exact drafting: check passes (passes that return every token's logits) use
+    /// the one-token arithmetic, so drafted text always equals plain decoding's.
+    exact: std::sync::atomic::AtomicBool,
 }
 
 #[repr(C)]
@@ -316,6 +321,7 @@ impl MetalModel {
                     n[at..at + d].copy_from_slice(&m.out_norm);
                 }
                 Ok(Arc::new(MetalModel {
+                    exact: std::sync::atomic::AtomicBool::new(std::env::var("ZEBRA_DRAFT_EXACT").as_deref() == Ok("1")),
                     dev,
                     queue,
                     pipes,
@@ -348,6 +354,13 @@ impl MetalModel {
     /// The device's name ("Apple M5", ...).
     pub fn device(&self) -> &str {
         &self.name
+    }
+
+    /// Exact drafting on or off (ZEBRA_DRAFT_EXACT=1 at start-up turns it on): check
+    /// passes then run the one-token kernels' arithmetic, two tokens a dispatch,
+    /// instead of the faster half-precision matrix units.
+    pub fn set_exact_drafting(&self, on: bool) {
+        self.exact.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Bytes of weights held on the device.
@@ -436,6 +449,7 @@ impl Pipes {
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
             triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
+            exact: [pipe("mat_q4k_x2")?, pipe("mat_q6k_x2")?, pipe("mat_a4_x2")?],
             attend: pipe("attend")?,
             attend_part: pipe("attend_part")?,
             attend_join: pipe("attend_join")?,
@@ -461,6 +475,8 @@ pub struct MetalSeq {
     split: bool,
     /// Whether one token's query, key and value run in one dispatch when they can.
     triple: bool,
+    /// This pass is an exact-drafting check pass.
+    exact_now: bool,
     /// Seconds spent per kernel class when ZEBRA_METAL_PROFILE is set.
     profile: Option<Box<Profile>>,
     x: Buf,
@@ -628,6 +644,7 @@ impl MetalSeq {
             gemm_min: m.pipes.gemm_min(),
             split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
             triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
+            exact_now: false,
             profile: std::env::var_os("ZEBRA_METAL_PROFILE").map(|_| Box::default()),
             m,
         })
@@ -635,15 +652,38 @@ impl MetalSeq {
 
     /// Whether `n` tokens through `w` take the tiled prompt kernels.
     fn tiled(&self, w: &Wt, n: usize) -> bool {
-        n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+        !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
         let m = &self.m;
         let many = n > 1;
-        let nt = if many { 4 } else { 1 };
+        // Exact drafting's check passes: two tokens a dispatch, one-token arithmetic.
+        let exact = self.exact_now && many && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
+        let nt = if exact { 2 } else if many { 4 } else { 1 };
         // Long prompts take the tiled kernels (K-quants; the rest stay on the 4-token ones).
         let tiled = self.tiled(w, n);
+        if self.exact_now && many && !exact {
+            // Exact drafting, plain float and half rows: the one-token kernel, token by token.
+            e.pipeline(&m.pipes.mat[kind_index(w.kind)][0]);
+            e.buf(0, &w.buf, 0);
+            for t in 0..n {
+                match gate {
+                    Some(g) => {
+                        e.buf(1, g, t * w.cols * 4);
+                        e.buf(2, x, x_off + t * w.cols * 4);
+                    }
+                    None => {
+                        e.buf(1, x, x_off + t * w.cols * 4);
+                        e.buf(2, x, x_off + t * w.cols * 4);
+                    }
+                }
+                e.buf(3, y, t * w.rows * 4);
+                e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: gate.is_some() as u32, pad: [0; 2] });
+                e.dispatch((1, w.rows.div_ceil(8), 1), (32, 2, 1));
+            }
+            return;
+        }
         // The Metal 4 ones read the activations as halves, converted here once.
         let halves = tiled && m.pipes.mpp.is_some();
         if halves {
@@ -653,6 +693,9 @@ impl MetalSeq {
             let (tile, shape) = m.pipes.tiled(w.kind, n);
             e.pipeline(tile);
             shape
+        } else if exact {
+            e.pipeline(&m.pipes.exact[kind_index(w.kind)]);
+            (0, 0, 0)
         } else {
             e.pipeline(&m.pipes.mat[kind_index(w.kind)][many as usize]);
             (0, 0, 0)
@@ -784,8 +827,28 @@ impl MetalSeq {
             e.buf(2, &self.vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
-            e.args(5, &AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 });
+            let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 };
+            e.args(5, &att);
             match &m.pipes.attend_tile {
+                // Exact drafting's check pass: each token exactly as a one-token pass at
+                // its position would do it.
+                _ if self.exact_now && n > 1 => {
+                    for t in 0..n {
+                        let p = pos + t;
+                        e.buf(0, &self.q, t * m.heads * hd * 4);
+                        e.buf(4, &self.att, t * m.heads * hd * 4);
+                        e.args(5, &AttArgs { pos0: p as u32, ntok: 1, ..att });
+                        if p + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split {
+                            e.pipeline(&m.pipes.attend_part);
+                            e.dispatch((m.heads, (p + 1).div_ceil(DCH), 1), (256, 1, 1));
+                            e.pipeline(&m.pipes.attend_join);
+                            e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                        } else {
+                            e.pipeline(&m.pipes.attend);
+                            e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                        }
+                    }
+                }
                 // Prompt passes: query tiles of 32 on the matrix units.
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
@@ -841,6 +904,8 @@ impl Accel for MetalSeq {
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
         self.reserve(pos + n, pos);
+        // A pass that wants every token's logits is a check pass (drafting).
+        self.exact_now = all.is_some() && self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
         if all.is_some() && self.logit_rows < n {
             self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
             self.logit_rows = self.batch;

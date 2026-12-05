@@ -27,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--draft-exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--draft-exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -49,6 +49,9 @@ struct Opts {
     keep: usize,
     /// Use the GPU when this machine and model can (`--cpu` or ZEBRA_GPU=0 turn it off).
     gpu: bool,
+    /// Drafting whose check passes use the one-token arithmetic on the GPU, so the
+    /// text always equals plain decoding's (slower than the default).
+    draft_exact: bool,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -70,7 +73,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0") };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -88,6 +91,11 @@ fn opts(args: &[String]) -> Opts {
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--no-pack" => {
                 o.pack = false;
+                i += 1;
+                continue;
+            }
+            "--draft-exact" => {
+                o.draft_exact = true;
                 i += 1;
                 continue;
             }
@@ -214,6 +222,10 @@ fn run(path: &str, o: Opts) {
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
     let gpu = gpu(&m, o.gpu && !o.scalar, &bytes);
+    #[cfg(target_os = "macos")]
+    if let (Some(g), true) = (&gpu, o.draft_exact) {
+        g.set_exact_drafting(true);
+    }
     if gpu.is_none() {
         pack(&mut m, &pool, o.pack, &bytes);
     }
@@ -367,6 +379,10 @@ fn serve_cmd(path: &str, o: Opts) {
     let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
     let gpu = gpu(&model, o.gpu, file);
+    #[cfg(target_os = "macos")]
+    if let (Some(g), true) = (&gpu, o.draft_exact) {
+        g.set_exact_drafting(true);
+    }
     if gpu.is_none() {
         pack(&mut model, &pool, o.pack, file);
     }
