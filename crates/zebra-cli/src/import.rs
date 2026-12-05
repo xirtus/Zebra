@@ -132,6 +132,8 @@ impl Writer {
 enum Source<'a> {
     /// A norm vector, written as floats.
     Vector(&'a Entry, &'a [u8]),
+    /// Floats computed here (the rope frequency factors of Llama 3).
+    Floats(Vec<f32>),
     /// A float or half matrix, written as it is.
     Plain(&'a [u8]),
     /// MLX 4-bit: nibbles, scales, biases.
@@ -196,6 +198,12 @@ fn emit(o: &Out<'_>, out: &mut impl Write) -> Res<()> {
         Source::Vector(e, d) => {
             for v in floats(e, d)? {
                 out.write_all(&v.to_le_bytes()).map_err(io)?;
+            }
+            Ok(())
+        }
+        Source::Floats(v) => {
+            for x in v {
+                out.write_all(&x.to_le_bytes()).map_err(io)?;
             }
             Ok(())
         }
@@ -286,6 +294,40 @@ fn tokenizer(dir: &std::path::Path, cfg: &Json, w: &mut Writer) -> Res<()> {
     Ok(())
 }
 
+/// The frequency factors of `rope_scaling` with `rope_type` "llama3" (Llama 3.1 and
+/// 3.2), as GGUF files carry them in `rope_freqs.weight`: each rotation frequency is
+/// divided by its factor. `None` without such scaling.
+fn llama3_rope_factors(cfg: &Json, head_dim: usize) -> Res<Option<Vec<f32>>> {
+    let Some(rs) = cfg.get("rope_scaling") else { return Ok(None) };
+    if rs.get("rope_type").and_then(|v| v.str()) != Some("llama3") {
+        return match rs.get("rope_type").and_then(|v| v.str()) {
+            None | Some("default") => Ok(None),
+            Some(other) => Err(format!("rope_scaling of type \"{other}\" is not read yet")),
+        };
+    }
+    let get = |k: &str| rs.get(k).and_then(|v| v.num()).ok_or_else(|| format!("rope_scaling.{k} is missing"));
+    let (factor, low, high, old) = (get("factor")?, get("low_freq_factor")?, get("high_freq_factor")?, get("original_max_position_embeddings")?);
+    let base = cfg.get("rope_theta").and_then(|v| v.num()).unwrap_or(10000.0);
+    let dim = cfg.get("head_dim").and_then(|v| v.num()).map_or(head_dim, |v| v as usize);
+    let (low_wavelen, high_wavelen) = (old / low, old / high);
+    Ok(Some(
+        (0..dim / 2)
+            .map(|i| {
+                let freq = 1.0 / base.powf((2 * i) as f64 / dim as f64);
+                let wavelen = 2.0 * std::f64::consts::PI / freq;
+                if wavelen < high_wavelen {
+                    1.0
+                } else if wavelen > low_wavelen {
+                    factor as f32
+                } else {
+                    let smooth = (old / wavelen - low) / (high - low);
+                    (1.0 / ((1.0 - smooth) / factor + smooth)) as f32
+                }
+            })
+            .collect(),
+    ))
+}
+
 pub fn import(dir: &str, out_path: &str) -> Res<()> {
     let dir = std::path::Path::new(dir);
     let cfg = read_json(&dir.join("config.json"))?;
@@ -317,6 +359,9 @@ pub fn import(dir: &str, out_path: &str) -> Res<()> {
     tokenizer(dir, &cfg, &mut w)?;
 
     let mut outs = vec![matrix(&t, "model.embed_tokens", "token_embd.weight")?, vector(&t, "model.norm.weight", "output_norm.weight")?];
+    if let Some(f) = llama3_rope_factors(&cfg, num("hidden_size")? as usize / heads as usize)? {
+        outs.push(Out { name: "rope_freqs.weight".into(), dims: vec![f.len() as u64], ty: 0, len: f.len() * 4, src: Source::Floats(f) });
+    }
     if t.get("lm_head.weight").is_some() {
         outs.push(matrix(&t, "lm_head", "output.weight")?);
     }
