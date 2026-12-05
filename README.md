@@ -87,6 +87,29 @@ Ollama's GGUF file of the same model.
 | Story | Zebra, MLX 4-bit, default flags | 1390–1425 tok/s | 58.0–58.2 tok/s |
 | Story | Zebra, Q4_K_M, default flags | 1278–1347 tok/s | 51.5–53.3 tok/s |
 
+Short prompts (chat turns), prompt reading in tokens per second, same setup
+(round of three, MLX first):
+
+| Prompt length | MLX | Zebra, MLX 4-bit |
+|---|---|---|
+| 55 tokens | 299–412 | 935–1014 |
+| 143 tokens | 729–794 | 1146–1179 |
+| 286 tokens | 1028–1059 | 1211–1251 |
+
+Several chats at once (`zebra serve --parallel 4` against `mlx_lm.server
+--decode-concurrency 4`; MLX 4-bit weights, prompts of about 140 tokens, 200
+tokens each, two rounds; total tokens per second over all chats):
+
+| Chats at once | Zebra | MLX |
+|---|---|---|
+| 1 | 59.2–59.5 | 51–56 |
+| 2 | 98–102 | 94–108 |
+| 3 | 80–90 | 138–142 |
+| 4 | 101–108 | 173–185 |
+
+Zebra gives each chat exactly the reply it gives alone; MLX batches more
+tokens per read of the weights and pulls ahead from three chats on.
+
 With the same weights, Zebra's 200-token summary is the same text as MLX's,
 character for character. Plain generation is level with MLX to 4% behind;
 reading prompts is level. Speculative decoding wins where the reply repeats the
@@ -208,6 +231,11 @@ and Zebra can serve those files directly.
 - `--draft N` sets how many tokens speculative decoding guesses at most (default 8;
   `0` turns it off). The API takes `"draft"` per request.
 - `--cpu` runs on the CPU on a Mac (the GPU is the default there).
+- `zebra serve --parallel N` (1 to 4) answers up to N requests at the same time.
+  On a Mac's GPU their tokens share each pass over the weights, and every reply is
+  word for word what the request gets alone; each slot holds about 142 MiB plus
+  its key/value cache (up to 1.8 GiB at 16384 tokens of context for Llama 3.2
+  3B). On the CPU, and with the default `--parallel 1`, requests take turns.
 - `zebra import MLX_FOLDER OUT.gguf` turns an MLX 4-bit Llama folder (for example
   one from `~/.cache/huggingface/hub/`) into a GGUF file Zebra runs with the
   weights unchanged.
