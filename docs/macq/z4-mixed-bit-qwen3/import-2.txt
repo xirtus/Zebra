@@ -1,0 +1,2 @@
+[zebra] qwen3, 28 layers; matrices: 57 x 3-bit/64, 140 x 4-bit/64
+[zebra] imported 310 tensors, 284 MiB of weights, into /tmp/z4-model-2.gguf

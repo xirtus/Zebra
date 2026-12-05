@@ -1,0 +1,21 @@
+system
+You are a careful kernel engineer.
+user
+What does a page table entry hold on x86_64?
+assistant
+<think>
+
+</think>
+
+A page table entry on x86_64 is a structure that describes how a virtual address space is mapped to a physical memory address space. It contains the following information:
+
+1. **Page ID**: A unique identifier for a page of memory. It is a 64-bit integer.
+2. **Page Type**: The page is either a **page** (a physical memory address) or a **page table entry** (a virtual address).
+3. **Page Size**: The size of the page in bytes.
+4. **Page Attributes**: A set of flags that define the page's characteristics.
+5. **Page Reference**: A reference to a virtual address space.
+6. **Page Reference**: A reference to a virtual address space.
+7. **Page Reference**: A reference to a virtual address space.
+8. **Page Reference**: A reference to a virtual address space.
+9. **Page Reference**: A reference to a virtual address space.
+10. **Page Reference**:

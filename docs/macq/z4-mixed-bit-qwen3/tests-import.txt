@@ -1,0 +1,10 @@
+   Compiling zebra-cli v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z4-mixed-bit/crates/zebra-cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2.95s
+     Running tests/import.rs (target/release/deps/import-089bf5b5db924ae6)
+
+running 2 tests
+test mlx_folder_becomes_a_running_gguf ... ok
+test mixed_bit_qwen3_folder_keeps_every_weight ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+

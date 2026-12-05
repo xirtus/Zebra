@@ -1,0 +1,69 @@
+Write a Rust function that reverses a singly linked list in place, with a short comment on each step.
+
+```rust
+fn reverse(head: &mut Option<Box<dyn crate::link::link::Link>>) -> Option<Box<dyn crate::link::link::Link>> {
+    let mut prev = None;
+    let mut current = head;
+    while current is Some(Box<dyn crate::link::link::Link>) {
+        let next = current.next();
+        current = next;
+        prev = current;
+        current = prev;
+    }
+    Some(Box::new)
+}
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+```
+``

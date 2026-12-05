@@ -1,0 +1,13 @@
+Write a Rust function that reverses a singly linked list in place, with a short comment on each step.
+
+```rust
+fn reverse(head: &mut Option<Box<dyn Item>>) {
+    let mut current = head;
+    let mut next = current.next;
+    let mut prev = current.prev;
+    let mut next_next = next.next;
+    let mut next_next_next = next_next.next;
+    let mut next_next_next_next = next_next_next.next;
+    let mut next_next_next_next_next = next_next_next.next;
+    let mut next_next_next_next_next_next_next = next_next_next_next.next;
+    let mut next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next_next

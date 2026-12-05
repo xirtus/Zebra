@@ -1,0 +1,9 @@
+On x86 architecture, a **page table entry** typically holds the following information:
+
+1. **Page Address** - This is the physical page address where the entry is associated with.
+2. **Page Size** - This specifies the size of the page (e.g., 4096 bytes or 4096 KiB).
+3. **Page Number** - This specifies the specific physical page within the larger page range.
+4. **Page Table Index** - This is the index within the page table for the specific page table entry.
+5. **Page Table Index** - This is the index within the page table for the specific page table entry.
+
+These details allow the processor to access the corresponding physical page, which in turn allows for the execution of the program.

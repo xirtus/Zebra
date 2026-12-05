@@ -1,0 +1,27 @@
+# Z4: mixed-bit Qwen 3 in Zebra against mlx_lm (2026-12-05T22:51:35Z)
+commit: 01e8ecc
+machine: Apple M5, 27.0.1, 16 GB
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z4-mixed-bit/crates/zebra-metal)
+   Compiling zebra-cli v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z4-mixed-bit/crates/zebra-cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 18.98s
+
+## Import tests on this Mac
+- test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+python: /Users/xmacbookm5/Projects/soma/soma-repo/.venv-fnords/bin/python (mlx 0.32.5 mlx-lm 0.32.2)
+Fnords mixed-bit Qwen 3 folders found: 2
+
+## Model 1: `/Users/xmacbookm5/Projects/soma/fnords-runs/compare-qwen3-0.6b/stages/p40_dwq/model`
+size: 295M
+```
+```
+
+## Model 2: `/Users/xmacbookm5/Projects/soma/fnords-runs/compare-qwen3-0.6b/stages/p40/model`
+size: 295M
+```
+```
+
+## Model 3: `/tmp/z4-qwen3-0.6b-mixed`
+size: 410M
+```
+```

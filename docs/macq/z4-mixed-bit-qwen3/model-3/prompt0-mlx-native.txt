@@ -1,0 +1,6 @@
+fn main() {
+    let mut head: Option<&mut NodeRef<SomeRef<Ref<Ref<Ref>>>>> = None;
+    while head.is_some() {
+        let mut current: &mut NodeRef<SomeRef<Ref<Ref<Ref>>>> = None;
+        current = head.next();
+        current.next().map(|n| n.next().map(|n2| n2.next().map(|n3| n3.next().map(|n4| n4.next().map(|n5| n5.next().map(|n6| n6.next().map(|n7| n7.next().map(|n8| n8.next().map(|n9| n9.next().map(|n10| n10.next().map(|n11| n11.next().map(|n12| n12.next().map(|n13| n13.next().map(|n14| n14.next

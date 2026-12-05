@@ -1,0 +1,10 @@
+On x86 architecture, a page table entry typically holds the following information:
+
+1. **Page Address**: This is the physical address of the page in the memory.
+2. **Page Number**: This is the index of the page in the page table.
+3. **Page Size**: This is the size of the page (e.g., 4096 bytes or 4096KB).
+4. **Page Fault Mask**: This is a bit field indicating whether the page is in a fault (e.g., page fault occurs).
+5. **Page Fault Mask (bitmask)**: This is a bitmask indicating which specific pages are in a fault.
+6. **Page Fault Mask (bitmask)**: This is a bitmask indicating which specific pages are in a fault.
+
+These entries are used to manage the memory management of the processor.
