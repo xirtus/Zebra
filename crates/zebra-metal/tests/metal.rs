@@ -169,6 +169,21 @@ fn model_matches_the_cpu() {
     let l = m.prefill(&pool, &mut c, &toks[4..7]).to_vec();
     assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore: differs by {}", diff(&l, &rows[6 * v..7 * v]));
 
+    // The same one layer at a time (what the prompt cache on disk does), into a
+    // sequence that starts with room for fewer positions than it is given.
+    let (layers, per) = b.kv_shape();
+    let mut e = State::with_accel(&m, 32, Box::new(gm.seq_sized(32, 2).unwrap()));
+    assert_eq!(e.kv_shape(), (layers, per));
+    for layer in 0..layers {
+        let (mut k, mut val) = (Vec::new(), Vec::new());
+        b.save_layer(layer, 4, &mut k, &mut val);
+        assert_eq!((k.len(), val.len()), (4 * per, 4 * per));
+        e.restore_layer(layer, 4, &k, &val);
+    }
+    e.set_pos(4);
+    let l = m.prefill(&pool, &mut e, &toks[4..7]).to_vec();
+    assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore by layer: differs by {}", diff(&l, &rows[6 * v..7 * v]));
+
     // A long prompt (the tiled kernels), in a sequence that starts with room for
     // fewer positions than it ends up using... the tiny model trains 64 positions.
     let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();

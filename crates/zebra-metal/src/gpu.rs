@@ -1622,6 +1622,35 @@ impl Accel for MetalSeq {
         }
     }
 
+    fn kv_shape(&self) -> (usize, usize) {
+        (self.m.layers.len(), self.m.kv_heads * self.m.hd)
+    }
+
+    fn kv_save_layer(&self, l: usize, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        if l == 0 {
+            self.settle();
+        }
+        let kvd = self.m.kv_heads * self.m.hd;
+        let n = n.min(self.cap);
+        let at = l * self.cap * kvd;
+        k.extend_from_slice(&self.kc.u16s()[at..at + n * kvd]);
+        v.extend_from_slice(&self.vc.u16s()[at..at + n * kvd]);
+    }
+
+    fn kv_restore_layer(&mut self, l: usize, n: usize, k: &[u16], v: &[u16]) {
+        let kvd = self.m.kv_heads * self.m.hd;
+        if l == 0 {
+            self.settle();
+            // Room to go on as well (see `kv_restore`); nothing held is kept.
+            if n >= self.cap {
+                self.reserve((2 * n).clamp(n, self.ctx), 0);
+            }
+        }
+        let at = l * self.cap * kvd;
+        self.kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[..n * kvd]);
+        self.vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[..n * kvd]);
+    }
+
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
         self.settle();
         let kvd = self.m.kv_heads * self.m.hd;

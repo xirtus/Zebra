@@ -50,34 +50,50 @@ fn shared_start_survives_another_conversation() {
     assert_eq!(o.completion_tokens, want.completion_tokens);
 }
 
-/// A store that keeps every offered start in memory, the way the CLI's disk store
-/// keeps them in files.
+/// A store that keeps every offered start in memory, layer by layer, the way the
+/// CLI's disk store keeps them in files.
+type Held = (Vec<u32>, usize, Vec<(Vec<u16>, Vec<u16>)>);
+
 #[derive(Clone, Default)]
-struct MemStore(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u32>, zebra::model::Saved)>>>);
+struct MemStore(std::sync::Arc<std::sync::Mutex<(Vec<Held>, Option<usize>)>>);
 
 impl zebra::session::PrefixStore for MemStore {
-    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, zebra::model::Saved)> {
-        let held = self.0.lock().unwrap();
+    fn find(&mut self, ids: &[u32], have: usize, layers: usize, per: usize) -> Option<usize> {
+        let mut g = self.0.lock().unwrap();
         let limit = ids.len().saturating_sub(1);
-        let (i, n) = held.iter().enumerate().map(|(i, (t, _))| (i, t.iter().zip(ids).take_while(|(a, b)| a == b).count().min(limit))).max_by_key(|&(_, n)| n)?;
+        let (i, n) = g.0.iter().enumerate().filter(|(_, h)| h.1 == per && h.2.len() == layers).map(|(i, h)| (i, h.0.iter().zip(ids).take_while(|(a, b)| a == b).count().min(limit))).max_by_key(|&(_, n)| n)?;
         if n <= have {
             return None;
         }
-        // Only the first `n` positions of every layer, as a file read would give.
-        let (sn, per, k, v) = held[i].1.parts();
-        let layer = k.len() / sn / per;
-        let cut = |x: &[u16]| x.chunks(sn * per).flat_map(|l| l[..n * per].iter().copied()).collect::<Vec<u16>>();
-        assert_eq!(k.len(), layer * sn * per);
-        Some((n, zebra::model::Saved::from_parts(n, per, cut(k), cut(v)).unwrap()))
+        g.1 = Some(i);
+        Some(n)
     }
 
-    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> zebra::model::Saved) {
-        let mut held = self.0.lock().unwrap();
-        if held.iter().any(|(t, _)| t.starts_with(toks)) {
+    fn load(&mut self, n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> bool {
+        let mut g = self.0.lock().unwrap();
+        let Some(i) = g.1.take() else { return false };
+        let (_, per, layers) = &g.0[i];
+        // Only the first `n` positions of every layer, as a file read would give.
+        for (l, (k, v)) in layers.iter().enumerate() {
+            put(l, &k[..n * per], &v[..n * per]);
+        }
+        true
+    }
+
+    fn offer(&mut self, toks: &[u32], layers: usize, per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>)) {
+        let mut g = self.0.lock().unwrap();
+        if g.0.iter().any(|h| h.0.starts_with(toks)) {
             return;
         }
-        let saved = save(toks.len());
-        held.push((toks[..saved.len()].to_vec(), saved));
+        let held = (0..layers)
+            .map(|l| {
+                let (mut k, mut v) = (Vec::new(), Vec::new());
+                get(l, toks.len(), &mut k, &mut v);
+                assert_eq!((k.len(), v.len()), (toks.len() * per, toks.len() * per));
+                (k, v)
+            })
+            .collect();
+        g.0.push((toks.to_vec(), per, held));
     }
 }
 
@@ -110,7 +126,7 @@ fn a_store_outside_gives_a_long_start_back() {
     with_store(&mut a);
     let first = a.complete(&pool, &ask("where did the zebra walk"), &p, |_| true);
     assert_eq!(first.cached_tokens, 0);
-    assert_eq!(store.0.lock().unwrap().len(), 1, "a long read is offered");
+    assert_eq!(store.0.lock().unwrap().0.len(), 1, "a long read is offered");
     drop(a);
 
     // A later run (a new session) asks something else about it: only the question is read.
