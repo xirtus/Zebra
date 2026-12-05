@@ -66,6 +66,7 @@ speculative decoding on text that repeats Zebra is well ahead.
 ## Measured
 
 Every number below was measured. Ranges are several runs on shared machines.
+The Apple M5 tuning record (method, final tables, kept and rejected ideas with numbers) is in [docs/perf/MAC_M5_2026_12.md](docs/perf/MAC_M5_2026_12.md).
 
 ### Apple M5 (MacBook, 16 GB), GPU
 
