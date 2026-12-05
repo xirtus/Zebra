@@ -19,7 +19,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
-use zebra::model::Saved;
 use zebra::session::PrefixStore;
 
 const MAGIC: &[u8; 4] = b"ZKV1";
@@ -32,7 +31,6 @@ const MIN_REWRITE: usize = 512;
 struct Entry {
     path: PathBuf,
     toks: Vec<u32>,
-    per: usize,
     layers: usize,
     stride: usize,
     bytes: u64,
@@ -44,6 +42,8 @@ pub struct DiskStore {
     cap: u64,
     entries: Vec<Entry>,
     serial: u64,
+    /// The file `find` named last, for `load`.
+    found: Option<PathBuf>,
 }
 
 fn u32_at(b: &[u8], i: usize) -> usize {
@@ -71,7 +71,7 @@ fn read_entry(path: &Path) -> Option<Entry> {
     if &h[..4] != MAGIC {
         return None;
     }
-    let (n, per, layers, stride) = (u32_at(&h, 4), u32_at(&h, 8), u32_at(&h, 12), u32_at(&h, 16));
+    let (n, layers, stride) = (u32_at(&h, 4), u32_at(&h, 12), u32_at(&h, 16));
     let want = HEADER + n as u64 * 4 + 2 * (layers as u64 * n as u64 * stride as u64 * 2);
     if n == 0 || layers == 0 || stride == 0 || meta.len() != want {
         return None;
@@ -79,7 +79,7 @@ fn read_entry(path: &Path) -> Option<Entry> {
     let mut tb = vec![0u8; n * 4];
     f.read_exact(&mut tb).ok()?;
     let toks = tb.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Some(Entry { path: path.to_path_buf(), toks, per, layers, stride, bytes: meta.len(), used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) })
+    Some(Entry { path: path.to_path_buf(), toks, layers, stride, bytes: meta.len(), used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) })
 }
 
 impl DiskStore {
@@ -99,7 +99,7 @@ impl DiskStore {
                 _ => {}
             }
         }
-        let mut s = DiskStore { dir: dir.to_path_buf(), cap, entries, serial: 0 };
+        let mut s = DiskStore { dir: dir.to_path_buf(), cap, entries, serial: 0, found: None };
         s.evict(0);
         Ok(s)
     }
@@ -121,30 +121,33 @@ impl DiskStore {
         }
     }
 
-    fn load(e: &Entry, n: usize) -> Option<Saved> {
+    /// Names, for `load`, a file of this shape that begins with `start`.
+    fn find_start(&mut self, start: &[u32], layers: usize, per: usize) -> bool {
+        self.found = self.entries.iter().find(|e| e.layers == layers && e.stride == per && e.toks.starts_with(start)).map(|e| e.path.clone());
+        self.found.is_some()
+    }
+
+    /// Reads the first `n` positions of every layer of `e`, a layer at a time.
+    fn read_layers(e: &Entry, n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> Option<()> {
         let mut f = File::open(&e.path).ok()?;
         let total = e.toks.len() as u64;
         let layer = total * e.stride as u64 * 2;
         let keys = HEADER + total * 4;
         let take = n * e.stride;
-        let (mut k, mut v) = (vec![0u16; e.layers * take], vec![0u16; e.layers * take]);
-        for (which, out) in [(0u64, &mut k), (1, &mut v)] {
-            for l in 0..e.layers {
+        let (mut k, mut v) = (vec![0u16; take], vec![0u16; take]);
+        for l in 0..e.layers {
+            for (which, out) in [(0u64, &mut k), (1, &mut v)] {
                 f.seek(SeekFrom::Start(keys + (which * e.layers as u64 + l as u64) * layer)).ok()?;
-                f.read_exact(halves_as_bytes_mut(&mut out[l * take..(l + 1) * take])).ok()?;
+                f.read_exact(halves_as_bytes_mut(out)).ok()?;
             }
+            put(l, &k, &v);
         }
-        Saved::from_parts(n, e.per, k, v)
+        Some(())
     }
 
-    fn write(&mut self, toks: &[u32], saved: &Saved) -> std::io::Result<Entry> {
-        let (n, per, k, v) = saved.parts();
-        let layers_stride = k.len() / n;
-        // `per` halves per position in one layer; the layers follow one another.
-        if per == 0 || layers_stride % per != 0 {
-            return Err(std::io::Error::other("keys and values of an unknown shape"));
-        }
-        let (layers, stride) = (layers_stride / per, per);
+    /// Writes `toks` and their keys and values, fetched a layer at a time.
+    fn write(&mut self, toks: &[u32], layers: usize, per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>)) -> std::io::Result<Entry> {
+        let n = toks.len();
         self.serial += 1;
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let name = format!("{stamp:x}-{}-{}", std::process::id(), self.serial);
@@ -159,16 +162,31 @@ impl DiskStore {
         }
         let mut h = Vec::with_capacity(HEADER as usize + n * 4);
         h.extend_from_slice(MAGIC);
-        for x in [n, per, layers, stride] {
+        for x in [n, per, layers, per] {
             h.extend_from_slice(&(x as u32).to_le_bytes());
         }
-        for t in &toks[..n] {
+        for t in toks {
             h.extend_from_slice(&t.to_le_bytes());
         }
+        let layer = n as u64 * per as u64 * 2;
+        let keys = HEADER + n as u64 * 4;
+        let bytes = keys + 2 * layers as u64 * layer;
         let done = (|| {
+            f.set_len(bytes)?;
             f.write_all(&h)?;
-            f.write_all(halves_as_bytes(k))?;
-            f.write_all(halves_as_bytes(v))?;
+            let (mut k, mut v) = (Vec::with_capacity(n * per), Vec::with_capacity(n * per));
+            for l in 0..layers {
+                k.clear();
+                v.clear();
+                get(l, n, &mut k, &mut v);
+                if k.len() != n * per || v.len() != n * per {
+                    return Err(std::io::Error::other("keys and values of an unknown shape"));
+                }
+                f.seek(SeekFrom::Start(keys + l as u64 * layer))?;
+                f.write_all(halves_as_bytes(&k))?;
+                f.seek(SeekFrom::Start(keys + (layers + l) as u64 * layer))?;
+                f.write_all(halves_as_bytes(&v))?;
+            }
             f.flush()?;
             fs::rename(&tmp, &path)
         })();
@@ -176,60 +194,66 @@ impl DiskStore {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        let bytes = HEADER + n as u64 * 4 + (k.len() + v.len()) as u64 * 2;
-        Ok(Entry { path, toks: toks[..n].to_vec(), per, layers, stride, bytes, used: SystemTime::now() })
+        Ok(Entry { path, toks: toks.to_vec(), layers, stride: per, bytes, used: SystemTime::now() })
     }
 }
 
 impl PrefixStore for DiskStore {
-    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, Saved)> {
+    fn find(&mut self, ids: &[u32], have: usize, layers: usize, per: usize) -> Option<usize> {
+        self.found = None;
         // Never the whole prompt: its last token is read again for its logits.
         let limit = ids.len().saturating_sub(1);
-        let (i, n) = self.entries.iter().enumerate().map(|(i, e)| (i, common(&e.toks, ids).min(limit))).max_by_key(|&(_, n)| n)?;
+        let (i, n) = self.entries.iter().enumerate().filter(|(_, e)| e.layers == layers && e.stride == per).map(|(i, e)| (i, common(&e.toks, ids).min(limit))).max_by_key(|&(_, n)| n)?;
         if n < have + MIN_GAIN {
             return None;
         }
+        // Newest now, so that it is the last to go if room is made before `load`.
+        let now = SystemTime::now();
+        self.entries[i].used = now;
+        if let Ok(f) = File::options().write(true).open(&self.entries[i].path) {
+            let _ = f.set_modified(now);
+        }
+        self.found = Some(self.entries[i].path.clone());
+        Some(n)
+    }
+
+    fn load(&mut self, n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> bool {
+        let Some(path) = self.found.take() else { return false };
+        let Some(i) = self.entries.iter().position(|e| e.path == path) else { return false };
+        if n > self.entries[i].toks.len() {
+            return false;
+        }
         let t0 = std::time::Instant::now();
-        match DiskStore::load(&self.entries[i], n) {
-            Some(saved) => {
+        match DiskStore::read_layers(&self.entries[i], n, put) {
+            Some(()) => {
                 if std::env::var_os("ZEBRA_CACHE_LOG").is_some() {
-                    eprintln!("[zebra] prompt cache: read {n} tokens ({} MiB) in {:.3}s", saved.bytes() >> 20, t0.elapsed().as_secs_f32());
+                    let e = &self.entries[i];
+                    eprintln!("[zebra] prompt cache: read {n} tokens ({} MiB) in {:.3}s", (2 * e.layers * n * e.stride * 2) >> 20, t0.elapsed().as_secs_f32());
                 }
-                let now = SystemTime::now();
-                self.entries[i].used = now;
-                if let Ok(f) = File::options().write(true).open(&self.entries[i].path) {
-                    let _ = f.set_modified(now);
-                }
-                Some((n, saved))
+                true
             }
             None => {
                 // Gone or damaged under us.
                 let e = self.entries.swap_remove(i);
                 let _ = fs::remove_file(&e.path);
-                None
+                false
             }
         }
     }
 
-    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> Saved) {
-        if toks.is_empty() || self.entries.iter().any(|e| e.toks.starts_with(toks)) {
+    fn offer(&mut self, toks: &[u32], layers: usize, per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>)) {
+        let same_shape = |e: &Entry| e.layers == layers && e.stride == per;
+        if toks.is_empty() || layers == 0 || per == 0 || self.entries.iter().any(|e| same_shape(e) && e.toks.starts_with(toks)) {
             return;
         }
         // A held file that lacks only a short end (a conversation's last reply, say)
         // is good enough: reading that end again costs about what writing it all
         // again would, and the write would come right before another request.
-        if self.entries.iter().any(|e| toks.starts_with(&e.toks) && toks.len() - e.toks.len() < MIN_REWRITE) {
+        if self.entries.iter().any(|e| same_shape(e) && toks.starts_with(&e.toks) && toks.len() - e.toks.len() < MIN_REWRITE) {
             return;
         }
-        let t0 = std::time::Instant::now();
-        let saved = save(toks.len());
-        let t_save = t0.elapsed().as_secs_f32();
-        let n = saved.len();
-        if n == 0 || n > toks.len() {
-            return;
-        }
-        let toks = &toks[..n];
-        let need = HEADER + n as u64 * 4 + saved.bytes() as u64;
+        let n = toks.len();
+        let need = HEADER + n as u64 * 4 + 2 * layers as u64 * n as u64 * per as u64 * 2;
         if need > self.cap {
             return;
         }
@@ -245,10 +269,10 @@ impl PrefixStore for DiskStore {
         }
         self.evict(need);
         let t1 = std::time::Instant::now();
-        match self.write(toks, &saved) {
+        match self.write(toks, layers, per, get) {
             Ok(e) => {
                 if std::env::var_os("ZEBRA_CACHE_LOG").is_some() {
-                    eprintln!("[zebra] prompt cache: wrote {n} tokens ({} MiB): copy {t_save:.3}s, file {:.3}s", e.bytes >> 20, t1.elapsed().as_secs_f32());
+                    eprintln!("[zebra] prompt cache: wrote {n} tokens ({} MiB) in {:.3}s", e.bytes >> 20, t1.elapsed().as_secs_f32());
                 }
                 self.entries.push(e)
             }
@@ -258,15 +282,37 @@ impl PrefixStore for DiskStore {
 }
 
 /// One store for every session of a server.
-pub struct Shared(pub Arc<Mutex<DiskStore>>);
+pub struct Shared(pub Arc<Mutex<DiskStore>>, Option<(Vec<u32>, usize, usize)>);
+
+impl Shared {
+    pub fn new(store: Arc<Mutex<DiskStore>>) -> Shared {
+        Shared(store, None)
+    }
+}
 
 impl PrefixStore for Shared {
-    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, Saved)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).find(ids, have)
+    // `find` and `load` of one request must not have another request's between
+    // them: the lock is taken by `find` and given back by `load` (or at once when
+    // nothing was found).
+    fn find(&mut self, ids: &[u32], have: usize, layers: usize, per: usize) -> Option<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).find(ids, have, layers, per).map(|n| {
+            self.1 = Some((ids[..n].to_vec(), layers, per));
+            n
+        })
     }
 
-    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> Saved) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).offer(toks, save)
+    fn load(&mut self, n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> bool {
+        let Some((start, layers, per)) = self.1.take() else { return false };
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Another session may have asked in between: name the file again.
+        match s.find_start(&start, layers, per) {
+            true => s.load(n, put),
+            false => false,
+        }
+    }
+
+    fn offer(&mut self, toks: &[u32], layers: usize, per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>)) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).offer(toks, layers, per, get)
     }
 }
 
@@ -300,11 +346,28 @@ pub fn model_key(model: &[u8], device: &str) -> String {
 mod tests {
     use super::*;
 
-    fn saved(n: usize, seed: u16) -> Saved {
-        // 3 layers, 4 halves a position.
-        let k: Vec<u16> = (0..3 * n * 4).map(|i| i as u16 ^ seed).collect();
-        let v: Vec<u16> = (0..3 * n * 4).map(|i| (i as u16).wrapping_mul(3) ^ seed).collect();
-        Saved::from_parts(n, 4, k, v).unwrap()
+    // 3 layers, 4 halves a position; position `p` of layer `l` is told apart.
+    fn key(l: usize, i: usize, seed: u16) -> u16 {
+        (l * 1000 + i) as u16 ^ seed
+    }
+
+    fn val(l: usize, i: usize, seed: u16) -> u16 {
+        ((l * 1000 + i) as u16).wrapping_mul(3) ^ seed
+    }
+
+    fn give(seed: u16) -> impl FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>) {
+        move |l, n, k, v| {
+            k.extend((0..n * 4).map(|i| key(l, i, seed)));
+            v.extend((0..n * 4).map(|i| val(l, i, seed)));
+        }
+    }
+
+    fn offer(s: &mut DiskStore, toks: &[u32], seed: u16) {
+        s.offer(toks, 3, 4, &mut give(seed));
+    }
+
+    fn never(_: usize, _: usize, _: &mut Vec<u16>, _: &mut Vec<u16>) {
+        panic!("not wanted");
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -317,33 +380,33 @@ mod tests {
     fn keeps_finds_and_reads_a_part() {
         let dir = tmp("part");
         let toks: Vec<u32> = (0..300).collect();
-        let whole = saved(300, 7);
         {
             let mut s = DiskStore::open(&dir, 1 << 30).unwrap();
-            s.offer(&toks, &mut |n| {
-                assert_eq!(n, 300);
-                saved(300, 7)
-            });
+            offer(&mut s, &toks, 7);
             assert_eq!(s.len(), 1);
             // Held already: not asked again.
-            s.offer(&toks[..200], &mut |_| panic!("a start of a held prompt"));
+            s.offer(&toks[..200], 3, 4, &mut never);
         }
         // A later run: the same start, then something else.
         let mut s = DiskStore::open(&dir, 1 << 30).unwrap();
         let mut ids = toks[..250].to_vec();
         ids.extend([9000, 9001, 9002]);
-        let (n, got) = s.find(&ids, 0).unwrap();
+        let n = s.find(&ids, 0, 3, 4).unwrap();
         assert_eq!(n, 250);
-        let (gn, per, k, v) = got.parts();
-        let (_, _, wk, wv) = whole.parts();
-        assert_eq!((gn, per), (250, 4));
-        for l in 0..3 {
-            assert_eq!(&k[l * 250 * 4..(l + 1) * 250 * 4], &wk[l * 300 * 4..l * 300 * 4 + 250 * 4]);
-            assert_eq!(&v[l * 250 * 4..(l + 1) * 250 * 4], &wv[l * 300 * 4..l * 300 * 4 + 250 * 4]);
-        }
-        // Not worth it when the cache has nearly as much; never the whole prompt.
-        assert!(s.find(&ids, 200).is_none());
-        assert_eq!(s.find(&toks, 0).unwrap().0, 299);
+        let mut layers = 0;
+        assert!(s.load(n, &mut |l, k, v| {
+            assert_eq!(l, layers);
+            layers += 1;
+            assert_eq!(k.len(), 250 * 4);
+            assert!(k.iter().enumerate().all(|(i, &x)| x == key(l, i, 7)));
+            assert!(v.iter().enumerate().all(|(i, &x)| x == val(l, i, 7)));
+        }));
+        assert_eq!(layers, 3);
+        // Not worth it when the cache has nearly as much; never the whole prompt;
+        // not for a state of another shape.
+        assert!(s.find(&ids, 200, 3, 4).is_none());
+        assert_eq!(s.find(&toks, 0, 3, 4), Some(299));
+        assert!(s.find(&toks, 0, 2, 4).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -355,17 +418,17 @@ mod tests {
         let a: Vec<u32> = (0..100).collect();
         let mut a2 = a.clone();
         a2.extend(100..150);
-        s.offer(&a, &mut |n| saved(n, 1));
-        s.offer(&a2, &mut |_| panic!("only a short end more than a held file"));
+        offer(&mut s, &a, 1);
+        s.offer(&a2, 3, 4, &mut never);
         assert_eq!(s.len(), 1);
-        assert_eq!(s.find(&a2, 0).unwrap().0, 100);
+        assert_eq!(s.find(&a2, 0, 3, 4), Some(100));
         let b: Vec<u32> = (1000..1100).collect();
         let c: Vec<u32> = (2000..2100).collect();
-        s.offer(&b, &mut |n| saved(n, 2));
-        s.offer(&c, &mut |n| saved(n, 3));
+        offer(&mut s, &b, 2);
+        offer(&mut s, &c, 3);
         assert!(s.bytes() <= one * 2 + 1000);
-        assert!(s.find(&c, 0).is_some(), "the newest stays");
-        assert!(s.find(&a2, 0).is_none(), "the oldest went");
+        assert!(s.find(&c, 0, 3, 4).is_some(), "the newest stays");
+        assert!(s.find(&a2, 0, 3, 4).is_none(), "the oldest went");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -376,10 +439,10 @@ mod tests {
         let a: Vec<u32> = (0..100).collect();
         let mut a2 = a.clone();
         a2.extend(1000..1000 + MIN_REWRITE as u32);
-        s.offer(&a, &mut |n| saved(n, 1));
-        s.offer(&a2, &mut |n| saved(n, 1));
+        offer(&mut s, &a, 1);
+        offer(&mut s, &a2, 1);
         assert_eq!(s.len(), 1, "the longer prompt holds its start");
-        assert_eq!(s.find(&a2, 0).unwrap().0, a2.len() - 1);
+        assert_eq!(s.find(&a2, 0, 3, 4), Some(a2.len() - 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -388,7 +451,7 @@ mod tests {
         let dir = tmp("cut");
         {
             let mut s = DiskStore::open(&dir, 1 << 30).unwrap();
-            s.offer(&(0..100).collect::<Vec<u32>>(), &mut |n| saved(n, 1));
+            offer(&mut s, &(0..100).collect::<Vec<u32>>(), 1);
         }
         let p = fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
         let len = fs::metadata(&p).unwrap().len();
