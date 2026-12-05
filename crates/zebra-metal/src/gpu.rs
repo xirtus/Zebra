@@ -516,6 +516,9 @@ pub struct MetalSeq {
     /// pass after the running one uses, the chosen token, the embedding the GPU
     /// looked up for it, and the pass already committed for the next position.
     chain: bool,
+    /// Greedy chaining allowed for this completion (`chain` says whether the next pass
+    /// may be started ahead).
+    chaining: bool,
     tab2: Buf,
     logits2: Buf,
     tok: Buf,
@@ -705,6 +708,7 @@ impl MetalSeq {
             triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
             exact_now: false,
             chain: false,
+            chaining: false,
             tab2: f(batch * m.hd)?,
             logits2: f(m.vocab)?,
             tok: Buf::new(dev, 16)?,
@@ -949,7 +953,7 @@ impl MetalSeq {
     /// table, logits and embedding of `pos`'s parity. `None` when the key/value cache
     /// would have to grow first or the context is full.
     fn launch_ahead(&mut self, pos: usize) -> Option<Ahead> {
-        if pos + 1 > self.cap || pos + 1 > self.ctx {
+        if !self.chain || pos + 1 > self.cap || pos + 1 > self.ctx {
             return None;
         }
         self.set = pos % 2;
@@ -1083,7 +1087,8 @@ impl Accel for MetalSeq {
         let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
-        if self.chain && n == 1 && all.is_none() && self.profile.is_none() {
+        let pending = matches!(self.ahead.get_mut(), Some(a) if a.pos == pos);
+        if (self.chain || pending) && n == 1 && all.is_none() && self.profile.is_none() {
             if let Some(last) = last {
                 return self.run_chained(pos, x, last);
             }
@@ -1135,10 +1140,15 @@ impl Accel for MetalSeq {
     }
 
     fn chain_greedy(&mut self, on: bool) {
-        self.chain = on && self.m.tied && self.profile.is_none();
+        self.chaining = on && self.m.tied && self.profile.is_none();
+        self.chain = self.chaining;
         if !on {
             self.settle();
         }
+    }
+
+    fn chain_next(&mut self, on: bool) {
+        self.chain = on && self.chaining;
     }
 
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {

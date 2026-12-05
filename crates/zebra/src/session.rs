@@ -181,11 +181,17 @@ impl<'m, 'a> Session<'m, 'a> {
         // After guesses that all missed, plain decoding for a while (doubling each
         // time), so text the guesser cannot predict costs almost nothing extra.
         let (mut rest, mut cool) = (0usize, 1usize);
+        // Shortest match that may guess: grows by one after guesses that all missed
+        // (original text repeats two-token phrases that predict nothing), back to 2
+        // when guesses land.
+        let mut min_gram = 2usize;
         // Near-tie guard: greedy decoding on a device whose check passes round
         // differently from its single-token passes.
         let guard = self.state.accelerated() && p.temperature <= 0.0;
-        // Greedy without drafting: a GPU can choose each next token itself.
-        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && p.draft == 0);
+        // Greedy decoding: a GPU can choose each next token itself and start its pass
+        // ahead. With drafting only while no guesses can be checked next (cool-down).
+        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0);
+        self.state.chain_next(p.draft == 0);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
             if !alive() {
@@ -211,9 +217,15 @@ impl<'m, 'a> Session<'m, 'a> {
             }
             // Room left for guessed tokens: context, and the tokens still allowed.
             let room = (ctx - self.state.pos - 1).min(p.max_tokens - made).min(want);
-            let draft = if room > 0 && rest == 0 { lookup(&self.history, next, room) } else { Vec::new() };
+            let draft = if room > 0 && rest == 0 { lookup(&self.history, next, room, min_gram) } else { Vec::new() };
             rest = rest.saturating_sub(1);
             if draft.is_empty() {
+                if p.draft > 0 {
+                    // The step after this one checks no guesses while cooling down, or
+                    // when the history's last tokens never occurred before.
+                    let quiet = rest > 0 || !may_guess(&self.history, next, min_gram);
+                    self.state.chain_next(quiet);
+                }
                 logits = self.model.forward(pool, &mut self.state, next).to_vec();
                 self.history.push(next);
                 continue;
@@ -258,8 +270,10 @@ impl<'m, 'a> Session<'m, 'a> {
             if took == 0 {
                 rest = cool;
                 cool = (cool * 2).min(32);
-            } else {
+                min_gram = (min_gram + 1).min(4);
+            } else if took >= 2 {
                 cool = 1;
+                min_gram = 2;
             }
             // Keep the keys and values of `next` and the accepted guesses only.
             self.state.pos = base + 1 + took;
@@ -339,12 +353,26 @@ fn top2_margin(l: &[f32]) -> f32 {
     a - b
 }
 
-fn lookup(history: &[u32], next: u32, max: usize) -> Vec<u32> {
+/// Whether the step after `next` can find guesses at all: the last `min_gram - 1`
+/// tokens up to `next` must have occurred earlier.
+fn may_guess(history: &[u32], next: u32, min_gram: usize) -> bool {
+    let k = min_gram - 1;
+    let len = history.len() + 1;
+    if len < k + 1 {
+        return false;
+    }
+    let at = |i: usize| if i == history.len() { next } else { history[i] };
+    let tail = len - k;
+    (0..tail).any(|start| (0..k).all(|j| at(start + j) == at(tail + j)))
+}
+
+/// Guesses after the latest earlier occurrence of the last `min_gram`..4 tokens.
+fn lookup(history: &[u32], next: u32, max: usize, min_gram: usize) -> Vec<u32> {
     const NGRAM_MAX: usize = 4;
-    const NGRAM_MIN: usize = 2;
+    let ngram_min = min_gram;
     let len = history.len() + 1;
     let at = |i: usize| if i == history.len() { next } else { history[i] };
-    for g in (NGRAM_MIN..=NGRAM_MAX.min(len.saturating_sub(1))).rev() {
+    for g in (ngram_min..=NGRAM_MAX.min(len.saturating_sub(1))).rev() {
         let tail = len - g;
         // Latest match first; the match must end before the current tail starts.
         let mut start = tail;
