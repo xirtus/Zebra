@@ -497,7 +497,10 @@ impl MetalSeq {
         let (d, qd, kvd) = (m.dim, m.heads * m.hd, m.kv_heads * m.hd);
         // The attention scratch is [token][head][ctx] floats: keep it under 256 MiB.
         let fit = (256usize << 20) / (m.heads * ctx * 4).max(1);
-        let want = std::env::var("ZEBRA_METAL_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+        // Tokens a pass: 128 with the Metal 4 prompt kernels (M5: 716 against 663 tok/s
+        // at 64), 64 with the others.
+        let dflt = if m.pipes.mpp.is_some() { 128 } else { 64 };
+        let want = std::env::var("ZEBRA_METAL_BATCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(dflt);
         let cap = ctx.min(first.max(1));
         let mut batch = want.min(fit).min(ctx).max(1);
         if batch >= 4 {
