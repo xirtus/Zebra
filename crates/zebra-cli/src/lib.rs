@@ -16,6 +16,7 @@ mod pull;
 mod blob;
 mod cache;
 mod serve;
+pub mod organs;
 
 use std::io::Write;
 use std::time::Instant;
@@ -28,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -60,6 +61,8 @@ struct Opts {
     draft_exact: bool,
     /// zebra serve: requests that may run at the same time (one session each).
     parallel: usize,
+    /// zebra serve: EGM organs to load (`--organ ID=FILE`).
+    organs: Vec<(String, String)>,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -81,7 +84,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, organs: Vec::new() };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -99,6 +102,10 @@ fn opts(args: &[String]) -> Opts {
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--parallel" => o.parallel = v.parse::<usize>().unwrap_or_else(|_| usage()).clamp(1, 4),
             "--cache" => o.cache = Some(v),
+            "--organ" => match v.split_once('=') {
+                Some((id, file)) if !id.is_empty() => o.organs.push((id.into(), file.into())),
+                _ => o.organs.push(("struct_layout".into(), v)),
+            },
             "--cache-size" => o.cache_gib = v.parse().unwrap_or_else(|_| usage()),
             "--no-cache" => {
                 o.no_cache = true;
@@ -451,6 +458,18 @@ fn serve_cmd(path: &str, o: Opts) {
         }
     }
     let store = prompt_cache(&o, bytes, gpu.is_some(), true);
+    let organs: Vec<organs::Organ> = o
+        .organs
+        .iter()
+        .map(|(id, file)| {
+            let x = organs::load(id, file).unwrap_or_else(|e| {
+                eprintln!("zebra: organ: {e}");
+                std::process::exit(1)
+            });
+            eprintln!("[zebra] organ {id}: {file} ({} field types, {} reprs)", x.organ.n_types(), x.organ.repr_names.len());
+            x
+        })
+        .collect();
     let server: &'static serve::Server = Box::leak(Box::new(serve::Server {
         sessions: (0..parallel)
             .map(|_| {
@@ -468,6 +487,7 @@ fn serve_cmd(path: &str, o: Opts) {
         ctx,
         timeout: std::time::Duration::from_secs(o.timeout),
         served: std::sync::atomic::AtomicUsize::new(0),
+        organs,
     }));
     serve::serve(server, &o.host, o.port);
 }
@@ -496,6 +516,7 @@ pub fn main() {
             Ok(n) => println!("[zebra.pulled] {} bytes={n}", args[2]),
             Err(e) => { eprintln!("zebra: pull: {e}"); std::process::exit(1) }
         },
+        Some("organ") if args.len() == 2 || args.len() == 3 => organs::cli(&args[1], args.get(2).map(String::as_str)),
         Some("serve") if args.len() >= 2 => serve_cmd(&args[1], opts(&args[2..])),
         Some("import") if args.len() == 3 => {
             if let Err(e) = import::import(&args[1], &args[2]) {

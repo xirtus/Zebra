@@ -34,6 +34,8 @@ pub struct Server {
     /// Longest a request may take, queueing included.
     pub timeout: Duration,
     pub served: AtomicUsize,
+    /// EGM organs (`--organ`), reached at /v1/organs.
+    pub organs: Vec<crate::organs::Organ>,
 }
 
 /// Watches whether the client is still there, without blocking or taking data.
@@ -266,6 +268,11 @@ impl Server {
             }
             ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true, start, &mut note),
             ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false, start, &mut note),
+            ("GET", "/v1/organs") => {
+                let data = Json::Arr(self.organs.iter().map(crate::organs::describe).collect());
+                respond(&mut stream, 200, &Json::obj(vec![("object", Json::s("list")), ("data", data)]).to_string());
+            }
+            ("POST", p) if p.starts_with("/v1/organs/") => self.organ(&mut stream, &p["/v1/organs/".len()..], &req.body, &mut note),
             _ => {
                 note.status = 404;
                 error(&mut stream, 404, "no such endpoint")
@@ -287,6 +294,41 @@ impl Server {
                 note.queued_ms,
                 note.made as f64 * 1000.0 / gen_ms as f64
             );
+        }
+    }
+
+    /// `POST /v1/organs/ID/settle` or `/v1/organs/ID/layout` (see `organs.rs`). Organs
+    /// are small and run on the request's own thread, beside any chat in progress.
+    fn organ(&self, stream: &mut TcpStream, rest: &str, body: &[u8], note: &mut Note) {
+        let Some((id, op)) = rest.split_once('/') else {
+            note.status = 404;
+            return error(stream, 404, "use /v1/organs/ID/settle or /v1/organs/ID/layout");
+        };
+        let Some(x) = self.organs.iter().find(|o| o.id == id) else {
+            note.status = 404;
+            return error(stream, 404, &format!("no organ {id:?} (start zebra serve with --organ {id}=FILE)"));
+        };
+        let b = match std::str::from_utf8(body).ok().map(Json::parse) {
+            Some(Ok(b)) => b,
+            _ => {
+                note.status = 400;
+                return error(stream, 400, "body must be JSON");
+            }
+        };
+        let r = match op {
+            "settle" => crate::organs::settle(&x.organ, &b),
+            "layout" => crate::organs::layout(&x.organ, &b),
+            _ => {
+                note.status = 404;
+                return error(stream, 404, "use settle or layout");
+            }
+        };
+        match r {
+            Ok(j) => respond(stream, 200, &j.to_string()),
+            Err(e) => {
+                note.status = 400;
+                error(stream, 400, &e)
+            }
         }
     }
 
