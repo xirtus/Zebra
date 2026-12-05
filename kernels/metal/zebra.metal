@@ -588,6 +588,58 @@ kernel void rmsnorm(const device float* x [[buffer(0)]], const device float* w [
     }
 }
 
+// Attention biases and per-head q/k norms (Qwen 2 and 3), in place on the fresh q, k
+// and v of every token, before the rotation: one SIMD group per head and token.
+// Layers without either never dispatch this.
+struct PrepArgs {
+    uint heads;    // query heads
+    uint kv_heads;
+    uint hd;       // head width
+    uint flags;    // 1: biases, 2: q norm, 4: k norm
+    float eps;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// x += b, then x = x * w / sqrt(mean(x^2) + eps) over the head, as asked.
+static inline void prep_head(device float* x, const device float* b, const device float* w,
+                             uint hd, bool bias, bool norm, float eps, uint lid) {
+    float ss = 0.0f;
+    for (uint i = lid; i < hd; i += 32) {
+        float v = x[i];
+        if (bias) {
+            v += b[i];
+            x[i] = v;
+        }
+        ss += v * v;
+    }
+    if (norm) {
+        ss = simd_sum(ss);
+        float inv = 1.0f / sqrt(ss / float(hd) + eps);
+        for (uint i = lid; i < hd; i += 32) {
+            x[i] = x[i] * (inv * w[i]);
+        }
+    }
+}
+
+// `bias` holds the q, k and v biases one after another, `nw` the q and the k norm.
+kernel void qkv_prep(device float* q [[buffer(0)]], device float* k [[buffer(1)]],
+                     device float* v [[buffer(2)]], const device float* bias [[buffer(3)]],
+                     const device float* nw [[buffer(4)]], constant PrepArgs& a [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+    uint head = tg.x, t = tg.y;
+    uint qd = a.heads * a.hd, kvd = a.kv_heads * a.hd;
+    bool bias_on = (a.flags & 1) != 0;
+    prep_head(q + t * qd + head * a.hd, bias + head * a.hd, nw, a.hd, bias_on, (a.flags & 2) != 0, a.eps, lid);
+    if (head < a.kv_heads) {
+        prep_head(k + t * kvd + head * a.hd, bias + qd + head * a.hd, nw + a.hd, a.hd, bias_on, (a.flags & 4) != 0, a.eps, lid);
+        if (bias_on) {
+            prep_head(v + t * kvd + head * a.hd, bias + qd + kvd + head * a.hd, nw, a.hd, true, false, a.eps, lid);
+        }
+    }
+}
+
 struct RopeArgs {
     uint heads;    // query heads
     uint kv_heads;

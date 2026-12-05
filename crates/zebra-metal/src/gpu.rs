@@ -77,6 +77,9 @@ struct LayerW {
     gate: Wt,
     up: Wt,
     down: Wt,
+    /// Attention biases (q, k, v one after another), the q and k head norms, and
+    /// the `qkv_prep` flags: only layers that have any (Qwen 2 and 3).
+    prep: Option<(Buf, Buf, u32)>,
 }
 
 /// Pipelines: `[kind][0]` one token, `[kind][1]` four tokens a thread.
@@ -93,6 +96,7 @@ struct Pipes {
     mppw: Option<[Obj; 3]>,
     rmsnorm: Obj,
     rope_store: Obj,
+    qkv_prep: Obj,
     silu_mul: Obj,
     to_half: Obj,
     /// One token through two K-quant matrices of one kind in one dispatch: Q4_K, Q6_K.
@@ -273,6 +277,16 @@ struct NormArgs {
 }
 
 #[repr(C)]
+struct PrepArgs {
+    heads: u32,
+    kv_heads: u32,
+    hd: u32,
+    flags: u32,
+    eps: f32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
 struct RopeArgs {
     heads: u32,
     kv_heads: u32,
@@ -325,12 +339,6 @@ impl MetalModel {
     pub fn new(m: &Model<'_>) -> Result<Arc<MetalModel>, String> {
         let c = &m.cfg;
         for l in &m.layers {
-            if l.bq.is_some() || l.bk.is_some() || l.bv.is_some() {
-                return Err("attention biases are not on the GPU yet".into());
-            }
-            if l.q_norm.is_some() || l.k_norm.is_some() {
-                return Err("per-head q/k norms are not on the GPU yet".into());
-            }
             if matches!(l.ffn, Ffn::Moe { .. }) {
                 return Err("mixture-of-experts layers are not on the GPU yet".into());
             }
@@ -367,7 +375,28 @@ impl MetalModel {
                 let mut layers = Vec::with_capacity(m.layers.len());
                 for l in &m.layers {
                     let Ffn::Dense { gate, up: fup, down } = &l.ffn else { unreachable!() };
-                    layers.push(LayerW { q: up(&l.wq)?, k: up(&l.wk)?, v: up(&l.wv)?, o: up(&l.wo)?, gate: up(gate)?, up: up(fup)?, down: up(down)? });
+                    let (hd, qd, kvd) = (c.head_dim, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+                    let biased = l.bq.is_some() || l.bk.is_some() || l.bv.is_some();
+                    let flags = biased as u32 | (l.q_norm.is_some() as u32) << 1 | (l.k_norm.is_some() as u32) << 2;
+                    let prep = if flags == 0 {
+                        None
+                    } else {
+                        // A missing bias stays zero; a missing norm is never read.
+                        let mut b = Buf::new(dev.0, (qd + 2 * kvd) * 4)?;
+                        let mut nw = Buf::new(dev.0, 2 * hd * 4)?;
+                        for (at, src) in [(0, &l.bq), (qd, &l.bk), (qd + kvd, &l.bv)] {
+                            if let Some(src) = src {
+                                b.f32s_mut()[at..at + src.len()].copy_from_slice(src);
+                            }
+                        }
+                        for (at, src) in [(0, &l.q_norm), (hd, &l.k_norm)] {
+                            if let Some(src) = src {
+                                nw.f32s_mut()[at..at + hd].copy_from_slice(src);
+                            }
+                        }
+                        Some((b, nw, flags))
+                    };
+                    layers.push(LayerW { q: up(&l.wq)?, k: up(&l.wk)?, v: up(&l.wv)?, o: up(&l.wo)?, gate: up(gate)?, up: up(fup)?, down: up(down)?, prep });
                 }
                 let output = up(&m.output)?;
                 let d = c.dim;
@@ -515,6 +544,7 @@ impl Pipes {
             },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
+            qkv_prep: pipe("qkv_prep")?,
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             pair: [pipe("pair_q4k_1")?, pipe("pair_q6k_1")?, pipe("pair_a4_1")?],
@@ -1362,6 +1392,17 @@ impl MetalSeq {
             } else {
                 self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
                 self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
+            }
+
+            if let Some((bias, nw, flags)) = &l.prep {
+                e.pipeline(&m.pipes.qkv_prep);
+                e.buf(0, &self.q, 0);
+                e.buf(1, &self.kt, 0);
+                e.buf(2, &self.vt, 0);
+                e.buf(3, bias, 0);
+                e.buf(4, nw, 0);
+                e.args(5, &PrepArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, flags: *flags, eps: m.eps, pad: [0; 3] });
+                e.dispatch((m.heads, n, 1), (32, 1, 1));
             }
 
             e.class(2);
