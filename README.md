@@ -92,8 +92,8 @@ character for character. Plain generation is level with MLX to 4% behind;
 reading prompts is level. Speculative decoding wins where the reply repeats the
 prompt (84 tok/s on the summary with the Q4_K_M file, whose guesses land more
 often) and steps aside on original text, where it costs up to 3%. The Q4_K_M
-file generates more slowly than MLX's model because it reads 1.92 GB a token
-against 1.72 GB (its output and some other matrices are 6-bit).
+file generates more slowly than MLX's model because it reads 1925 MiB of
+weights a token against 1724 MiB (its output and some other matrices are 6-bit).
 
 ### Apple M5 (MacBook), CPU only
 
