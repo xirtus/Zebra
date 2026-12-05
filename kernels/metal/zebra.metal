@@ -341,12 +341,28 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
     uint ko = (h / a.group) * a.hd;
     device float* s = sc + (t * a.heads + h) * a.ctx;
 
+    // The query in thread group memory (heads up to 256 wide), read by every key.
+    threadgroup float qs[256];
+    bool fast = a.hd <= 256 && a.hd % 4 == 0 && ATT_THREADS % (a.hd / 4) == 0;
+    if (fast) {
+        for (uint i = tix; i < a.hd; i += ATT_THREADS) {
+            qs[i] = qh[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     float mx = -3.0e38f;
     for (uint j = tix; j < n; j += ATT_THREADS) {
         const device half* kj = kc + j * a.kvd + ko;
         float d = 0.0f;
-        for (uint i = 0; i < a.hd; i += 4) {
-            d += dot(float4(qh[i], qh[i + 1], qh[i + 2], qh[i + 3]), float4(float(kj[i]), float(kj[i + 1]), float(kj[i + 2]), float(kj[i + 3])));
+        if (fast) {
+            for (uint i = 0; i < a.hd; i += 4) {
+                d += dot(float4(qs[i], qs[i + 1], qs[i + 2], qs[i + 3]), float4(*(const device half4*)(kj + i)));
+            }
+        } else {
+            for (uint i = 0; i < a.hd; i += 4) {
+                d += dot(float4(qh[i], qh[i + 1], qh[i + 2], qh[i + 3]), float4(float(kj[i]), float(kj[i + 1]), float(kj[i + 2]), float(kj[i + 3])));
+            }
         }
         d *= a.scale;
         s[j] = d;
@@ -379,6 +395,27 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
     }
     float inv = 1.0f / sum;
 
+    if (fast) {
+        // Every thread sums four dimensions over one slice of the keys (slice k takes
+        // keys k, k + slices, ...); the slices are added in thread group memory.
+        threadgroup float4 part[ATT_THREADS];
+        uint groups = a.hd / 4, slices = ATT_THREADS / groups;
+        uint g = tix % groups, k = tix / groups;
+        const device half* vp = vc + ko + g * 4;
+        float4 o = 0.0f;
+        for (uint j = k; j < n; j += slices) {
+            o += s[j] * float4(*(const device half4*)(vp + j * a.kvd));
+        }
+        part[tix] = o;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k == 0) {
+            for (uint i = 1; i < slices; i++) {
+                o += part[i * groups + g];
+            }
+            *(device float4*)(out + t * qd + h * a.hd + g * 4) = o * inv;
+        }
+        return;
+    }
     for (uint e = tix; e < a.hd; e += ATT_THREADS) {
         const device half* vp = vc + ko + e;
         float o = 0.0f;
