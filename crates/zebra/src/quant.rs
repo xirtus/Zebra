@@ -37,7 +37,14 @@ pub enum GgmlType {
     TQ1_0,
     /// Ternary, two bits per weight: decodes faster than TQ1_0.
     TQ2_0,
+    /// Affine 4-bit in groups of 64 (MLX's 4-bit layout, 4.5 bits a weight): a half
+    /// scale, a half bias, then 64 nibbles; a weight is `scale * q + bias`. Not a
+    /// ggml type: `zebra import` writes it (private type id [`A4_64_ID`]).
+    A4_64,
 }
+
+/// The GGUF tensor type id Zebra uses for [`GgmlType::A4_64`].
+pub const A4_64_ID: u32 = 0x5A34;
 
 impl GgmlType {
     pub fn from_u32(v: u32) -> Option<GgmlType> {
@@ -58,6 +65,7 @@ impl GgmlType {
             30 => BF16,
             34 => TQ1_0,
             35 => TQ2_0,
+            A4_64_ID => A4_64,
             _ => return None,
         })
     }
@@ -66,6 +74,7 @@ impl GgmlType {
         match self {
             F32 | F16 | BF16 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => QK,
+            A4_64 => 64,
             Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | TQ1_0 | TQ2_0 => QK_K,
         }
     }
@@ -86,6 +95,7 @@ impl GgmlType {
             Q6_K => 210,
             TQ1_0 => 54,
             TQ2_0 => 66,
+            A4_64 => 36,
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -179,6 +189,12 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             let d = h(b, 52);
             for (e, y) in y.iter_mut().enumerate().take(QK_K) {
                 *y = (tq1_trit(b, e) as i32 - 1) as f32 * d;
+            }
+        }
+        A4_64 => {
+            let (scale, bias) = (h(b, 0), h(b, 2));
+            for (e, y) in y.iter_mut().enumerate().take(64) {
+                *y = scale * ((b[4 + e / 2] >> (4 * (e & 1))) & 0xf) as f32 + bias;
             }
         }
         TQ2_0 => {

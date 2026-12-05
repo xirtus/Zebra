@@ -84,6 +84,14 @@ impl Config {
             "qwen2" | "qwen3" | "qwen3moe" => RopeKind::Neox,
             other => return Err(Error::Key(format!("general.architecture = {other} (not supported yet)"))),
         };
+        // Files Zebra imported from other layouts say how they pair rotated
+        // dimensions (GGUF llama files are permuted for adjacent pairs; the
+        // original checkpoints rotate halves).
+        let rope = match g.get("zebra.rope.pairs").and_then(|v| v.as_str()) {
+            Some("halves") => RopeKind::Neox,
+            Some("adjacent") => RopeKind::Normal,
+            _ => rope,
+        };
         let p = |s: &str| format!("{arch}.{s}");
         let dim = key_u(g, &p("embedding_length"))?;
         let heads = key_u(g, &p("attention.head_count"))?;

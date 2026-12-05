@@ -11,6 +11,7 @@
 //! The model file is read into memory once (on SexOS the same core runs over a sexfs
 //! mapping instead).
 
+pub mod import;
 mod pull;
 mod blob;
 mod serve;
@@ -26,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -415,6 +416,12 @@ pub fn main() {
             Err(e) => { eprintln!("zebra: pull: {e}"); std::process::exit(1) }
         },
         Some("serve") if args.len() >= 2 => serve_cmd(&args[1], opts(&args[2..])),
+        Some("import") if args.len() == 3 => {
+            if let Err(e) = import::import(&args[1], &args[2]) {
+                eprintln!("zebra: import: {e}");
+                std::process::exit(1)
+            }
+        }
         _ => usage(),
     }
 }
