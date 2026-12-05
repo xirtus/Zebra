@@ -97,8 +97,8 @@ struct Pipes {
 }
 
 /// The tile of the Metal 4 prompt kernels: `MN` and `MM` in the kernel source.
-const MPP_ROWS: usize = 64;
-const MPP_TOKENS: usize = 32;
+const MPP_ROWS: usize = 32;
+const MPP_TOKENS: usize = 64;
 
 impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread

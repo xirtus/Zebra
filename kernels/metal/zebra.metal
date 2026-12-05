@@ -655,8 +655,8 @@ GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 #if __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-#define MM 32 // tokens per tile
-#define MN 64 // rows per tile
+#define MM 64 // tokens per tile
+#define MN 32 // rows per tile
 #define MK 64 // columns per step
 
 #define MPP_KERNEL(NAME, LOAD)                                                                                       \
