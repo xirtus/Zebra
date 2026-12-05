@@ -507,6 +507,22 @@ impl Saved {
     pub fn bytes(&self) -> usize {
         (self.k.len() + self.v.len()) * 2
     }
+
+    /// What is held, for a store outside the engine (a file, say): positions, halves
+    /// per position in one layer's keys, then keys and values, each layer after the
+    /// other (`layers * n * (k.len() / layers / n)` halves).
+    pub fn parts(&self) -> (usize, usize, &[u16], &[u16]) {
+        (self.n, self.per, &self.k, &self.v)
+    }
+
+    /// The reverse of [`Saved::parts`]. `None` when the lengths cannot be `n`
+    /// positions of whole layers.
+    pub fn from_parts(n: usize, per: usize, k: Vec<u16>, v: Vec<u16>) -> Option<Saved> {
+        if n == 0 || per == 0 || k.len() != v.len() || k.is_empty() || k.len() % n != 0 {
+            return None;
+        }
+        Some(Saved { n, per, k, v })
+    }
 }
 
 /// `out[t] = rmsnorm(x[t]) * w` for every row, across the pool.

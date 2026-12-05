@@ -1792,7 +1792,11 @@ impl Accel for MetalSeq {
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
         self.settle();
         let kvd = self.m.kv_heads * self.m.hd;
-        self.reserve(n, 0);
+        // Room to go on as well: sized for `n` alone, the next token would grow the
+        // cache again and copy all `n` positions over a second time.
+        if n >= self.cap {
+            self.reserve((2 * n).clamp(n, self.ctx), 0);
+        }
         let cap = self.cap;
         for l in 0..self.m.layers.len() {
             let (at, from) = (l * cap * kvd, l * saved_n * kvd);

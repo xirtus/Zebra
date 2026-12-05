@@ -214,3 +214,57 @@ fn refuses_what_does_not_fit() {
     let m = Model::load(&g).unwrap();
     assert!(load(&m, &[("model.layers.0.mlp.up_proj.lora_a", [256, 4]), ("model.layers.0.mlp.up_proj.lora_b", [4, 256])], None).contains("MoE"));
 }
+
+/// Counts what a session asks of the store outside it, and keeps what it is offered.
+struct Counting {
+    calls: Arc<Mutex<(usize, usize)>>,
+    held: Option<(Vec<u32>, zebra::model::Saved)>,
+}
+
+impl zebra::session::PrefixStore for Counting {
+    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, zebra::model::Saved)> {
+        self.calls.lock().unwrap().0 += 1;
+        let (toks, _) = self.held.as_ref()?;
+        if toks.len() > have && ids.starts_with(toks) { self.held.take().map(|(t, s)| (t.len(), s)) } else { None }
+    }
+    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> zebra::model::Saved) {
+        self.calls.lock().unwrap().1 += 1;
+        self.held = Some((toks.to_vec(), save(toks.len())));
+    }
+}
+
+/// The store outside a session (the prompt cache on disk) holds the bare model's
+/// keys and values: a session with adapters neither reads it nor writes to it.
+#[test]
+fn outside_store_is_for_the_bare_model_only() {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(bytes) = fixture("tiny-llama.gguf") else { return };
+    zebra::cpu::set_exact(true);
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ad = adapter("tiny-llama", &m);
+    let p = Params { max_tokens: 4, temperature: 0.0, draft: 0, ..Params::default() };
+    let prompt = "hello world hello world hello";
+    let calls = Arc::new(Mutex::new((0, 0)));
+    let mut s = Session::new(&m, &tok, 48);
+    s.store = Some(Box::new(Counting { calls: calls.clone(), held: None }));
+    s.store_min = 2;
+
+    // Bare: the store is asked, and offered the prompt once it was read.
+    let bare = s.complete(&Serial, prompt, &p, |_| true).text;
+    assert_eq!(*calls.lock().unwrap(), (1, 1));
+    // With an adapter: neither, and the bare prompt the store holds is not used.
+    s.mount(vec![Mount { adapter: ad.clone(), scale: 1.0 }]).unwrap();
+    let o = s.complete(&Serial, prompt, &p, |_| true);
+    assert_eq!(*calls.lock().unwrap(), (1, 1));
+    assert_eq!(o.cached_tokens, 0);
+    assert_ne!(o.text, bare, "the adapter must change the reply for this test to mean anything");
+    // Bare again: the store's copy comes back, and the reply is the bare one.
+    s.mount(Vec::new()).unwrap();
+    let o = s.complete(&Serial, prompt, &p, |_| true);
+    assert_eq!(calls.lock().unwrap().0, 2);
+    assert!(o.cached_tokens > 0, "the bare prompt should come back from the store");
+    assert_eq!(o.text, bare);
+    zebra::cpu::set_exact(false);
+}
