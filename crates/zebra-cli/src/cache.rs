@@ -187,8 +187,12 @@ impl PrefixStore for DiskStore {
         if n < have + MIN_GAIN {
             return None;
         }
+        let t0 = std::time::Instant::now();
         match DiskStore::load(&self.entries[i], n) {
             Some(saved) => {
+                if std::env::var_os("ZEBRA_CACHE_LOG").is_some() {
+                    eprintln!("[zebra] prompt cache: read {n} tokens ({} MiB) in {:.3}s", saved.bytes() >> 20, t0.elapsed().as_secs_f32());
+                }
                 let now = SystemTime::now();
                 self.entries[i].used = now;
                 if let Ok(f) = File::options().write(true).open(&self.entries[i].path) {
@@ -209,7 +213,9 @@ impl PrefixStore for DiskStore {
         if toks.is_empty() || self.entries.iter().any(|e| e.toks.starts_with(toks)) {
             return;
         }
+        let t0 = std::time::Instant::now();
         let saved = save(toks.len());
+        let t_save = t0.elapsed().as_secs_f32();
         let n = saved.len();
         if n == 0 || n > toks.len() {
             return;
@@ -230,8 +236,14 @@ impl PrefixStore for DiskStore {
             }
         }
         self.evict(need);
+        let t1 = std::time::Instant::now();
         match self.write(toks, &saved) {
-            Ok(e) => self.entries.push(e),
+            Ok(e) => {
+                if std::env::var_os("ZEBRA_CACHE_LOG").is_some() {
+                    eprintln!("[zebra] prompt cache: wrote {n} tokens ({} MiB): copy {t_save:.3}s, file {:.3}s", e.bytes >> 20, t1.elapsed().as_secs_f32());
+                }
+                self.entries.push(e)
+            }
             Err(e) => eprintln!("[zebra] prompt cache: {e}"),
         }
     }
