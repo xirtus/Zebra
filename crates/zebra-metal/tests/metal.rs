@@ -227,11 +227,19 @@ fn shared_steps_equal_solo_steps() {
         Err(e) if no_device(&e) => return,
         Err(e) => panic!("{e}"),
     };
+    // Short contexts (attention in one piece, each sequence on its own) and, four at
+    // once, contexts past one chunk of keys (one dispatch for every sequence).
+    let long = |n: u32, s: u32| -> Vec<u32> { (0..n).map(|i| 1 + (i * 37 + s) % 290).collect() };
+    check_shared(&m, &gm, &[vec![1, 300, 301, 7, 42], vec![1, 5, 17, 290, 11, 12, 299, 3], vec![1, 260]]);
+    check_shared(&m, &gm, &[long(70, 1), long(66, 2), long(90, 3), long(64, 4)]);
+}
+
+fn check_shared(m: &Model, gm: &std::sync::Arc<MetalModel>, prompts: &[Vec<u32>]) {
+    let ctx = 128;
     let pool = zebra::host::Threads::new(1);
-    let prompts: [&[u32]; 3] = [&[1, 300, 301, 7, 42], &[1, 5, 17, 290, 11, 12, 299, 3], &[1, 260]];
     let gen = [3u32, 9, 27, 81, 100, 200, 250, 6, 8, 10];
     let run = |p: &[u32]| {
-        let mut s = State::with_accel(&m, 48, Box::new(gm.seq(48).unwrap()));
+        let mut s = State::with_accel(m, ctx, Box::new(gm.seq(ctx).unwrap()));
         m.prefill(&pool, &mut s, p);
         let mut rows = Vec::new();
         for &t in &gen {
@@ -243,15 +251,14 @@ fn shared_steps_equal_solo_steps() {
     let solo: Vec<Vec<f32>> = prompts.iter().map(|p| run(p)).collect();
     let together = |exact: bool| -> Vec<Vec<f32>> {
         gm.set_exact_drafting(exact);
-        gm.set_parallel(3);
+        gm.set_parallel(prompts.len());
         let out = std::thread::scope(|sc| {
             let hs: Vec<_> = prompts
                 .iter()
                 .map(|p| {
-                    let (m, gm) = (&m, &gm);
                     sc.spawn(move || {
                         let pool = zebra::host::Threads::new(1);
-                        let mut s = State::with_accel(m, 48, Box::new(gm.seq(48).unwrap()));
+                        let mut s = State::with_accel(m, ctx, Box::new(gm.seq(ctx).unwrap()));
                         m.prefill(&pool, &mut s, p);
                         let mut rows = Vec::new();
                         for &t in &gen {

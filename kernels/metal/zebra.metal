@@ -602,10 +602,9 @@ struct RopeArgs {
 // Rotates the queries in place, and writes the rotated keys and the values as halves
 // into the cache at their positions. `tab` holds (cos, sin) per token and frequency,
 // computed on the CPU in double precision.
-kernel void rope_store(device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
-                       const device float* v [[buffer(2)]], device half* kc [[buffer(3)]],
-                       device half* vc [[buffer(4)]], const device float* tab [[buffer(5)]],
-                       constant RopeArgs& a [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {
+static inline void rope_store_impl(device float* q, const device float* k, const device float* v,
+                                   device half* kc, device half* vc, const device float* tab,
+                                   RopeArgs a, uint3 gid) {
     uint half_hd = a.hd / 2;
     uint qd = a.heads * a.hd;
     if (gid.x >= a.heads * half_hd) {
@@ -638,6 +637,43 @@ kernel void rope_store(device float* q [[buffer(0)]], const device float* k [[bu
         vc[at + 2 * p] = half(vh[2 * p]);
         vc[at + 2 * p + 1] = half(vh[2 * p + 1]);
     }
+}
+
+kernel void rope_store(device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
+                       const device float* v [[buffer(2)]], device half* kc [[buffer(3)]],
+                       device half* vc [[buffer(4)]], const device float* tab [[buffer(5)]],
+                       constant RopeArgs& a [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {
+    rope_store_impl(q, k, v, kc, vc, tab, a, gid);
+}
+
+// A step shared by several sequences (up to 4, zebra serve --parallel): token t's
+// cache, position and scratch are its own sequence's. One dispatch for all of them,
+// each doing exactly what its own one-token dispatch does.
+struct Members {
+    uint pos0[4];
+    uint ctx[4];
+    uint n;
+    uint pad0, pad1, pad2;
+};
+
+#define PICK(z, a0, a1, a2, a3) ((z) == 0 ? (a0) : (z) == 1 ? (a1) : (z) == 2 ? (a2) : (a3))
+
+kernel void rope_store_m(device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
+                         const device float* v [[buffer(2)]], const device float* tab [[buffer(5)]],
+                         constant RopeArgs& a [[buffer(6)]], constant Members& mb [[buffer(7)]],
+                         device half* kc0 [[buffer(10)]], device half* kc1 [[buffer(11)]],
+                         device half* kc2 [[buffer(12)]], device half* kc3 [[buffer(13)]],
+                         device half* vc0 [[buffer(14)]], device half* vc1 [[buffer(15)]],
+                         device half* vc2 [[buffer(16)]], device half* vc3 [[buffer(17)]],
+                         uint3 gid [[thread_position_in_grid]]) {
+    uint t = gid.y;
+    if (t >= mb.n) {
+        return;
+    }
+    RopeArgs b = a;
+    // The one-token form stores at row pos0 + t: pos0 - t wraps and comes back.
+    b.pos0 = mb.pos0[t] - t;
+    rope_store_impl(q, k, v, PICK(t, kc0, kc1, kc2, kc3), PICK(t, vc0, vc1, vc2, vc3), tab, b, gid);
 }
 
 struct AttArgs {
@@ -781,15 +817,10 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
 // chunks of a head. Heads up to 256 wide, a multiple of 32.
 #define DCH 64
 
-kernel void attend_part(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
-                        const device half* vc [[buffer(2)]], device float* part [[buffer(3)]],
-                        constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
-                        uint lid [[thread_index_in_simdgroup]]) {
-    threadgroup float qs[256];
-    threadgroup float sc[DCH];
-    threadgroup float red[8];
-    threadgroup float4 acc[256];
+static inline void attend_part_impl(const device float* q, const device half* kc, const device half* vc,
+                                    device float* part, AttArgs a, uint3 tg, uint tix, uint sgi, uint lid,
+                                    threadgroup float* qs, threadgroup float* sc, threadgroup float* red,
+                                    threadgroup float4* acc) {
     uint h = tg.x, c = tg.y;
     uint n = a.pos0 + 1;
     uint chunks = (n + DCH - 1) / DCH;
@@ -861,9 +892,46 @@ kernel void attend_part(const device float* q [[buffer(0)]], const device half* 
     }
 }
 
-kernel void attend_join(const device float* part [[buffer(3)]], device float* out [[buffer(4)]],
+kernel void attend_part(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                        const device half* vc [[buffer(2)]], device float* part [[buffer(3)]],
                         constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint tix [[thread_index_in_threadgroup]]) {
+                        uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                        uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[256];
+    threadgroup float sc[DCH];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    attend_part_impl(q, kc, vc, part, a, tg, tix, sgi, lid, qs, sc, red, acc);
+}
+
+// Several sequences' tokens (see Members): thread groups (head, chunk, token).
+kernel void attend_part_m(const device float* q [[buffer(0)]], constant AttArgs& a [[buffer(5)]],
+                          constant Members& mb [[buffer(7)]],
+                          const device half* kc0 [[buffer(10)]], const device half* kc1 [[buffer(11)]],
+                          const device half* kc2 [[buffer(12)]], const device half* kc3 [[buffer(13)]],
+                          const device half* vc0 [[buffer(14)]], const device half* vc1 [[buffer(15)]],
+                          const device half* vc2 [[buffer(16)]], const device half* vc3 [[buffer(17)]],
+                          device float* sc0 [[buffer(18)]], device float* sc1 [[buffer(19)]],
+                          device float* sc2 [[buffer(20)]], device float* sc3 [[buffer(21)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                          uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[256];
+    threadgroup float sc[DCH];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    uint t = tg.z;
+    AttArgs b = a;
+    b.pos0 = mb.pos0[t];
+    b.ctx = mb.ctx[t];
+    if (t >= mb.n || tg.y >= (b.pos0 + DCH) / DCH) {
+        return;
+    }
+    attend_part_impl(q + t * a.heads * a.hd, PICK(t, kc0, kc1, kc2, kc3), PICK(t, vc0, vc1, vc2, vc3),
+                     PICK(t, sc0, sc1, sc2, sc3), b, tg, tix, sgi, lid, qs, sc, red, acc);
+}
+
+static inline void attend_join_impl(const device float* part, device float* out, AttArgs a, uint3 tg, uint tix) {
     uint h = tg.x;
     uint n = a.pos0 + 1;
     uint chunks = (n + DCH - 1) / DCH;
@@ -884,6 +952,27 @@ kernel void attend_join(const device float* part [[buffer(3)]], device float* ou
         }
         out[h * a.hd + e] = o / sum;
     }
+}
+
+kernel void attend_join(const device float* part [[buffer(3)]], device float* out [[buffer(4)]],
+                        constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+                        uint tix [[thread_index_in_threadgroup]]) {
+    attend_join_impl(part, out, a, tg, tix);
+}
+
+kernel void attend_join_m(device float* out [[buffer(4)]], constant AttArgs& a [[buffer(5)]],
+                          constant Members& mb [[buffer(7)]],
+                          const device float* sc0 [[buffer(18)]], const device float* sc1 [[buffer(19)]],
+                          const device float* sc2 [[buffer(20)]], const device float* sc3 [[buffer(21)]],
+                          uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {
+    uint t = tg.z;
+    if (t >= mb.n) {
+        return;
+    }
+    AttArgs b = a;
+    b.pos0 = mb.pos0[t];
+    b.ctx = mb.ctx[t];
+    attend_join_impl(PICK(t, sc0, sc1, sc2, sc3), out + t * a.heads * a.hd, b, tg, tix);
 }
 
 // ---------------------------------------------------------------------------------
