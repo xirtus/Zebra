@@ -218,18 +218,32 @@ fn refuses_what_does_not_fit() {
 /// Counts what a session asks of the store outside it, and keeps what it is offered.
 struct Counting {
     calls: Arc<Mutex<(usize, usize)>>,
-    held: Option<(Vec<u32>, zebra::model::Saved)>,
+    /// The tokens, and each layer's keys and values.
+    held: Option<(Vec<u32>, Vec<(Vec<u16>, Vec<u16>)>)>,
 }
 
 impl zebra::session::PrefixStore for Counting {
-    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, zebra::model::Saved)> {
+    fn find(&mut self, ids: &[u32], have: usize, _layers: usize, _per: usize) -> Option<usize> {
         self.calls.lock().unwrap().0 += 1;
         let (toks, _) = self.held.as_ref()?;
-        if toks.len() > have && ids.starts_with(toks) { self.held.take().map(|(t, s)| (t.len(), s)) } else { None }
+        (toks.len() > have && ids.starts_with(toks)).then_some(toks.len())
     }
-    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> zebra::model::Saved) {
+    fn load(&mut self, _n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> bool {
+        let Some((_, layers)) = self.held.take() else { return false };
+        for (l, (k, v)) in layers.iter().enumerate() {
+            put(l, k, v);
+        }
+        true
+    }
+    fn offer(&mut self, toks: &[u32], layers: usize, _per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>)) {
         self.calls.lock().unwrap().1 += 1;
-        self.held = Some((toks.to_vec(), save(toks.len())));
+        let mut held = Vec::new();
+        for l in 0..layers {
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            get(l, toks.len(), &mut k, &mut v);
+            held.push((k, v));
+        }
+        self.held = Some((toks.to_vec(), held));
     }
 }
 

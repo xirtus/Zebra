@@ -197,6 +197,16 @@ fn tiny_moe_matches_numpy() {
 }
 
 #[test]
+fn prefill_qwen() {
+    prefill_matches_forward("tiny-qwen");
+}
+
+#[test]
+fn tiny_qwen_matches_numpy() {
+    run_model("tiny-qwen");
+}
+
+#[test]
 fn spm_tokenizer() {
     let Some(bytes) = fixture("tiny-llama.gguf") else { return };
     let g = Gguf::parse(&bytes).unwrap();

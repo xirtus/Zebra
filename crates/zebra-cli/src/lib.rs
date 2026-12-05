@@ -287,7 +287,7 @@ fn run(path: &str, o: Opts) {
         std::process::exit(1);
     }
     if let Some(store) = prompt_cache(&o, &bytes, gpu.is_some(), false) {
-        session.store = Some(Box::new(cache::Shared(store)));
+        session.store = Some(Box::new(cache::Shared::new(store)));
         session.store_min = 32;
     }
     let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
@@ -515,7 +515,7 @@ fn serve_cmd(path: &str, o: Opts) {
                 let mut s = session(m, tok, ctx, &gpu);
                 s.keep_min = o.keep;
                 if let Some(store) = &store {
-                    s.store = Some(Box::new(cache::Shared(store.clone())));
+                    s.store = Some(Box::new(cache::Shared::new(store.clone())));
                 }
                 std::sync::Mutex::new(s)
             })

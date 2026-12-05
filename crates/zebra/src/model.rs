@@ -301,6 +301,13 @@ pub trait Accel: Send {
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>);
     /// Puts back the first `n` positions of what `kv_save` took for `saved_n`.
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]);
+    /// Layers, and halves per position in one layer's keys (as many in its values).
+    fn kv_shape(&self) -> (usize, usize);
+    /// Appends layer `l`'s keys and values of positions `0..n` to `k` and `v`.
+    fn kv_save_layer(&self, l: usize, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>);
+    /// Puts positions `0..n` of layer `l` back (`n` the same for every layer of one
+    /// restore, layer 0 first).
+    fn kv_restore_layer(&mut self, l: usize, n: usize, k: &[u16], v: &[u16]);
     /// Plain greedy decoding is about to run (`on`) or has ended: a device may then
     /// pick each next token itself and start its pass before the caller asks for
     /// it, as long as `run` still returns exactly what it would have.
@@ -437,6 +444,45 @@ impl State {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    /// Layers, and halves per position in one layer's keys (as many in its values).
+    pub fn kv_shape(&self) -> (usize, usize) {
+        if let Some(a) = &self.accel {
+            return a.kv_shape();
+        }
+        let per = self.k.len();
+        (self.kc.len() / (self.ctx * per).max(1), per)
+    }
+
+    /// Appends layer `l`'s keys and values of positions `0..n` to `k` and `v`: a
+    /// prompt's start one layer at a time, for a store that writes as it goes.
+    pub fn save_layer(&self, l: usize, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        let n = n.min(self.pos).min(self.ctx);
+        if let Some(a) = &self.accel {
+            return a.kv_save_layer(l, n, k, v);
+        }
+        let per = self.k.len();
+        let base = l * self.ctx * per;
+        k.extend_from_slice(&self.kc[base..base + n * per]);
+        v.extend_from_slice(&self.vc[base..base + n * per]);
+    }
+
+    /// Puts positions `0..n` of layer `l` back (layer 0 first, the same `n` for
+    /// every layer). After the last layer, [`State::set_pos`] makes them count.
+    pub fn restore_layer(&mut self, l: usize, n: usize, k: &[u16], v: &[u16]) {
+        if let Some(a) = &mut self.accel {
+            return a.kv_restore_layer(l, n, k, v);
+        }
+        let per = self.k.len();
+        let base = l * self.ctx * per;
+        self.kc[base..base + n * per].copy_from_slice(&k[..n * per]);
+        self.vc[base..base + n * per].copy_from_slice(&v[..n * per]);
+    }
+
+    /// The next token goes at `n` (after [`State::restore_layer`] filled `0..n`).
+    pub fn set_pos(&mut self, n: usize) {
+        self.pos = n.min(self.ctx);
     }
 
     /// The keys and values of positions `0..n`, every layer, for [`State::restore`].

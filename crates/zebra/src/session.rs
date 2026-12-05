@@ -85,12 +85,18 @@ pub struct Session<'m, 'a> {
 /// begins the same way, also after the cache went to another conversation or the
 /// program restarted.
 pub trait PrefixStore {
-    /// The longest start of `ids` held, when longer than `have` tokens: how many
-    /// tokens, and their keys and values (exactly that many positions).
-    fn find(&mut self, ids: &[u32], have: usize) -> Option<(usize, Saved)>;
-    /// `toks` are in the cache now. The store calls `save(n)` for the first `n`
-    /// positions if it wants them (it may hold a start of `toks` already).
-    fn offer(&mut self, toks: &[u32], save: &mut dyn FnMut(usize) -> Saved);
+    /// The longest start of `ids` held, when longer than `have` tokens and made by
+    /// a state of this shape (`layers`, halves per position in a layer): how many
+    /// tokens.
+    fn find(&mut self, ids: &[u32], have: usize, layers: usize, per: usize) -> Option<usize>;
+    /// Hands over the first `n` positions of the start `find` just named, one layer
+    /// at a time, layer 0 first: `put(layer, keys, values)`. `false` when it could
+    /// not all be read (the caller's cache then holds nothing it can use).
+    fn load(&mut self, n: usize, put: &mut dyn FnMut(usize, &[u16], &[u16])) -> bool;
+    /// `toks` are in the cache now. If the store wants them (it may hold a start of
+    /// `toks` already) it calls `get(layer, n, keys, values)` for every layer, which
+    /// appends that layer's first `n` positions.
+    fn offer(&mut self, toks: &[u32], layers: usize, per: usize, get: &mut dyn FnMut(usize, usize, &mut Vec<u16>, &mut Vec<u16>));
 }
 
 impl<'m, 'a> Session<'m, 'a> {
@@ -187,22 +193,26 @@ impl<'m, 'a> Session<'m, 'a> {
         // mounted it is neither read nor written.
         let bare = self.state.mounted().is_empty();
         if let Some(store) = self.store.as_mut().filter(|_| bare) {
-            if let Some((n, saved)) = store.find(&ids, same) {
-                if n > same && n <= ids.len() && saved.len() == n && n <= ctx {
-                    // What the cache holds now goes to the store first, if it is
-                    // long and this request does not continue it.
-                    if self.history.len() >= self.store_min && same < self.history.len() / 2 {
-                        let state = &self.state;
-                        store.offer(&self.history, &mut |m| state.save(m));
-                    }
-                    self.state.restore(&saved);
+            let (layers, per) = self.state.kv_shape();
+            let found = store.find(&ids, same, layers, per).filter(|&n| n > same && n <= ids.len() && n <= ctx);
+            // What the cache holds now goes to the store first, if it is long and
+            // this request does not continue it.
+            if self.history.len() >= self.store_min && same < self.history.len() / 2 {
+                let state = &self.state;
+                store.offer(&self.history, layers, per, &mut |l, n, k, v| state.save_layer(l, n, k, v));
+            }
+            if let Some(n) = found {
+                let state = &mut self.state;
+                if store.load(n, &mut |l, k, v| state.restore_layer(l, n, k, v)) {
+                    self.state.set_pos(n);
                     self.history.clear();
                     self.history.extend_from_slice(&ids[..n]);
                     same = n;
+                } else {
+                    // Part of another prompt is in the cache now: nothing to reuse.
+                    self.history.clear();
+                    same = 0;
                 }
-            } else if self.history.len() >= self.store_min && same < self.history.len() / 2 {
-                let state = &self.state;
-                store.offer(&self.history, &mut |m| state.save(m));
             }
         }
         same = same.min(ids.len().saturating_sub(1));
@@ -383,7 +393,8 @@ impl<'m, 'a> Session<'m, 'a> {
         let toks = core::mem::take(&mut self.to_offer);
         if let (false, Some(store)) = (toks.is_empty(), self.store.as_mut()) {
             let state = &self.state;
-            store.offer(&toks, &mut |m| state.save(m));
+            let (layers, per) = state.kv_shape();
+            store.offer(&toks, layers, per, &mut |l, n, k, v| state.save_layer(l, n, k, v));
         }
         Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
     }

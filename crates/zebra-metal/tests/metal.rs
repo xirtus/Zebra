@@ -171,6 +171,21 @@ fn model_matches_the_cpu() {
     let l = m.prefill(&pool, &mut c, &toks[4..7]).to_vec();
     assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore: differs by {}", diff(&l, &rows[6 * v..7 * v]));
 
+    // The same one layer at a time (what the prompt cache on disk does), into a
+    // sequence that starts with room for fewer positions than it is given.
+    let (layers, per) = b.kv_shape();
+    let mut e = State::with_accel(&m, 32, Box::new(gm.seq_sized(32, 2).unwrap()));
+    assert_eq!(e.kv_shape(), (layers, per));
+    for layer in 0..layers {
+        let (mut k, mut val) = (Vec::new(), Vec::new());
+        b.save_layer(layer, 4, &mut k, &mut val);
+        assert_eq!((k.len(), val.len()), (4 * per, 4 * per));
+        e.restore_layer(layer, 4, &k, &val);
+    }
+    e.set_pos(4);
+    let l = m.prefill(&pool, &mut e, &toks[4..7]).to_vec();
+    assert!(diff(&l, &rows[6 * v..7 * v]) < tol, "restore by layer: differs by {}", diff(&l, &rows[6 * v..7 * v]));
+
     // A long prompt (the tiled kernels), in a sequence that starts with room for
     // fewer positions than it ends up using... the tiny model trains 64 positions.
     let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();
@@ -183,6 +198,64 @@ fn model_matches_the_cpu() {
     let got = m.prefill(&pool, &mut d, &long).to_vec();
     let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
     assert!(diff(&got, &want) < 5e-3 * peak, "long prompt: differs by {}", diff(&got, &want));
+}
+
+/// Attention biases and per-head q/k norms (Qwen 2 and 3) on the GPU: token by token,
+/// in a batch, in the check pass and through the tiled prompt kernels.
+#[test]
+fn biases_and_head_norms_match_the_cpu() {
+    other_model_matches_the_cpu("tiny-qwen.gguf");
+}
+
+/// Mixture-of-experts layers (with biases and head norms too) on the GPU.
+#[test]
+fn experts_match_the_cpu() {
+    other_model_matches_the_cpu("tiny-moe.gguf");
+}
+
+fn other_model_matches_the_cpu(name: &str) {
+    let Some(bytes) = fixture(name) else { return };
+    zebra::cpu::set_exact(true);
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    assert!(m.layers.iter().all(|l| l.bq.is_some() && l.q_norm.is_some() && l.k_norm.is_some()));
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let pool = zebra::host::Threads::new(2);
+    let v = m.cfg.vocab;
+    let toks = [1u32, 300, 301, 7, 42, 299, 3, 260, 5, 17, 290];
+    let mut cpu = State::new(&m, 32);
+    let mut rows = Vec::new();
+    for &t in &toks {
+        rows.extend_from_slice(m.forward(&pool, &mut cpu, t));
+    }
+    let tol = 5e-3 * rows.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+
+    let mut a = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    for (i, &t) in toks.iter().enumerate() {
+        let d = diff(m.forward(&pool, &mut a, t), &rows[i * v..(i + 1) * v]);
+        assert!(d < tol, "{name} token {i}: GPU differs from CPU by {d} (tolerance {tol})");
+    }
+
+    let mut b = State::with_accel(&m, 32, Box::new(gm.seq(32).unwrap()));
+    let l = m.prefill(&pool, &mut b, &toks[..6]).to_vec();
+    assert!(diff(&l, &rows[5 * v..6 * v]) < tol, "{name} batch: differs by {}", diff(&l, &rows[5 * v..6 * v]));
+    let all = m.verify(&pool, &mut b, &toks[6..]);
+    assert!(diff(&all, &rows[6 * v..]) < tol, "{name} check pass: differs by {}", diff(&all, &rows[6 * v..]));
+
+    let long: Vec<u32> = (0..50u32).map(|i| (i * 37 + 11) % v as u32).collect();
+    let mut cpu = State::new(&m, 64);
+    let mut want = Vec::new();
+    for &t in &long {
+        want = m.forward(&pool, &mut cpu, t).to_vec();
+    }
+    let mut d = State::with_accel(&m, 64, Box::new(gm.seq_sized(64, 8).unwrap()));
+    let got = m.prefill(&pool, &mut d, &long).to_vec();
+    let peak = want.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+    assert!(diff(&got, &want) < 5e-3 * peak, "{name} long prompt: differs by {}", diff(&got, &want));
 }
 
 /// Exact drafting: a check pass (every token's logits) gives bit for bit the logits

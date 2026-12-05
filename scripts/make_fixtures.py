@@ -11,6 +11,7 @@ Outputs (crates/zebra/tests/fixtures/):
   quants.gguf      random blocks of every format + `<type>.expect` f32 dequantisations
   tiny-llama.gguf  2-layer llama (normal RoPE, GQA, mixed quant types), SPM vocab
   tiny-moe.gguf    2-layer qwen3moe (NeoX RoPE, q/k norms, biases, 4 experts top-2)
+  tiny-qwen.gguf   2-layer qwen3 (NeoX RoPE, q/k norms, biases, dense feed-forward)
   *.logits         f32 LE [len(TOKENS), vocab] reference logits
   *.lora.safetensors, *.lora.json   an mlx-lm style LoRA adapter for each model
   *.lora.logits    reference logits with the adapter folded into the weights
@@ -227,7 +228,8 @@ def forward(m, tokens):
     return np.stack(out).astype(np.float32)
 
 
-def model(path, arch, moe):
+def model(path, arch, moe, extras=None):
+    extras = moe if extras is None else extras
     dim, heads, kv, ff, nl = 256, 4, 2, 512, 2
     eps, base = 1e-5, 10000.0
     w = gguf.GGUFWriter(path, arch)
@@ -260,7 +262,7 @@ def model(path, arch, moe):
         L["wk"] = add(w, n("attn_k.weight"), t["k"], kv * 64, dim)
         L["wv"] = add(w, n("attn_v.weight"), t["v"], kv * 64, dim)
         L["wo"] = add(w, n("attn_output.weight"), t["o"], dim, heads * 64)
-        if moe:
+        if extras:
             for b, sz in (("bq", heads * 64), ("bk", kv * 64), ("bv", kv * 64)):
                 L[b] = (RNG.standard_normal(sz) * 0.02).astype(np.float32)
                 w.add_tensor(n(f"attn_{b[1]}.bias"), L[b])
@@ -354,6 +356,7 @@ def quants(path):
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     quants(os.path.join(OUT, "quants.gguf"))
-    for name, arch, moe in (("tiny-llama", "llama", False), ("tiny-moe", "qwen3moe", True)):
-        lg = model(os.path.join(OUT, name + ".gguf"), arch, moe)
+    # New models go last: the random stream decides every earlier file.
+    for name, arch, moe in (("tiny-llama", "llama", False), ("tiny-moe", "qwen3moe", True), ("tiny-qwen", "qwen3", False)):
+        lg = model(os.path.join(OUT, name + ".gguf"), arch, moe, extras=arch != "llama")
         print(name, "logits", lg.shape, "argmax", lg.argmax(1).tolist(), "std", float(lg.std()), file=sys.stderr)
