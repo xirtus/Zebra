@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `zebra serve --parallel 4`: four requests at the same time get, word for word,
-//! the replies they get one after another (on a Mac's GPU their tokens share passes).
+//! `zebra serve --parallel 4 --exact`: four requests at the same time get, word for
+//! word, the replies they get one after another (on a Mac's GPU their tokens share
+//! passes; without --exact steps of three or four may differ at near-ties).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -36,7 +37,7 @@ fn parallel_requests_answer_as_they_do_alone() {
     }
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let child = Command::new(env!("CARGO_BIN_EXE_zebra"))
-        .args(["serve", fix.to_str().unwrap(), "--port", &port.to_string(), "--parallel", "4", "-c", "64"])
+        .args(["serve", fix.to_str().unwrap(), "--port", &port.to_string(), "--parallel", "4", "--exact", "-c", "64"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

@@ -118,6 +118,8 @@ struct Pipes {
 /// (ROWS * SGS and SGS in the kernel source).
 const MV_ROWS: usize = 8;
 const MV_SGS: usize = 4;
+/// The same for the several-token kernels (ROWS_MULTI * SGS).
+const MV_ROWS_MULTI: usize = 8;
 
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
 const DCH: usize = 64;
@@ -125,6 +127,23 @@ const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 128;
 /// Tokens a tile of the short-pass kernels (`mpp_*_s`).
 const MPP_SMALL_TOKENS: usize = 16;
+
+/// Top-1 minus top-2 logit under which a shared step's faster products are not
+/// trusted (the same bound as drafting's check passes in the session).
+const NEAR_TIE: f32 = 0.05;
+
+fn top2_margin(l: &[f32]) -> f32 {
+    let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &v in l {
+        if v > a {
+            b = a;
+            a = v;
+        } else if v > b {
+            b = v;
+        }
+    }
+    a - b
+}
 
 impl Pipes {
     /// The tiled prompt kernel for `kind` and the rows and tokens one of its thread
@@ -511,6 +530,8 @@ pub struct MetalSeq {
     triple: bool,
     /// This pass is an exact-drafting check pass.
     exact_now: bool,
+    /// Shared-step tokens this sequence (as the stepping one) redid alone.
+    rechecks: usize,
     /// While a pass for several sequences is encoded: each token's sequence.
     members: Vec<Member>,
     /// This sequence is generating in a shared step (see `Steps`).
@@ -783,6 +804,7 @@ impl MetalSeq {
             split: std::env::var("ZEBRA_METAL_SPLIT").as_deref() != Ok("0"),
             triple: std::env::var("ZEBRA_METAL_TRIPLE").as_deref() != Ok("0"),
             exact_now: false,
+            rechecks: 0,
             members: Vec::new(),
             stepping: false,
             chain: false,
@@ -801,7 +823,9 @@ impl MetalSeq {
 
     /// Whether `n` tokens through `w` take the tiled prompt kernels.
     fn tiled(&self, w: &Wt, n: usize) -> bool {
-        !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+        // Shared steps keep to the four-token kernels: on an M5 a four-sequence step took
+        // 24.9 ms on them against 32.6 ms on the matrix units' small tiles.
+        self.members.is_empty() && !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
@@ -867,7 +891,7 @@ impl MetalSeq {
         if tiled {
             e.dispatch((w.rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
         } else {
-            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
+            e.dispatch((n.div_ceil(nt), w.rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
         }
     }
 
@@ -1053,7 +1077,11 @@ impl MetalSeq {
             self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
         }
         self.set = 0;
-        self.exact_now = true;
+        // Steps of one or two sequences, and every step with exact arithmetic on, use
+        // the kernels whose results equal a sequence's solo run; three or four take the
+        // faster products (matrix units in halves), like drafting's check passes.
+        let exact = k <= 2 || self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
+        self.exact_now = exact;
         objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, false);
@@ -1063,10 +1091,23 @@ impl MetalSeq {
         });
         self.exact_now = false;
         self.members.clear();
+        let mut redo = Vec::new();
         for (t, r) in reqs.iter().enumerate() {
             // SAFETY: `out` is the requester's logits, alive while it waits.
             let dst = unsafe { std::slice::from_raw_parts_mut(r.out, vocab) };
             dst.copy_from_slice(&self.logits.f32s()[t * vocab..(t + 1) * vocab]);
+            // Near-tie guard: where the two best tokens are this close, the faster
+            // products might pick the other one; that sequence's token is redone alone
+            // with the exact arithmetic (its key and value are rewritten too).
+            if !exact && top2_margin(dst) < NEAR_TIE {
+                redo.push(t);
+            }
+        }
+        for t in redo {
+            let r = &reqs[t];
+            let one = [StepReq { seq: r.seq, pos: r.pos, x: r.x, out: r.out, done: r.done.clone() }];
+            self.step_all(&one);
+            self.rechecks += 1;
         }
     }
 
@@ -1226,7 +1267,7 @@ impl MetalSeq {
             match &m.pipes.attend_tile {
                 // Exact drafting's check pass: each token exactly as a one-token pass at
                 // its position would do it.
-                _ if self.exact_now && n > 1 => {
+                _ if (self.exact_now && n > 1) || !self.members.is_empty() => {
                     for t in 0..n {
                         let mut p = pos + t;
                         let mut a1 = AttArgs { pos0: p as u32, ntok: 1, ..att };
@@ -1277,7 +1318,7 @@ impl MetalSeq {
             e.class(5);
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             e.class(6);
-            if self.tiled(&l.down, n) && m.pipes.mpp.is_none() {
+            if (self.tiled(&l.down, n) && m.pipes.mpp.is_none()) || (n >= 3 && !self.exact_now && !self.tiled(&l.down, n)) {
                 // The tiled kernels would redo silu for every tile of rows: do it once.
                 let len = (n * m.ff) as u32;
                 e.pipeline(&m.pipes.silu_mul);
@@ -1458,7 +1499,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             if tiled {
                 e.dispatch((rows.div_ceil(tile_rows.0), n.div_ceil(tile_rows.1), 1), (32, tile_rows.2, 1));
             } else {
-                e.dispatch((n.div_ceil(nt), rows.div_ceil(MV_ROWS), 1), (32, MV_SGS, 1));
+                e.dispatch((n.div_ceil(nt), rows.div_ceil(if nt == 1 { MV_ROWS } else { MV_ROWS_MULTI }), 1), (32, MV_SGS, 1));
             }
             e.finish();
             Ok(y.f32s()[..n * rows].to_vec())

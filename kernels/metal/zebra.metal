@@ -15,6 +15,7 @@
 using namespace metal;
 
 #define ROWS 2 // rows per SIMD group
+#define ROWS_MULTI 2 // rows per SIMD group in the several-token kernels
 #define SGS 4  // SIMD groups per thread group
 
 struct MatArgs {
@@ -42,9 +43,9 @@ inline void load8(const device float* x, const device float* x2, constant MatArg
     }
 }
 
-template <int NT>
+template <int NT, uint RW = ROWS>
 inline void store(device float* y, constant MatArgs& a, thread float* acc, uint row0, uint tok0, uint lid) {
-    for (uint r = 0; r < ROWS; r++) {
+    for (uint r = 0; r < RW; r++) {
         for (uint k = 0; k < NT; k++) {
             float v = simd_sum(acc[r * NT + k]);
             uint row = row0 + r, t = tok0 + k;
@@ -66,14 +67,17 @@ inline void store(device float* y, constant MatArgs& a, thread float* acc, uint 
 // Words a lane in the one- and two-token kernels of each block format (the two-token
 // ones must match the one-token ones to keep shared steps bit-exact).
 #define Q4QW 2
+// Words a lane in the several-token (4) kernels: drafting checks, shared steps.
+#define MULTI_QW 1
 #define Q6QW 2
 
-template <int NT, int QWV = (NT == 1 ? Q4QW : 1)>
+template <int NT, int QWV = (NT == 1 ? Q4QW : MULTI_QW)>
 inline void q4k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     #pragma clang fp contract(off)
+    constexpr uint RW = NT == 1 ? ROWS : ROWS_MULTI;
     constexpr uint QW = QWV;
     constexpr uint LANES = 32 / QW; // lanes a block
-    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    uint row0 = tg.y * (RW * SGS) + sg * RW;
     if (row0 >= a.rows) {
         return;
     }
@@ -84,8 +88,8 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
     uint j = (QW * l) / 8;
     uint c0 = j * 64 + (QW * l % 8) * 4;
     uint nb = a.cols / 256;
-    float acc[ROWS * NT];
-    for (uint i = 0; i < ROWS * NT; i++) {
+    float acc[RW * NT];
+    for (uint i = 0; i < RW * NT; i++) {
         acc[i] = 0.0f;
     }
     for (uint b = lid / LANES; b < nb; b += QW) {
@@ -103,7 +107,7 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
             sl[k] = lo.x + lo.y + lo.z + lo.w;
             sh[k] = hi.x + hi.y + hi.z + hi.w;
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < RW; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device uint* blk = w + row * a.row_words + b * 37;
             uint h = blk[0];
@@ -130,7 +134,7 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
             }
         }
     }
-    store<NT>(y, a, acc, row0, tok0, lid);
+    store<NT, RW>(y, a, acc, row0, tok0, lid);
 }
 
 // Q6_K rows repacked as 53 words per 256 columns:
@@ -142,15 +146,16 @@ inline void q4k_impl(const device uint* w, const device float* x, const device f
 // Several tokens: one low word (8 columns) a lane, one block at a time.
 template <int NT>
 inline void q6k_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    constexpr uint RW = NT == 1 ? ROWS : ROWS_MULTI;
+    uint row0 = tg.y * (RW * SGS) + sg * RW;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
     uint c0 = lid * 8;
     uint nb = a.cols / 256;
-    float acc[ROWS * NT];
-    for (uint i = 0; i < ROWS * NT; i++) {
+    float acc[RW * NT];
+    for (uint i = 0; i < RW * NT; i++) {
         acc[i] = 0.0f;
     }
     for (uint b = 0; b < nb; b++) {
@@ -162,7 +167,7 @@ inline void q6k_impl(const device uint* w, const device float* x, const device f
             load8(x, x2, a, t, b * 256 + c0, b * 256 + c0 + 4, xl[k], xh[k]);
             sx[k] = xl[k].x + xl[k].y + xl[k].z + xl[k].w + xh[k].x + xh[k].y + xh[k].z + xh[k].w;
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < RW; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device uint* blk = w + row * a.row_words + b * 53;
             float d = as_type<float>(blk[0]);
@@ -183,24 +188,25 @@ inline void q6k_impl(const device uint* w, const device float* x, const device f
             }
         }
     }
-    store<NT>(y, a, acc, row0, tok0, lid);
+    store<NT, RW>(y, a, acc, row0, tok0, lid);
 }
 
 // One token: QW = 4 low words a lane (8 columns each), a quarter SIMD group a block.
 template <int NT>
 inline void q6k_wide(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     #pragma clang fp contract(off)
+    constexpr uint RW = NT == 1 ? ROWS : ROWS_MULTI;
     constexpr uint QW = Q6QW;
     constexpr uint LANES = 32 / QW; // lanes a block
-    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    uint row0 = tg.y * (RW * SGS) + sg * RW;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
     uint m0 = (lid % LANES) * QW; // first low word (and 8-column group) of this lane
     uint nb = a.cols / 256;
-    float acc[ROWS * NT];
-    for (uint i = 0; i < ROWS * NT; i++) {
+    float acc[RW * NT];
+    for (uint i = 0; i < RW * NT; i++) {
         acc[i] = 0.0f;
     }
     for (uint b = lid / LANES; b < nb; b += QW) {
@@ -218,7 +224,7 @@ inline void q6k_wide(const device uint* w, const device float* x, const device f
                 sx[k][v] = t4.x + t4.y + t4.z + t4.w;
             }
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < RW; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device uint* blk = w + row * a.row_words + b * 53;
             float d = as_type<float>(blk[0]);
@@ -242,19 +248,20 @@ inline void q6k_wide(const device uint* w, const device float* x, const device f
             }
         }
     }
-    store<NT>(y, a, acc, row0, tok0, lid);
+    store<NT, RW>(y, a, acc, row0, tok0, lid);
 }
 
 // Plain float and half rows, `cols` values each (any width).
 template <typename W, int NT>
 inline void dense_impl(const device W* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
-    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    constexpr uint RW = NT == 1 ? ROWS : ROWS_MULTI;
+    uint row0 = tg.y * (RW * SGS) + sg * RW;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
-    float acc[ROWS * NT];
-    for (uint i = 0; i < ROWS * NT; i++) {
+    float acc[RW * NT];
+    for (uint i = 0; i < RW * NT; i++) {
         acc[i] = 0.0f;
     }
     for (uint c = lid * 4; c < a.cols; c += 128) {
@@ -272,7 +279,7 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
             }
             xv[k] *= live;
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < RW; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device W* wr = w + row * a.cols;
             float4 wv = float4(float(wr[ci.x]), float(wr[ci.y]), float(wr[ci.z]), float(wr[ci.w]));
@@ -281,7 +288,7 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
             }
         }
     }
-    store<NT>(y, a, acc, row0, tok0, lid);
+    store<NT, RW>(y, a, acc, row0, tok0, lid);
 }
 
 // MLX 4-bit rows as they come (A4_64): 9 words per 64 columns, word 0 the scale and
@@ -290,21 +297,22 @@ inline void dense_impl(const device W* w, const device float* x, const device fl
 // token reads 4 (two lanes a block, 16 blocks a SIMD group at once), several 1.
 #define A4QW 2
 
-template <int NT, int QWV = (NT == 1 ? A4QW : 1)>
+template <int NT, int QWV = (NT == 1 ? A4QW : MULTI_QW)>
 inline void a4_impl(const device uint* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
     #pragma clang fp contract(off)
+    constexpr uint RW = NT == 1 ? ROWS : ROWS_MULTI;
     constexpr uint QW = QWV;
     constexpr uint LB = 8 / QW;  // lanes a block
     constexpr uint BI = 32 / LB; // blocks a SIMD group takes at once
-    uint row0 = tg.y * (ROWS * SGS) + sg * ROWS;
+    uint row0 = tg.y * (RW * SGS) + sg * RW;
     if (row0 >= a.rows) {
         return;
     }
     uint tok0 = tg.x * NT;
     uint l = lid % LB;
     uint nblk = a.cols / 64;
-    float acc[ROWS * NT];
-    for (uint i = 0; i < ROWS * NT; i++) {
+    float acc[RW * NT];
+    for (uint i = 0; i < RW * NT; i++) {
         acc[i] = 0.0f;
     }
     for (uint g = lid / LB; g < nblk; g += BI) {
@@ -320,7 +328,7 @@ inline void a4_impl(const device uint* w, const device float* x, const device fl
             }
             sx[k] = s4.x + s4.y + s4.z + s4.w;
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < RW; r++) {
             uint row = min(row0 + r, a.rows - 1);
             const device uint* blk = w + row * a.row_words + g * 9;
             uint h = blk[0];
@@ -341,7 +349,7 @@ inline void a4_impl(const device uint* w, const device float* x, const device fl
             }
         }
     }
-    store<NT>(y, a, acc, row0, tok0, lid);
+    store<NT, RW>(y, a, acc, row0, tok0, lid);
 }
 
 #define MAT_KERNEL(NAME, WT, CALL)                                                                                   \

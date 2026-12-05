@@ -27,7 +27,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--draft-exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--draft-exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -49,8 +49,8 @@ struct Opts {
     keep: usize,
     /// Use the GPU when this machine and model can (`--cpu` or ZEBRA_GPU=0 turn it off).
     gpu: bool,
-    /// Drafting whose check passes use the one-token arithmetic on the GPU, so the
-    /// text always equals plain decoding's (slower than the default).
+    /// Exact arithmetic for draft checks and shared steps on the GPU (--exact, or
+    /// --draft-exact): drafted and side-by-side replies always equal plain solo ones.
     draft_exact: bool,
     /// zebra serve: requests that may run at the same time (one session each).
     parallel: usize,
@@ -97,7 +97,7 @@ fn opts(args: &[String]) -> Opts {
                 i += 1;
                 continue;
             }
-            "--draft-exact" => {
+            "--draft-exact" | "--exact" => {
                 o.draft_exact = true;
                 i += 1;
                 continue;
