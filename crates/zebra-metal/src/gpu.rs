@@ -711,7 +711,9 @@ impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
     unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>) {
-        let asked = std::env::var("ZEBRA_METAL_GEMM").is_ok_and(|v| v.starts_with('s')) || std::env::var("ZEBRA_METAL_ATT").as_deref() == Ok("nax");
+        // The source compiles to nothing before Metal 4, so a compile error is a real
+        // fault: always say so.
+        let asked = true;
         let src = nsstring(crate::PREFILL_KERNELS);
         let mut err: Id = std::ptr::null_mut();
         let lib = Obj(msg!(Id; dev, sel("newLibraryWithSource:options:error:"), Id: src.0, Id: std::ptr::null_mut(), *mut Id: &mut err));

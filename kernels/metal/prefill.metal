@@ -17,8 +17,10 @@
 // Weights are unpacked exactly as zebra.metal does (float scale * q + bias, rounded to
 // a half), and the products are summed in floats.
 #include <metal_stdlib>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
+// Older systems compile this to nothing (no matrix units), and the engine keeps zebra.metal.
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 struct MatArgs {
     uint cols;
@@ -53,9 +55,9 @@ inline void ps_mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread co
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, TB, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
-    auto ca = op.get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.get_right_input_cooperative_tensor<half, half, float>();
-    auto cc = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>,
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>,
                                                     metal::remove_addrspace_t<decltype(cb)>, float>();
     PS_UNROLL
     for (short i = 0; i < 8; i++) {
@@ -459,3 +461,5 @@ kernel void attend_nax_128(const device float* q [[buffer(0)]], const device hal
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     pa_impl<128>(q, kc, vc, out, a, tg, sg, lane);
 }
+
+#endif
