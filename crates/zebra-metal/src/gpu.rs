@@ -173,6 +173,12 @@ struct Pipes {
     moe: [Obj; 5],
     moe_route: Obj,
     moe_sum: Obj,
+    /// Prompt passes grouped by expert (see `experts_grouped`): the sort, the gather
+    /// of inputs, the 4-entry products per kind, the sum.
+    moe_plan: Obj,
+    moe_gather: Obj,
+    moe_grp: [Obj; 5],
+    moe_sum_grp: Obj,
     silu_mul: Obj,
     to_half: Obj,
     /// A LoRA adapter's side path after a product: `y += scale * B (A x)`.
@@ -207,6 +213,25 @@ const MV_ROWS: usize = 8;
 const MV_SGS: usize = 4;
 /// The same for the several-token kernels (ROWS_MULTI * SGS).
 const MV_ROWS_MULTI: usize = 8;
+
+/// Grouped prompt passes of mixture-of-experts layers (`experts_grouped`): entries a
+/// tile (MOE_TILE in the kernels), most experts the sort takes (MOE_PLAN_MAX), and
+/// the fewest tokens a pass that is grouped (shorter ones stay token by token).
+const MOE_TILE: usize = 4;
+const MOE_PLAN_MAX: usize = 512;
+const MOE_GROUP_MIN: usize = 4;
+
+/// Room for the sorted (token, slot) entries of `n` tokens: each expert's run is
+/// padded to whole tiles. `shape`: (experts, experts a token, _).
+fn moe_cap(n: usize, shape: (usize, usize, usize)) -> usize {
+    (n * shape.1 + shape.0 * (MOE_TILE - 1)).next_multiple_of(MOE_TILE)
+}
+
+/// ZEBRA_MOE_PER_TOKEN=1 (or `zebra::cpu::set_moe_per_token`) keeps prompt passes of
+/// mixture-of-experts layers token by token: the old path, for A/B runs.
+fn moe_per_token() -> bool {
+    zebra::cpu::moe_per_token() || std::env::var("ZEBRA_MOE_PER_TOKEN").as_deref() == Ok("1")
+}
 
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
 const DCH: usize = 64;
@@ -310,6 +335,8 @@ pub struct MetalModel {
     adapters: std::sync::Mutex<Vec<(std::sync::Weak<Adapter>, Arc<GpuAdapter>)>>,
     /// Experts, experts a token and an expert's feed-forward width (zeros: none).
     moe_shape: (usize, usize, usize),
+    /// Attention logits are `attn_scale * q.k` (see `Config::attn_scale`).
+    attn_scale: f32,
 }
 
 #[repr(C)]
@@ -531,7 +558,7 @@ impl MetalModel {
                     n[at..at + d].copy_from_slice(&m.out_norm);
                 }
                 Ok(Arc::new(MetalModel {
-                    tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
+                    tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && c.embed_scale == 1.0 && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
                     parallel: std::sync::atomic::AtomicUsize::new(1),
                     steps: Steps::default(),
                     adapters: std::sync::Mutex::new(Vec::new()),
@@ -556,6 +583,7 @@ impl MetalModel {
                     ff: c.ff,
                     vocab: c.vocab,
                     eps: c.eps,
+                    attn_scale: c.attn_scale,
                     rot: c.rope_dim,
                     neox: c.rope == RopeKind::Neox,
                     name,
@@ -731,6 +759,10 @@ impl Pipes {
             moe: [pipe("moe_q4k")?, pipe("moe_q6k")?, pipe("moe_a4")?, pipe("moe_f32")?, pipe("moe_f16")?],
             moe_route: pipe("moe_route")?,
             moe_sum: pipe("moe_sum")?,
+            moe_plan: pipe("moe_plan")?,
+            moe_gather: pipe("moe_gather")?,
+            moe_grp: [pipe("moe_grp_q4k")?, pipe("moe_grp_q6k")?, pipe("moe_grp_a4")?, pipe("moe_grp_f32")?, pipe("moe_grp_f16")?],
+            moe_sum_grp: pipe("moe_sum_grp")?,
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             lora: pipe("lora")?,
@@ -794,13 +826,20 @@ pub struct MetalSeq {
     hb: Buf,
     hb2: Buf,
     /// Mixture of experts: router logits, the choice (expert, weight) per token and
-    /// slot, and the experts' gate, up and down outputs ([slot][token][width]).
+    /// slot, and the experts' gate, up and down outputs ([slot][token][width], or
+    /// [sorted entry][width] when grouped by expert).
     rl: Buf,
     sel: Buf,
     wt: Buf,
     mh: Buf,
     mh2: Buf,
     mo: Buf,
+    /// Grouped by expert: the sorted entries, each entry's sorted position, each
+    /// tile's expert and the inputs in sorted order (see `experts_grouped`).
+    perm: Buf,
+    spos: Buf,
+    tile_e: Buf,
+    xs: Buf,
     /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
     xh: Buf,
     scores: Buf,
@@ -1107,9 +1146,13 @@ impl MetalSeq {
             rl: f(batch * m.moe_shape.0)?,
             sel: f(batch * m.moe_shape.1)?,
             wt: f(batch * m.moe_shape.1)?,
-            mh: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
-            mh2: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
-            mo: f(batch * m.moe_shape.1 * d)?,
+            mh: f(moe_cap(batch, m.moe_shape) * m.moe_shape.2)?,
+            mh2: f(moe_cap(batch, m.moe_shape) * m.moe_shape.2)?,
+            mo: f(moe_cap(batch, m.moe_shape) * d)?,
+            perm: f(moe_cap(batch, m.moe_shape))?,
+            spos: f(batch * m.moe_shape.1)?,
+            tile_e: f(moe_cap(batch, m.moe_shape) / MOE_TILE)?,
+            xs: f(moe_cap(batch, m.moe_shape) * d)?,
             xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
@@ -1370,6 +1413,10 @@ impl MetalSeq {
         e.buf(2, &self.wt, 0);
         e.args(3, &[mo.experts as u32, mo.used as u32, mo.norm as u32, 0]);
         e.dispatch((n, 1, 1), (32, 1, 1));
+        if self.group_experts(mo, n) {
+            self.experts_grouped(e, l, mo, n);
+            return;
+        }
         self.routed(e, &l.gate, &self.xb, None, &self.mh, n, mo.used);
         self.routed(e, &l.up, &self.xb, None, &self.mh2, n, mo.used);
         e.class(6);
@@ -1380,6 +1427,62 @@ impl MetalSeq {
         e.buf(2, &self.wt, 0);
         e.args(3, &[m.dim as u32, mo.used as u32, n as u32, 0]);
         e.dispatch((m.dim.div_ceil(256), n, 1), (256, 1, 1));
+    }
+
+    /// Grouped by expert (prompt passes): long enough, not exact drafting (whose
+    /// check passes must equal one-token passes bit for bit), not a shared step, and
+    /// not turned off (ZEBRA_MOE_PER_TOKEN=1).
+    fn group_experts(&self, mo: &MoeW, n: usize) -> bool {
+        n >= MOE_GROUP_MIN && !self.exact_now && self.members.is_empty() && mo.experts <= MOE_PLAN_MAX && !moe_per_token()
+    }
+
+    /// The routed products of a prompt pass grouped by expert, so each expert's
+    /// weights are read once per tile of 4 (token, slot) entries that picked it, not
+    /// once per entry: sort the entries by expert (each expert's run padded to whole
+    /// tiles), gather their inputs in that order, run gate, up and down a tile at a
+    /// time on the tile's expert, and add each token's outputs back in pick order.
+    fn experts_grouped(&self, e: &Enc<'_>, l: &LayerW, mo: &MoeW, n: usize) {
+        let m = &self.m;
+        let (d, k) = (m.dim, mo.used);
+        let cap = moe_cap(n, (mo.experts, k, 0));
+        e.pipeline(&m.pipes.moe_plan);
+        e.buf(0, &self.sel, 0);
+        e.buf(1, &self.perm, 0);
+        e.buf(2, &self.spos, 0);
+        e.buf(3, &self.tile_e, 0);
+        e.args(4, &[(n * k) as u32, mo.experts as u32, cap as u32, 0]);
+        e.dispatch((1, 1, 1), (256, 1, 1));
+        e.pipeline(&m.pipes.moe_gather);
+        e.buf(0, &self.xb, 0);
+        e.buf(1, &self.xs, 0);
+        e.buf(2, &self.perm, 0);
+        e.args(3, &[d as u32, k as u32, 0, 0]);
+        e.dispatch((d.div_ceil(256), cap, 1), (256, 1, 1));
+        self.grouped(e, &l.gate, &self.xs, None, &self.mh, cap);
+        self.grouped(e, &l.up, &self.xs, None, &self.mh2, cap);
+        e.class(6);
+        self.grouped(e, &l.down, &self.mh, Some(&self.mh2), &self.mo, cap);
+        e.pipeline(&m.pipes.moe_sum_grp);
+        e.buf(0, &self.x, 0);
+        e.buf(1, &self.mo, 0);
+        e.buf(2, &self.wt, 0);
+        e.buf(3, &self.spos, 0);
+        e.args(4, &[d as u32, k as u32, n as u32, 0]);
+        e.dispatch((d.div_ceil(256), n, 1), (256, 1, 1));
+    }
+
+    /// `y = w_e x` for the `cap` sorted rows of `x` (silu(x) * up with `up`), each
+    /// tile of 4 rows through its own expert `e`.
+    fn grouped(&self, e: &Enc<'_>, w: &Wt, x: &Buf, up: Option<&Buf>, y: &Buf, cap: usize) {
+        e.pipeline(&self.m.pipes.moe_grp[kind_index(w.kind)]);
+        e.buf(0, &w.buf, 0);
+        e.buf(1, x, 0);
+        e.buf(2, up.unwrap_or(x), 0);
+        e.buf(3, y, 0);
+        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: cap as u32, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: up.is_some() as u32, pad: [0; 2] });
+        e.buf(5, &self.tile_e, 0);
+        e.args(6, &[0u32, expert_stride(w), 0, 0]);
+        e.dispatch((cap / MOE_TILE, w.rows.div_ceil(MV_ROWS_MULTI), 1), (32, MV_SGS, 1));
     }
 
     /// Each token's `k` routed experts of `w` in one dispatch. With `up` the input is
@@ -1468,7 +1571,7 @@ impl MetalSeq {
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
@@ -1848,7 +1951,7 @@ impl MetalSeq {
             e.buf(2, &self.vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
-            let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: 1.0 / ops::libm_sqrt(hd as f32), ntok: n as u32 };
+            let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: m.attn_scale, ntok: n as u32 };
             e.args(5, &att);
             match &m.pipes.attend_tile {
                 // Exact drafting's check pass: each token exactly as a one-token pass at

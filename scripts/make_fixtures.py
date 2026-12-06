@@ -12,6 +12,8 @@ Outputs (crates/zebra/tests/fixtures/):
   tiny-llama.gguf  2-layer llama (normal RoPE, GQA, mixed quant types), SPM vocab
   tiny-moe.gguf    2-layer qwen3moe (NeoX RoPE, q/k norms, biases, 4 experts top-2)
   tiny-qwen.gguf   2-layer qwen3 (NeoX RoPE, q/k norms, biases, dense feed-forward)
+  tiny-granite.gguf 2-layer granitemoe (normal RoPE, 4 experts top-2, Granite's attention,
+                   embedding, residual and logit scales)
   *.logits         f32 LE [len(TOKENS), vocab] reference logits
   *.logprobs       f32 LE [len(TOKENS), vocab] log-softmax of the f64 logits
   *.embed          f32 LE [2, dim] unit-length embeddings of TOKENS: mean-pooled, last token
@@ -200,7 +202,9 @@ def forward(m, tokens, full=False):
     vc = [[] for _ in m["layers"]]
     out, hidden = [], []
     for pos, tok in enumerate(tokens):
-        x = m["embed"][tok].astype(np.float64)
+        # Granite's multipliers (1 for every other architecture).
+        x = m["embed"][tok].astype(np.float64) * c.get("embed_scale", 1.0)
+        res = c.get("residual_scale", 1.0)
         for li, L in enumerate(m["layers"]):
             h = rms(x, L["attn_norm"], c["eps"])
             q, k, v = L["wq"] @ h, L["wk"] @ h, L["wv"] @ h
@@ -219,9 +223,9 @@ def forward(m, tokens, full=False):
             g = c["heads"] // c["kv"]
             for hh in range(c["heads"]):
                 kv = hh // g
-                sc = softmax(K[:, kv * hd:(kv + 1) * hd] @ q[hh * hd:(hh + 1) * hd] / np.sqrt(hd))
+                sc = softmax(K[:, kv * hd:(kv + 1) * hd] @ q[hh * hd:(hh + 1) * hd] * c.get("attn_scale", 1 / np.sqrt(hd)))
                 att[hh * hd:(hh + 1) * hd] = sc @ V[:, kv * hd:(kv + 1) * hd]
-            x = x + L["wo"] @ att
+            x = x + res * (L["wo"] @ att)
             h = rms(x, L["ffn_norm"], c["eps"])
             if "router" in L:
                 p = softmax(L["router"] @ h)
@@ -230,11 +234,11 @@ def forward(m, tokens, full=False):
                 acc = np.zeros_like(x)
                 for e, wt in zip(top, wts):
                     acc += wt * (L["down"][e] @ (silu(L["gate"][e] @ h) * (L["up"][e] @ h)))
-                x = x + acc
+                x = x + res * acc
             else:
-                x = x + L["down"] @ (silu(L["gate"] @ h) * (L["up"] @ h))
+                x = x + res * (L["down"] @ (silu(L["gate"] @ h) * (L["up"] @ h)))
         hidden.append(rms(x, m["out_norm"], c["eps"]))
-        out.append(m["output"] @ hidden[-1])
+        out.append(m["output"] @ hidden[-1] / c.get("logit_scale", 1.0))
     if full:
         return np.stack(out), np.stack(hidden)
     return np.stack(out).astype(np.float32)
@@ -258,7 +262,12 @@ def model(path, arch, moe, extras=None):
         w.add_expert_used_count(2)
         w.add_expert_feed_forward_length(256)
     nv = vocab(w)
-    m = {"cfg": dict(dim=dim, heads=heads, kv=kv, eps=eps, base=base, neox=arch != "llama", used=2), "layers": []}
+    m = {"cfg": dict(dim=dim, heads=heads, kv=kv, eps=eps, base=base, neox=arch not in ("llama", "granitemoe"), used=2), "layers": []}
+    if arch == "granitemoe":
+        scales = dict(attn_scale=0.09, embed_scale=3.0, residual_scale=0.5, logit_scale=2.5)
+        m["cfg"].update(scales)
+        for key, v in (("attention.scale", "attn_scale"), ("embedding_scale", "embed_scale"), ("residual_scale", "residual_scale"), ("logit_scale", "logit_scale")):
+            w.add_float32(f"{arch}.{key}", scales[v])
     m["embed"] = add(w, "token_embd.weight", T.Q8_0, nv, dim)
     m["out_norm"] = norm(w, "output_norm.weight", dim)
     m["output"] = add(w, "output.weight", T.Q6_K, nv, dim)
@@ -373,6 +382,6 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     quants(os.path.join(OUT, "quants.gguf"))
     # New models go last: the random stream decides every earlier file.
-    for name, arch, moe in (("tiny-llama", "llama", False), ("tiny-moe", "qwen3moe", True), ("tiny-qwen", "qwen3", False)):
-        lg = model(os.path.join(OUT, name + ".gguf"), arch, moe, extras=arch != "llama")
+    for name, arch, moe in (("tiny-llama", "llama", False), ("tiny-moe", "qwen3moe", True), ("tiny-qwen", "qwen3", False), ("tiny-granite", "granitemoe", True)):
+        lg = model(os.path.join(OUT, name + ".gguf"), arch, moe, extras=arch not in ("llama", "granitemoe"))
         print(name, "logits", lg.shape, "argmax", lg.argmax(1).tolist(), "std", float(lg.std()), file=sys.stderr)
