@@ -305,6 +305,12 @@ and Zebra can serve those files directly.
   model stays in memory once, and each request can use different ones. They run
   on the CPU and on a Mac's GPU, in every kind of pass (prompt reading, drafting,
   `--parallel` slots with different crafts each); `zebra run` takes `--craft` too.
+  A running server takes more: `POST /v1/crafts {"id": "ID", "dir": "FOLDER"}`
+  loads a craft folder that lies inside a `--crafts DIR` the server was started
+  with (a request never makes it read anywhere else), and the next request can
+  name it. `DELETE /v1/crafts/ID` drops one, `GET /v1/crafts` lists them. This is
+  how a craft that Soma trained a minute ago (`soma learn`) reaches an open chat
+  without a restart, and how a rollback takes it away.
 
   With an adapter trained by mlx-lm (rank 8 on all seven matrices of 16 layers of
   Llama 3.2 3B, MLX 4-bit), greedy replies of 200 tokens to three prompts equal
