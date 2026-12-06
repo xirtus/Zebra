@@ -21,7 +21,8 @@ note() { echo "$*" | tee -a "$OUT/RESULTS.md"; }
 
 note "# Z1 round 1 ($(date -u +%FT%TZ))"
 git fetch -q origin "$BR" || { note "FAILED: git fetch"; exit 1; }
-if [ -d "$WT" ]; then git -C "$WT" checkout -q --detach FETCH_HEAD || exit 1; else git worktree add -q --detach "$WT" FETCH_HEAD || exit 1; fi
+SHA=$(git rev-parse FETCH_HEAD)
+if [ -d "$WT" ]; then git -C "$WT" checkout -q --detach "$SHA" || exit 1; else git worktree add -q --detach "$WT" "$SHA" || exit 1; fi
 cd "$WT"
 note "commit: $(git rev-parse --short HEAD)"
 note "machine: $(sysctl -n machdep.cpu.brand_string), $(sw_vers -productVersion), $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
