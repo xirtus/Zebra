@@ -214,6 +214,11 @@ fn moe_grouped_matches(name: &str) {
     for (pool_name, pool) in [("serial", &Serial as &dyn zebra::ops::Pool), ("threads", &zebra::host::Threads::new(3))] {
         for (exact, tol) in [(true, 1e-4f32), (false, 0.05)] {
             zebra::cpu::set_exact(exact);
+            // With Q8 activations the SME prefill (f32 outer products, taken for 8+
+            // tokens) is another arithmetic than the one-token Q8 dot products, which
+            // on these random weights moves logits by tenths (as for dense prefill):
+            // compare the grouped path on the Q8 tiles, whose sums are the same.
+            zebra::cpu::no_sme(!exact);
             let run = |per_token: bool| {
                 zebra::cpu::set_moe_per_token(per_token);
                 let mut st = State::new(&m, 192);
@@ -234,6 +239,7 @@ fn moe_grouped_matches(name: &str) {
             assert!(da < tol && dn < tol, "{name} {pool_name} exact={exact}: grouped MoE prefill differs by {da} / {dn}");
         }
     }
+    zebra::cpu::no_sme(false);
     zebra::cpu::set_exact(false);
 }
 
