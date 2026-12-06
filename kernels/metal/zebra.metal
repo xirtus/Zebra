@@ -545,6 +545,130 @@ DENSE_KERNEL(mat_f32_4, float, 4)
 DENSE_KERNEL(mat_f16_1, half, 1)
 DENSE_KERNEL(mat_f16_4, half, 4)
 
+// Mixture of experts in a prompt pass, grouped by expert: each expert's weights are
+// read once per 4 of the (token, slot) entries that picked it instead of once per
+// entry. `moe_plan` sorts the entries by expert (each expert's run padded to whole
+// tiles of 4), `moe_gather` copies their inputs into that order, `moe_grp_*` runs
+// the 4-token kernels a tile at a time on the tile's expert, and `moe_sum_grp` adds
+// each token's outputs back in its pick order.
+#define MOE_TILE 4
+#define MOE_PLAN_MAX 512 // experts `moe_plan` can sort (more: the per-token path)
+#define MOE_NONE 0xffffffffu
+
+struct PlanArgs {
+    uint entries; // tokens * k
+    uint experts;
+    uint cap;     // room in `perm` (a multiple of MOE_TILE)
+    uint pad0;
+};
+
+// One thread group of 256. perm[p]: the entry (token * k + slot) at sorted position
+// p, MOE_NONE for padding; pos[entry]: its sorted position; tile_e[i]: tile i's
+// expert, MOE_NONE for an empty tile.
+kernel void moe_plan(const device uint* sel [[buffer(0)]], device uint* perm [[buffer(1)]],
+                     device uint* pos [[buffer(2)]], device uint* tile_e [[buffer(3)]],
+                     constant PlanArgs& a [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
+                     uint nt [[threads_per_threadgroup]]) {
+    threadgroup uint start[MOE_PLAN_MAX + 1];
+    threadgroup uint count[MOE_PLAN_MAX];
+    for (uint e = tid; e < a.experts; e += nt) {
+        uint c = 0;
+        for (uint i = 0; i < a.entries; i++) {
+            c += sel[i] == e ? 1u : 0u;
+        }
+        count[e] = c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint at = 0;
+        for (uint e = 0; e < a.experts; e++) {
+            start[e] = at;
+            at += (count[e] + MOE_TILE - 1) / MOE_TILE * MOE_TILE;
+        }
+        start[a.experts] = at;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < a.experts; e += nt) {
+        uint p = start[e];
+        for (uint i = 0; i < a.entries; i++) {
+            if (sel[i] == e) {
+                perm[p] = i;
+                pos[i] = p;
+                p++;
+            }
+        }
+        for (; p < start[e + 1]; p++) {
+            perm[p] = MOE_NONE;
+        }
+        for (uint t = start[e] / MOE_TILE; t < start[e + 1] / MOE_TILE; t++) {
+            tile_e[t] = e;
+        }
+    }
+    for (uint p = start[a.experts] + tid; p < a.cap; p += nt) {
+        perm[p] = MOE_NONE;
+        if (p % MOE_TILE == 0) {
+            tile_e[p / MOE_TILE] = MOE_NONE;
+        }
+    }
+}
+
+// xs[p] = the input row of sorted entry p (zeros for padding): grid (dim, cap).
+kernel void moe_gather(const device float* x [[buffer(0)]], device float* xs [[buffer(1)]],
+                       const device uint* perm [[buffer(2)]], constant uint4& a [[buffer(3)]],
+                       uint3 gid [[thread_position_in_grid]]) {
+    uint d = a.x, k = a.y;
+    uint i = gid.x, p = gid.y;
+    if (i >= d) {
+        return;
+    }
+    uint e = perm[p];
+    xs[p * d + i] = e == MOE_NONE ? 0.0f : x[(e / k) * d + i];
+}
+
+inline void dense_f32_4(const device float* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    dense_impl<float, 4>(w, x, x2, y, a, tg, sg, lid);
+}
+inline void dense_f16_4(const device half* w, const device float* x, const device float* x2, device float* y, constant MatArgs& a, uint3 tg, uint sg, uint lid) {
+    dense_impl<half, 4>(w, x, x2, y, a, tg, sg, lid);
+}
+
+// Thread group (tile, rows): the 4 sorted entries of tile tg.x through their expert.
+#define MOE_GRP_KERNEL(NAME, WT, CALL)                                                                               \
+    kernel void NAME(const device WT* w [[buffer(0)]], const device float* x [[buffer(1)]],                          \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], const device uint* tile_e [[buffer(5)]],                     \
+                     constant MoeArgs& m [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {           \
+        uint e = tile_e[tg.x];                                                                                       \
+        if (e == MOE_NONE) {                                                                                         \
+            return;                                                                                                  \
+        }                                                                                                            \
+        CALL(w + e * m.stride, x, x2, y, a, tg, sg, lid);                                                            \
+    }
+
+MOE_GRP_KERNEL(moe_grp_q4k, uint, q4k_impl<MOE_TILE>)
+MOE_GRP_KERNEL(moe_grp_q6k, uint, q6k_impl<MOE_TILE>)
+MOE_GRP_KERNEL(moe_grp_a4, uint, a4_impl<MOE_TILE>)
+MOE_GRP_KERNEL(moe_grp_f32, float, dense_f32_4)
+MOE_GRP_KERNEL(moe_grp_f16, half, dense_f16_4)
+
+// x += the routed experts' outputs (rows at their sorted positions), weighted, added
+// in the order they were picked.
+kernel void moe_sum_grp(device float* x [[buffer(0)]], const device float* out [[buffer(1)]],
+                        const device float* wt [[buffer(2)]], const device uint* pos [[buffer(3)]],
+                        constant uint4& a [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+    uint d = a.x, k = a.y;
+    uint i = gid.x, t = gid.y;
+    if (i >= d) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint s = 0; s < k; s++) {
+        acc += wt[t * k + s] * out[pos[t * k + s] * d + i];
+    }
+    x[t * d + i] += acc;
+}
+
 // x = silu(x) * g, element by element: the feed-forward's middle, computed once
 // before a tiled down projection instead of once per tile of rows.
 kernel void silu_mul(device float* x [[buffer(0)]], const device float* g [[buffer(1)]],

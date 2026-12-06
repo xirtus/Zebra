@@ -40,6 +40,19 @@ jobs:
         run: cargo test --release --locked
       - name: Bench (informational)
         run: cargo run --release --locked -p zebra-cli -- bench
+      # Prompt passes of mixture-of-experts layers grouped by expert against the old
+      # token-by-token path. Gate: at least 2x on a Granite-1B-A400M-shaped model
+      # (32 experts, 8 a token, Q4_K/Q6_K, 4 layers). The tiny fixture fits in cache,
+      # so there the two paths read weights equally fast: informational only.
+      - name: MoE prompt bench (grouped vs per token)
+        run: |
+          python scripts/make_bench_model.py "$RUNNER_TEMP/moe.gguf" --dim 1024 --heads 16 --kv 8 --experts 32 --used 8 --ff 512 --layers 4 --vocab 8000
+          cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5 --cpu
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3 --cpu --min-speedup 2
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5
+            cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3
+          fi
 
   arm-qemu:
     # AArch64 under QEMU with SME (512-bit streaming vectors) and SDOT: the SME

@@ -630,3 +630,55 @@ fn shared_steps_with_different_adapters_equal_solo_steps() {
         }
     }
 }
+
+/// Prompt passes of mixture-of-experts layers grouped by expert (each expert's
+/// weights read once per tile of 4 entries that picked it) give the CPU's logits,
+/// like the token-by-token path (ZEBRA_MOE_PER_TOKEN=1) does; Granite's scales too.
+#[test]
+fn grouped_experts_match_the_cpu() {
+    for name in ["tiny-moe.gguf", "tiny-granite.gguf"] {
+        let Some(bytes) = fixture(name) else { return };
+        zebra::cpu::set_exact(true);
+        let g = Gguf::parse(&bytes).unwrap();
+        let m = Model::load(&g).unwrap();
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => v,
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let pool = zebra::host::Threads::new(2);
+        let v = m.cfg.vocab;
+        let long: Vec<u32> = (0..60u32).map(|i| (i * 37 + 11) % v as u32).collect();
+        let mut cpu = State::new(&m, 64);
+        let mut rows = Vec::new();
+        for &t in &long {
+            rows.extend_from_slice(m.forward(&pool, &mut cpu, t));
+        }
+        let tol = 5e-3 * rows.iter().fold(0f32, |a, b| a.max(b.abs())).max(1.0);
+        // Token by token on the GPU (also covers Granite's scales outside prompts).
+        let mut a = State::with_accel(&m, 64, Box::new(gm.seq(64).unwrap()));
+        for (i, &t) in long.iter().take(8).enumerate() {
+            let d = diff(m.forward(&pool, &mut a, t), &rows[i * v..(i + 1) * v]);
+            assert!(d < tol, "{name} token {i}: GPU differs from CPU by {d} (tolerance {tol})");
+        }
+        for per_token in [false, true] {
+            zebra::cpu::set_moe_per_token(per_token);
+            // Every token's logits (passes of 8 positions), then the last one alone
+            // after a longer pass.
+            let mut b = State::with_accel(&m, 64, Box::new(gm.seq(64).unwrap()));
+            let all = m.verify(&pool, &mut b, &long[..40]);
+            let d = diff(&all, &rows[..40 * v]);
+            assert!(d < tol, "{name} per_token={per_token} check pass: differs by {d} (tolerance {tol})");
+            let mut c = State::with_accel(&m, 64, Box::new(gm.seq_sized(64, 8).unwrap()));
+            let got = m.prefill(&pool, &mut c, &long).to_vec();
+            let d = diff(&got, &rows[59 * v..]);
+            assert!(d < tol, "{name} per_token={per_token} long prompt: differs by {d} (tolerance {tol})");
+            let next = m.forward(&pool, &mut c, 5).to_vec();
+            let mut cpu2 = State::new(&m, 64);
+            m.prefill(&pool, &mut cpu2, &long);
+            let d = diff(&next, m.forward(&pool, &mut cpu2, 5));
+            assert!(d < tol, "{name} per_token={per_token} decode after prompt: differs by {d} (tolerance {tol})");
+        }
+        zebra::cpu::set_moe_per_token(false);
+    }
+}

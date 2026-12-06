@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -350,6 +350,94 @@ fn run(path: &str, o: Opts) {
     }
 }
 
+/// Prompt speed of a mixture-of-experts model with its routed experts grouped by
+/// expert (each expert's weights read once per pass for all the tokens that picked
+/// it) against the old token-by-token path, at each prompt length. With
+/// `--min-speedup X` it fails unless grouped is at least X times as fast at every
+/// length (the CI gate on the tiny MoE fixture).
+fn moe_bench(path: &str, args: &[String]) {
+    let (mut tokens, mut threads, mut reps, mut use_gpu, mut min) = (vec![512usize, 4096], default_threads(), 3usize, true, 0f64);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut v = || it.next().cloned().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--tokens" => tokens = v().split(',').map(|n| n.trim().parse().unwrap_or_else(|_| usage())).collect(),
+            "-t" => threads = v().parse().unwrap_or_else(|_| usage()),
+            "--reps" => reps = v().parse::<usize>().unwrap_or_else(|_| usage()).max(1),
+            "--min-speedup" => min = v().parse().unwrap_or_else(|_| usage()),
+            "--cpu" => use_gpu = false,
+            _ => usage(),
+        }
+    }
+    let bytes = load(path);
+    let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
+    let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
+    if m.cfg.experts == 0 {
+        eprintln!("zebra: {path} has no mixture-of-experts layers");
+        std::process::exit(1)
+    }
+    let pool = Threads::new(threads);
+    let gpu = gpu(&m, use_gpu && std::env::var("ZEBRA_GPU").as_deref() != Ok("0"), &bytes);
+    if gpu.is_none() {
+        pack(&mut m, &pool, true, &bytes);
+    }
+    let vocab = m.cfg.vocab as u32;
+    let device = if gpu.is_some() { "gpu" } else { "cpu" };
+    println!("moe-bench {} · {} experts, {} a token · {device} · {} threads", m.cfg.arch, m.cfg.experts, m.cfg.experts_used, pool.threads());
+    println!("{:>7} {:>16} {:>16} {:>8} {:>12}", "tokens", "per-token tok/s", "grouped tok/s", "speedup", "max |dlogit|");
+    let mut worst = f64::INFINITY;
+    for &n in &tokens {
+        let mut r = 0x2545_f491u32;
+        let prompt: Vec<u32> = (0..n)
+            .map(|_| {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                r % vocab
+            })
+            .collect();
+        let mut rate = [0f64; 2];
+        let mut logits: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for (i, per_token) in [true, false].into_iter().enumerate() {
+            zebra::cpu::set_moe_per_token(per_token);
+            let mut best = f64::INFINITY;
+            // One untimed pass first: page-in, GPU pipelines, allocator.
+            for rep in 0..=reps {
+                let mut st = moe_bench_state(&m, n + 1, &gpu);
+                let t = Instant::now();
+                let l = m.prefill(&pool, &mut st, &prompt).to_vec();
+                let dt = t.elapsed().as_secs_f64();
+                if rep > 0 {
+                    best = best.min(dt);
+                }
+                logits[i] = l;
+            }
+            rate[i] = n as f64 / best;
+        }
+        zebra::cpu::set_moe_per_token(false);
+        let dl = logits[0].iter().zip(&logits[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let speedup = rate[1] / rate[0];
+        worst = worst.min(speedup);
+        println!("{n:>7} {:>16.1} {:>16.1} {:>7.2}x {dl:>12.2e}", rate[0], rate[1], speedup);
+    }
+    if min > 0.0 && worst < min {
+        eprintln!("zebra: grouped experts are only {worst:.2}x as fast as token by token (want at least {min}x)");
+        std::process::exit(1)
+    }
+}
+
+#[allow(unused_variables)]
+fn moe_bench_state(m: &Model<'_>, ctx: usize, gpu: &Gpu) -> zebra::model::State {
+    #[cfg(target_os = "macos")]
+    if let Some(g) = gpu {
+        return zebra::model::State::with_accel(m, ctx, Box::new(g.seq(ctx).unwrap_or_else(|e| {
+            eprintln!("zebra: GPU sequence: {e}");
+            std::process::exit(1)
+        })));
+    }
+    zebra::model::State::new(m, ctx)
+}
+
 fn bench(o: Opts) {
     let cols = 4096usize;
     let rows = std::env::var("ZEBRA_BENCH_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize);
@@ -605,6 +693,7 @@ pub fn main() {
         Some("info") if args.len() == 2 => info(&args[1]),
         Some("run") if args.len() >= 2 => run(&args[1], opts(&args[2..])),
         Some("bench") => bench(opts(&args[1..])),
+        Some("moe-bench") if args.len() >= 2 => moe_bench(&args[1], &args[2..]),
         Some("pull") if args.len() == 3 => match pull::pull(&args[1], &args[2]) {
             Ok(n) => println!("[zebra.pulled] {} bytes={n}", args[2]),
             Err(e) => { eprintln!("zebra: pull: {e}"); std::process::exit(1) }
