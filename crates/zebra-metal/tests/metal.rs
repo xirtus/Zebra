@@ -641,7 +641,7 @@ fn shared_steps_with_different_adapters_equal_solo_steps() {
 /// per-token GPU passes are also compared with each other on every token.
 #[test]
 fn grouped_experts_match_the_cpu() {
-    for name in ["tiny-moe.gguf", "tiny-granite.gguf"] {
+    for name in ["tiny-moe.gguf", "tiny-granite.gguf", "tiny-moe-k.gguf"] {
         let Some(bytes) = fixture(name) else { return };
         zebra::cpu::set_exact(true);
         let g = Gguf::parse(&bytes).unwrap();

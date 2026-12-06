@@ -179,6 +179,10 @@ struct Pipes {
     moe_gather: Obj,
     moe_grp: [Obj; 5],
     moe_sum_grp: Obj,
+    /// The same products on the tiled prompt kernels, a tile's entries through its
+    /// expert: 32-entry `gemm` tiles, or 16-entry Metal 4 matrix-unit tiles.
+    moe_gemm: [Obj; 3],
+    moe_mpp: Option<[Obj; 3]>,
     silu_mul: Obj,
     to_half: Obj,
     /// A LoRA adapter's side path after a product: `y += scale * B (A x)`.
@@ -220,11 +224,23 @@ const MV_ROWS_MULTI: usize = 8;
 const MOE_TILE: usize = 4;
 const MOE_PLAN_MAX: usize = 512;
 const MOE_GROUP_MIN: usize = 4;
+/// Entries a tile of the tiled expert kernels: `moe_gemm_*` (GM in the kernels) and
+/// the Metal 4 `moe_mpp_*`.
+const MOE_GEMM_TILE: usize = 32;
+const MOE_MPP_TILE: usize = 16;
+/// Fewest entries an expert gets on average (tokens * k / experts) for the tiled
+/// kernels; fewer would mostly multiply padding.
+const MOE_TILED_MIN: usize = 8;
 
-/// Room for the sorted (token, slot) entries of `n` tokens: each expert's run is
-/// padded to whole tiles. `shape`: (experts, experts a token, _).
+/// Room for the sorted (token, slot) entries of `n` tokens with tiles of `tile`:
+/// each expert's run is padded to whole tiles. `shape`: (experts, experts a token, _).
+fn moe_cap_tile(n: usize, shape: (usize, usize, usize), tile: usize) -> usize {
+    (n * shape.1 + shape.0 * (tile - 1)).next_multiple_of(tile)
+}
+
+/// Room for any tile size (buffers).
 fn moe_cap(n: usize, shape: (usize, usize, usize)) -> usize {
-    (n * shape.1 + shape.0 * (MOE_TILE - 1)).next_multiple_of(MOE_TILE)
+    moe_cap_tile(n, shape, MOE_GEMM_TILE)
 }
 
 /// ZEBRA_MOE_PER_TOKEN=1 (or `zebra::cpu::set_moe_per_token`) keeps prompt passes of
@@ -763,6 +779,11 @@ impl Pipes {
             moe_gather: pipe("moe_gather")?,
             moe_grp: [pipe("moe_grp_q4k")?, pipe("moe_grp_q6k")?, pipe("moe_grp_a4")?, pipe("moe_grp_f32")?, pipe("moe_grp_f16")?],
             moe_sum_grp: pipe("moe_sum_grp")?,
+            moe_gemm: [pipe("moe_gemm_q4k")?, pipe("moe_gemm_q6k")?, pipe("moe_gemm_a4")?],
+            moe_mpp: match (std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0"), pipe("moe_mpp_q4k"), pipe("moe_mpp_q6k"), pipe("moe_mpp_a4")) {
+                (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
+                _ => None,
+            },
             silu_mul: pipe("silu_mul")?,
             to_half: pipe("to_half")?,
             lora: pipe("lora")?,
@@ -840,6 +861,8 @@ pub struct MetalSeq {
     spos: Buf,
     tile_e: Buf,
     xs: Buf,
+    /// `xs` (or the down projection's input) as halves for the Metal 4 tiles.
+    xsh: Buf,
     /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
     xh: Buf,
     scores: Buf,
@@ -1153,6 +1176,7 @@ impl MetalSeq {
             spos: f(batch * m.moe_shape.1)?,
             tile_e: f(moe_cap(batch, m.moe_shape) / MOE_TILE)?,
             xs: f(moe_cap(batch, m.moe_shape) * d)?,
+            xsh: Buf::new(dev, moe_cap(batch, m.moe_shape) * d.max(m.moe_shape.2) * 2)?,
             xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
@@ -1444,13 +1468,21 @@ impl MetalSeq {
     fn experts_grouped(&self, e: &Enc<'_>, l: &LayerW, mo: &MoeW, n: usize) {
         let m = &self.m;
         let (d, k) = (m.dim, mo.used);
-        let cap = moe_cap(n, (mo.experts, k, 0));
+        let tiled = [&l.gate, &l.up, &l.down].iter().all(|w| matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4))
+            && n * k >= mo.experts * MOE_TILED_MIN
+            && std::env::var("ZEBRA_MOE_TILED").as_deref() != Ok("0");
+        let tile = match (tiled, m.pipes.moe_mpp.is_some()) {
+            (false, _) => MOE_TILE,
+            (true, true) => MOE_MPP_TILE,
+            (true, false) => MOE_GEMM_TILE,
+        };
+        let cap = moe_cap_tile(n, (mo.experts, k, 0), tile);
         e.pipeline(&m.pipes.moe_plan);
         e.buf(0, &self.sel, 0);
         e.buf(1, &self.perm, 0);
         e.buf(2, &self.spos, 0);
         e.buf(3, &self.tile_e, 0);
-        e.args(4, &[(n * k) as u32, mo.experts as u32, cap as u32, 0]);
+        e.args(4, &[(n * k) as u32, mo.experts as u32, cap as u32, tile as u32]);
         e.dispatch((1, 1, 1), (256, 1, 1));
         e.pipeline(&m.pipes.moe_gather);
         e.buf(0, &self.xb, 0);
@@ -1458,10 +1490,17 @@ impl MetalSeq {
         e.buf(2, &self.perm, 0);
         e.args(3, &[d as u32, k as u32, 0, 0]);
         e.dispatch((d.div_ceil(256), cap, 1), (256, 1, 1));
-        self.grouped(e, &l.gate, &self.xs, None, &self.mh, cap);
-        self.grouped(e, &l.up, &self.xs, None, &self.mh2, cap);
+        if tile == MOE_MPP_TILE {
+            to_half(e, &m.pipes, &self.xs, 0, None, &self.xsh, cap * d);
+        }
+        self.grouped(e, &l.gate, &self.xs, None, &self.mh, cap, tile);
+        self.grouped(e, &l.up, &self.xs, None, &self.mh2, cap, tile);
         e.class(6);
-        self.grouped(e, &l.down, &self.mh, Some(&self.mh2), &self.mo, cap);
+        if tile == MOE_MPP_TILE {
+            // silu(gate) * up, as halves.
+            to_half(e, &m.pipes, &self.mh2, 0, Some(&self.mh), &self.xsh, cap * l.down.cols);
+        }
+        self.grouped(e, &l.down, &self.mh, Some(&self.mh2), &self.mo, cap, tile);
         e.pipeline(&m.pipes.moe_sum_grp);
         e.buf(0, &self.x, 0);
         e.buf(1, &self.mo, 0);
@@ -1472,17 +1511,33 @@ impl MetalSeq {
     }
 
     /// `y = w_e x` for the `cap` sorted rows of `x` (silu(x) * up with `up`), each
-    /// tile of 4 rows through its own expert `e`.
-    fn grouped(&self, e: &Enc<'_>, w: &Wt, x: &Buf, up: Option<&Buf>, y: &Buf, cap: usize) {
-        e.pipeline(&self.m.pipes.moe_grp[kind_index(w.kind)]);
+    /// tile of `tile` rows through its own expert `e`: the 4-token kernels (tile 4),
+    /// the tiled `gemm` ones (32) or the Metal 4 ones (16, input already in `xsh`).
+    #[allow(clippy::too_many_arguments)]
+    fn grouped(&self, e: &Enc<'_>, w: &Wt, x: &Buf, up: Option<&Buf>, y: &Buf, cap: usize, tile: usize) {
+        let pipes = &self.m.pipes;
+        let mpp = tile == MOE_MPP_TILE;
+        match tile {
+            MOE_TILE => e.pipeline(&pipes.moe_grp[kind_index(w.kind)]),
+            MOE_MPP_TILE => e.pipeline(&pipes.moe_mpp.as_ref().expect("Metal 4 expert kernels")[kind_index(w.kind)]),
+            _ => e.pipeline(&pipes.moe_gemm[kind_index(w.kind)]),
+        }
         e.buf(0, &w.buf, 0);
-        e.buf(1, x, 0);
-        e.buf(2, up.unwrap_or(x), 0);
+        if mpp {
+            e.buf(1, &self.xsh, 0);
+        } else {
+            e.buf(1, x, 0);
+            e.buf(2, up.unwrap_or(x), 0);
+        }
         e.buf(3, y, 0);
-        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: cap as u32, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: up.is_some() as u32, pad: [0; 2] });
+        e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: cap as u32, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: (up.is_some() && !mpp) as u32, pad: [0; 2] });
         e.buf(5, &self.tile_e, 0);
         e.args(6, &[0u32, expert_stride(w), 0, 0]);
-        e.dispatch((cap / MOE_TILE, w.rows.div_ceil(MV_ROWS_MULTI), 1), (32, MV_SGS, 1));
+        match tile {
+            MOE_TILE => e.dispatch((cap / MOE_TILE, w.rows.div_ceil(MV_ROWS_MULTI), 1), (32, MV_SGS, 1)),
+            MOE_MPP_TILE => e.dispatch((w.rows.div_ceil(MPP_ROWS), cap / MOE_MPP_TILE, 1), (32, 4, 1)),
+            _ => e.dispatch((w.rows.div_ceil(32), cap / MOE_GEMM_TILE, 1), (32, 4, 1)),
+        }
     }
 
     /// Each token's `k` routed experts of `w` in one dispatch. With `up` the input is
@@ -1571,7 +1626,7 @@ impl MetalSeq {
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
