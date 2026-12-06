@@ -155,13 +155,16 @@ fn egm_safetensors_with_a_wrong_graph_is_refused() {
         (r#"\"count\":24"#, r#"\"count\":25"#),                    // more factor types than tensors
         (r#"\"weight\":\"V\""#, r#"\"weight\":\"W\""#),          // a port reading another port's tensor
         (r#"\"energy\":\"pc_affine\""#, r#"\"energy\":\"other\""#), // an energy this runtime does not implement
-        (r#"\"schema\":\"soma.egm/0.3-draft\""#, r#"\"schema\":\"soma.egm/9.9\""#),
+        (r#"\"schema\":\"soma.egm/0.3\""#, r#"\"schema\":\"soma.egm/9.9\""#),
         (r#""shape":[24,64,64]"#, r#""shape":[24,64,63]"#),
     ] {
         assert!(head.contains(from), "fixture no longer contains {from}");
         let bad = rebuild(head.replacen(from, to, 1));
         assert!(StructOrgan::from_bytes(&bad).is_err(), "{to} was accepted");
     }
+    // files written before the graph had a contract schema still load
+    let old = rebuild(head.replacen(r#"\"schema\":\"soma.egm/0.3\""#, r#"\"schema\":\"soma.egm/0.3-draft\""#, 1));
+    assert!(StructOrgan::from_bytes(&old).is_ok());
     assert!(StructOrgan::from_bytes(b"not a model").is_err());
     assert!(StructOrgan::from_bytes(&e[..e.len() - 9]).is_err());
 }

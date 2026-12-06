@@ -31,7 +31,7 @@
 //!   metadata carries the graph (node types, factor types and their ports, settling,
 //!   verifier id, vocabulary). The tensors are the full-precision masters, so the
 //!   file Zebra runs is the file soma's `egm/` trains, with no export step
-//!   (soma `egm/egm/format.py`, proposal `soma.egm/0.3-draft`).
+//!   (soma `egm/egm/format.py`, contract draft `soma.egm/0.3`).
 //! - GGUF (`general.architecture = "egm"`, `StructOrgan::from_gguf`), written by
 //!   `scripts/egm/export_struct_organ.py`: the format of contract v0.2 organ crafts.
 //!
@@ -238,7 +238,7 @@ impl StructOrgan {
         }
     }
 
-    /// An `.egm.safetensors` file (`soma.egm/0.3-draft`). The graph in the metadata
+    /// An `.egm.safetensors` file (`soma.egm/0.3`, a draft version of the Soma contract). The graph in the metadata
     /// must describe the struct-layout chain this runtime implements, and every
     /// tensor must have the shape its factor type's ports say: a file whose graph
     /// and tensors disagree is refused, not guessed at.
@@ -248,8 +248,10 @@ impl StructOrgan {
         let graph = file.meta("egm").ok_or_else(|| key("__metadata__.egm"))?;
         let graph = Json::parse(graph).map_err(|_| key("__metadata__.egm (not JSON)"))?;
         let text = |j: &Json, k: &str| -> Result<String> { Ok(j.get(k).and_then(|v| v.str()).ok_or_else(|| key(k))?.to_string()) };
-        if text(&graph, "schema")? != "soma.egm/0.3-draft" {
-            return Err(key("schema = soma.egm/0.3-draft"));
+        // "soma.egm/0.3" is the contract's draft version (soma CONTRACT.md, "v0.3 draft");
+        // files written before the graph had a contract schema say "0.3-draft".
+        if !["soma.egm/0.3", "soma.egm/0.3-draft"].contains(&text(&graph, "schema")?.as_str()) {
+            return Err(key("schema = soma.egm/0.3"));
         }
         if text(&graph, "task")? != "struct_layout" || text(&graph, "topology")? != "chain" {
             return Err(key("task = struct_layout, topology = chain"));
