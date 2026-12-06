@@ -558,13 +558,13 @@ DENSE_KERNEL(mat_f16_4, half, 4)
 struct PlanArgs {
     uint entries; // tokens * k
     uint experts;
-    uint cap;     // room in `perm` (a multiple of MOE_TILE)
-    uint pad0;
+    uint cap;     // room in `perm` (a multiple of `tile`)
+    uint tile;    // entries a tile: MOE_TILE, or GM / 16 for the tiled kernels
 };
 
 // One thread group of 256. perm[p]: the entry (token * k + slot) at sorted position
 // p, MOE_NONE for padding; pos[entry]: its sorted position; tile_e[i]: tile i's
-// expert, MOE_NONE for an empty tile.
+// expert, MOE_NONE for an empty tile. Each expert's run is padded to whole tiles.
 kernel void moe_plan(const device uint* sel [[buffer(0)]], device uint* perm [[buffer(1)]],
                      device uint* pos [[buffer(2)]], device uint* tile_e [[buffer(3)]],
                      constant PlanArgs& a [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
@@ -583,7 +583,7 @@ kernel void moe_plan(const device uint* sel [[buffer(0)]], device uint* perm [[b
         uint at = 0;
         for (uint e = 0; e < a.experts; e++) {
             start[e] = at;
-            at += (count[e] + MOE_TILE - 1) / MOE_TILE * MOE_TILE;
+            at += (count[e] + a.tile - 1) / a.tile * a.tile;
         }
         start[a.experts] = at;
     }
@@ -600,14 +600,14 @@ kernel void moe_plan(const device uint* sel [[buffer(0)]], device uint* perm [[b
         for (; p < start[e + 1]; p++) {
             perm[p] = MOE_NONE;
         }
-        for (uint t = start[e] / MOE_TILE; t < start[e + 1] / MOE_TILE; t++) {
+        for (uint t = start[e] / a.tile; t < start[e + 1] / a.tile; t++) {
             tile_e[t] = e;
         }
     }
     for (uint p = start[a.experts] + tid; p < a.cap; p += nt) {
         perm[p] = MOE_NONE;
-        if (p % MOE_TILE == 0) {
-            tile_e[p / MOE_TILE] = MOE_NONE;
+        if (p % a.tile == 0) {
+            tile_e[p / a.tile] = MOE_NONE;
         }
     }
 }
@@ -1500,11 +1500,8 @@ inline void gemm_load_a4(const device uint* w, constant MatArgs& a, uint row0, u
     }
 }
 
-#define GEMM_KERNEL(NAME, LOAD, WORDS)                                                                               \
-    kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
-                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
-                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
-                     uint tix [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {         \
+// The tile's body; `w` is the matrix (an expert's, in `moe_gemm_*`).
+#define GEMM_BODY(LOAD)                                                                                              \
         threadgroup float A[GM * GK];                                                                                \
         threadgroup float B[GK * GN];                                                                                \
         uint row0 = tg.x * GN;                                                                                       \
@@ -1566,12 +1563,38 @@ inline void gemm_load_a4(const device uint* w, constant MatArgs& a, uint row0, u
                     y[o] = a.acc != 0 ? y[o] + v : v;                                                                \
                 }                                                                                                    \
             }                                                                                                        \
+        }
+
+#define GEMM_KERNEL(NAME, LOAD, WORDS)                                                                               \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device float* x [[buffer(1)]],                        \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {         \
+        GEMM_BODY(LOAD)                                                                                              \
+    }
+
+// Mixture of experts, grouped by expert with GM-entry tiles (`moe_plan` with tile
+// GM): thread group (rows, tile) runs the tile's entries through its expert's rows.
+#define MOE_GEMM_KERNEL(NAME, LOAD)                                                                                  \
+    kernel void NAME(const device uint* w0 [[buffer(0)]], const device float* x [[buffer(1)]],                       \
+                     const device float* x2 [[buffer(2)]], device float* y [[buffer(3)]],                            \
+                     constant MatArgs& a [[buffer(4)]], const device uint* tile_e [[buffer(5)]],                     \
+                     constant MoeArgs& m [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {         \
+        uint e = tile_e[tg.y];                                                                                       \
+        if (e == MOE_NONE) {                                                                                         \
+            return;                                                                                                  \
         }                                                                                                            \
+        const device uint* w = w0 + e * m.stride;                                                                    \
+        GEMM_BODY(LOAD)                                                                                              \
     }
 
 GEMM_KERNEL(gemm_q4k, gemm_load_q4k, 37)
 GEMM_KERNEL(gemm_q6k, gemm_load_q6k, 53)
 GEMM_KERNEL(gemm_a4, gemm_load_a4, 36)
+MOE_GEMM_KERNEL(moe_gemm_q4k, gemm_load_q4k)
+MOE_GEMM_KERNEL(moe_gemm_q6k, gemm_load_q6k)
+MOE_GEMM_KERNEL(moe_gemm_a4, gemm_load_a4)
 
 // ---------------------------------------------------------------------------------
 // The same product on the matrix units of Metal 4 (the M5's neural accelerators),
@@ -1588,11 +1611,7 @@ GEMM_KERNEL(gemm_a4, gemm_load_a4, 36)
 #define MN 32 // rows per tile
 #define MK 64 // columns per step
 
-#define MPP_KERNEL(NAME, LOAD, MM)                                                                                     \
-    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
-                     device float* y [[buffer(3)]],                                                                  \
-                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
-                     uint tix [[thread_index_in_threadgroup]]) {                                                     \
+#define MPP_BODY(LOAD, MM)                                                                                           \
         threadgroup half B[MK * MN];                                                                                 \
         uint row0 = tg.x * MN;                                                                                       \
         uint tok0 = tg.y * MM;                                                                                       \
@@ -1627,7 +1646,29 @@ GEMM_KERNEL(gemm_a4, gemm_load_a4, 36)
                     y[o] = a.acc != 0 ? y[o] + c[i] : c[i];                                                          \
                 }                                                                                                    \
             }                                                                                                        \
+        }
+
+#define MPP_KERNEL(NAME, LOAD, MM)                                                                                     \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
+                     device float* y [[buffer(3)]],                                                                  \
+                     constant MatArgs& a [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]]) {                                                     \
+        MPP_BODY(LOAD, MM)                                                                                           \
+    }
+
+// Mixture of experts grouped by expert, MM-entry tiles (see MOE_GEMM_KERNEL).
+#define MOE_MPP_KERNEL(NAME, LOAD, MM)                                                                                 \
+    kernel void NAME(const device uint* w0 [[buffer(0)]], const device half* x [[buffer(1)]],                        \
+                     device float* y [[buffer(3)]],                                                                  \
+                     constant MatArgs& a [[buffer(4)]], const device uint* tile_e [[buffer(5)]],                     \
+                     constant MoeArgs& m [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     uint tix [[thread_index_in_threadgroup]]) {                                                     \
+        uint e = tile_e[tg.y];                                                                                       \
+        if (e == MOE_NONE) {                                                                                         \
+            return;                                                                                                  \
         }                                                                                                            \
+        const device uint* w = w0 + e * m.stride;                                                                    \
+        MPP_BODY(LOAD, MM)                                                                                           \
     }
 
 MPP_KERNEL(mpp_q4k, gemm_load_q4k, MPP_TOKS)
@@ -1637,6 +1678,9 @@ MPP_KERNEL(mpp_q6k, gemm_load_q6k, MPP_TOKS)
 MPP_KERNEL(mpp_q6k_s, gemm_load_q6k, 16)
 MPP_KERNEL(mpp_a4, gemm_load_a4, MPP_TOKS)
 MPP_KERNEL(mpp_a4_s, gemm_load_a4, 16)
+MOE_MPP_KERNEL(moe_mpp_q4k, gemm_load_q4k, 16)
+MOE_MPP_KERNEL(moe_mpp_q6k, gemm_load_q6k, 16)
+MOE_MPP_KERNEL(moe_mpp_a4, gemm_load_a4, 16)
 
 // Long passes: the same product with the unpacking overlapped (eight SIMD groups).
 #define MPPW_WM 4 // SIMD groups along the tokens of a tile
