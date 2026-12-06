@@ -244,7 +244,8 @@ pub fn parse_reply(text: &str, tools: bool) -> Reply {
     let mut r = Reply::default();
     let mut t = text;
     if let Some(start) = t.find("<think>") {
-        if let Some(end) = t.find("</think>") {
+        // The close after the open (a stray `</think>` before it is text).
+        if let Some(end) = t[start..].find("</think>").map(|e| start + e) {
             r.reasoning = t[start + 7..end].trim().into();
             r.content.push_str(&t[..start]);
             t = &t[end + 8..];
@@ -329,5 +330,8 @@ mod tests {
         assert!(r.tool_calls.is_empty());
         let r = parse_reply("Sure, it's {\"x\":1}", true);
         assert_eq!(r.content, "Sure, it's {\"x\":1}");
+        // A stray close before the open does not break the reading.
+        let r = parse_reply("a</think>b<think>c</think>d", false);
+        assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("c", "a</think>bd"));
     }
 }

@@ -5,6 +5,7 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
+use crate::grammar::{Constraint, Live};
 use crate::logprob::{self, TokenLogprob};
 use crate::lora::{self, Mount};
 use crate::model::{Model, Saved, State};
@@ -37,11 +38,14 @@ pub struct Params {
     /// the ones before it). The prompt is then read from its first token, without
     /// the caches, since those hold no logits.
     pub echo: bool,
+    /// The reply must be JSON of a schema (all of it, or the parts after a trigger
+    /// such as `<tool_call>`): tokens that would break it are masked in the sampler.
+    pub constraint: Option<Constraint>,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8, logprobs: None, echo: false }
+        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8, logprobs: None, echo: false, constraint: None }
     }
 }
 
@@ -282,6 +286,7 @@ impl<'m, 'a> Session<'m, 'a> {
             self.to_offer = ids.clone();
         }
 
+        let mut live = p.constraint.as_ref().map(Live::new);
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
         sampler.top_k = p.top_k;
@@ -309,7 +314,8 @@ impl<'m, 'a> Session<'m, 'a> {
         let guard = self.state.accelerated() && p.temperature <= 0.0;
         // Greedy decoding: a GPU can choose each next token itself and start its pass
         // ahead. With drafting only while no guesses can be checked next (cool-down).
-        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0);
+        // A constrained reply picks every token on the host, after the mask.
+        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && live.is_none());
         self.state.chain_next(p.draft == 0);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
@@ -320,7 +326,8 @@ impl<'m, 'a> Session<'m, 'a> {
             let (next, lp) = match pending.take() {
                 Some(t) => t,
                 None => {
-                    let t = sampler.sample(&logits, &self.history);
+                    let left = (p.max_tokens - made - 1).min(ctx - self.state.pos - 1);
+                    let t = pick(&mut sampler, &logits, &self.history, live.as_mut(), left);
                     (t, want_lp.map(|k| logprob::of(&logits, t, k)))
                 }
             };
@@ -332,11 +339,19 @@ impl<'m, 'a> Session<'m, 'a> {
             self.lps.extend(lp);
             match out.push(&self.tok.piece(next), &p.stop, &mut on_text) {
                 Emit::Go => {}
-                Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                Emit::Stop(text) => {
+                    stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                    return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                }
                 Emit::Cancel => {
                     finish = Finish::Cancelled;
                     break;
                 }
+            }
+            // A finished constrained value ends the reply (no stop token to wait for).
+            if live.as_ref().is_some_and(|g| g.finished()) {
+                finish = Finish::Stop;
+                break;
             }
             // Room left for guessed tokens: context, and the tokens still allowed.
             let room = (ctx - self.state.pos - 1).min(p.max_tokens - made).min(want);
@@ -374,7 +389,8 @@ impl<'m, 'a> Session<'m, 'a> {
                     break;
                 }
                 // Exactly what plain decoding would pick after toks[..=i].
-                let x = sampler.sample(row, &self.history);
+                let left = p.max_tokens.saturating_sub(made + i + 1).min(ctx.saturating_sub(base + i + 2));
+                let x = pick(&mut sampler, row, &self.history, live.as_mut(), left);
                 if x != guess {
                     pending = Some((x, want_lp.map(|k| logprob::of(row, x, k))));
                     break;
@@ -417,12 +433,20 @@ impl<'m, 'a> Session<'m, 'a> {
                 made += 1;
                 match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
                     Emit::Go => {}
-                    Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                    Emit::Stop(text) => {
+                        stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                        return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                    }
                     Emit::Cancel => {
                         finish = Finish::Cancelled;
                         break 'gen;
                     }
                 }
+            }
+            // (A pick still pending was taken into the constraint, not yet into the text.)
+            if pending.is_none() && live.as_ref().is_some_and(|g| g.finished()) {
+                finish = Finish::Stop;
+                break;
             }
             if stop_hit {
                 finish = Finish::Stop;
@@ -430,6 +454,7 @@ impl<'m, 'a> Session<'m, 'a> {
             }
         }
         let text = out.finish(finish != Finish::Cancelled, &mut on_text);
+        stats.masks = live.as_ref().map_or(0, |g| g.masks);
         self.done(text, finish, prompt_tokens, same, made, stats)
     }
 
@@ -466,6 +491,20 @@ pub struct SpecStats {
     pub accepted: usize,
     /// Check-pass positions redone one token at a time (near-ties on a GPU).
     pub rechecks: usize,
+    /// Constrained replies: steps where the sampler's own pick broke the constraint
+    /// and the full mask was made.
+    pub masks: usize,
+}
+
+/// The next token: the sampler's own pick when the constraint allows it (the usual
+/// case, and cheap to check), else a pick among the tokens the constraint allows.
+/// `left`: tokens that may still come after this one.
+fn pick(sampler: &mut Sampler, logits: &[f32], history: &[u32], live: Option<&mut Live>, left: usize) -> u32 {
+    let t = sampler.sample(logits, history);
+    let Some(g) = live else { return t };
+    let t = if g.allows(t, left) { t } else { sampler.sample_masked(logits, history, g.mask(left)) };
+    g.accept(t);
+    t
 }
 
 /// Prompt lookup: finds the latest earlier place where the text ended the way it

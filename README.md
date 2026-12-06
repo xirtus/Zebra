@@ -40,7 +40,7 @@ flowchart LR
 | Engine | llama.cpp (C/C++) | Pure Rust, no crates at all in the core |
 | What you install | Server, engine libraries, GPU runtimes | One binary |
 | Runs inside an OS without libc | No | Yes: the core builds `no_std` for SexOS |
-| API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming, tools and logprobs, `/v1/completions`, `/v1/embeddings`, `/v1/models`) |
+| API | Ollama API and OpenAI API | OpenAI API (`/v1/chat/completions` with streaming, tools, JSON-schema output and logprobs, `/v1/completions`, `/v1/embeddings`, `/v1/models`) |
 | Models | GGUF | The same GGUF files, and MLX model folders through `zebra import` (Llama and Qwen 3; any width per layer, as Fnords writes them) |
 | Speculative decoding | Not by default | On by default: guessed tokens are checked in one pass (same reply on the CPU and with `--draft-exact`; see below for the Mac GPU) |
 | Apple M4/M5 matrix unit (SME2) on the CPU | No | Yes, for reading prompts |
@@ -277,6 +277,25 @@ and Zebra can serve those files directly.
   with a key/value cache of their own sized to the longest input so far; on a Mac
   whose weights are on the GPU that brings the file's copy of the weights back
   into memory while embeddings are in use.
+- **JSON and tool calls that always parse.** `"response_format": {"type":
+  "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}`
+  makes the reply JSON (of that schema). With `"tools"`, every tool call's
+  arguments are valid for that tool's `parameters`; `"tool_choice": "required"` or
+  a named function makes the reply one such call. It is a token mask in the
+  sampler (CPU and GPU logits alike): the token the sampler picks is checked
+  alone, and the full mask is made only when that pick would break the JSON. A
+  reply cut by `max_tokens` is still whole JSON when the limit leaves room for the
+  schema's smallest value. A thinking model (Qwen 3) thinks first, then writes the
+  value. Enforced: `type`, `properties` (in the schema's order; optional ones may
+  be left out), `required`, `additionalProperties`, `items`, `minItems`,
+  `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`, `oneOf`, `$ref`
+  (recursion too), `minimum >= 0`; `pattern`, `format` and other number bounds are
+  accepted but not enforced. `zebra run --schema SCHEMA.json` does the same.
+  Measured on a 4-core cloud CPU with Qwen3-0.6B Q8_0: 200 of 200 replies to the
+  test requests in `crates/zebra-cli/tests/data/toolcalls.json` valid (checked
+  with Python's jsonschema); generation 29.2 against 30.3 tok/s unconstrained
+  (28.3 against 28.8 with drafting), with 13 full masks in 535 tokens; a full mask
+  over its 151,936 tokens takes 0.06 to 1 ms.
 - `--craft ID=DIR` (repeatable) and `--crafts DIR` load LoRA adapters as mlx-lm
   trains them (`adapters.safetensors` and `adapter_config.json`, at the top of the
   folder or under `adapters/`, as in a Soma `.craft`). A request runs with the ones

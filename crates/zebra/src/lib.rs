@@ -30,6 +30,7 @@ pub mod chat;
 pub mod cpu;
 pub mod f16;
 pub mod gguf;
+pub mod grammar;
 pub mod json;
 pub mod logprob;
 pub mod lora;
