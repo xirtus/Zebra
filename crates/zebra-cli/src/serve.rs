@@ -46,6 +46,8 @@ pub struct Server {
     /// Longest a request may take, queueing included.
     pub timeout: Duration,
     pub served: AtomicUsize,
+    /// Whether ChatML models may think when a request does not say (`--no-think` sets false).
+    pub think: bool,
     pub model: &'static Model<'static>,
     pub tok: &'static Tokenizer<'static>,
     /// The CPU state embeddings are read with, made at the first request for one and
@@ -53,6 +55,8 @@ pub struct Server {
     pub embed: Mutex<Option<State>>,
     /// The adapters requests may mount, by id.
     pub crafts: Vec<std::sync::Arc<Adapter>>,
+    /// Crafts mounted for requests that send no `crafts` field (`--mount ID[=SCALE]`).
+    pub mount_default: Vec<Mount>,
     /// EGM organs (`--organ`), reached at /v1/organs.
     pub organs: Vec<crate::organs::Organ>,
 }
@@ -366,7 +370,7 @@ impl Server {
     /// is an error, never the bare model in its place.
     fn mounts(&self, b: &Json) -> Result<Vec<Mount>, String> {
         let list = match b.get("crafts") {
-            None | Some(Json::Null) => return Ok(Vec::new()),
+            None | Some(Json::Null) => return Ok(self.mount_default.clone()),
             Some(Json::Arr(a)) => a,
             Some(_) => return Err("crafts must be a list".into()),
         };
@@ -496,7 +500,19 @@ impl Server {
         let prompt = if is_chat {
             let Some(msgs) = b.get("messages").and_then(|m| m.arr()) else { return error(stream, 400, "messages is required") };
             let msgs: Vec<Message> = msgs.iter().map(Message::from_json).collect();
-            chat::render(self.family, &msgs, tools, true)
+            // Same switch as the Qwen3 template and vLLM/mlx-lm servers:
+            // chat_template_kwargs.enable_thinking (or a top-level enable_thinking).
+            let think = b
+                .get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+                .or_else(|| b.get("enable_thinking"))
+                .and_then(|v| v.bool())
+                .unwrap_or(self.think);
+            let mut p = chat::render(self.family, &msgs, tools, true);
+            if !think && self.family == Family::ChatMl {
+                p.push_str(chat::NO_THINK);
+            }
+            p
         } else {
             match b.get("prompt") {
                 Some(Json::Str(s)) => s.clone(),

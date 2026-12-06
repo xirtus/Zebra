@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--craft ID=DIR]... [--crafts DIR] [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -61,6 +61,11 @@ struct Opts {
     draft_exact: bool,
     /// zebra serve: requests that may run at the same time (one session each).
     parallel: usize,
+    /// zebra serve --no-think: Qwen3-style models answer without a thinking block unless
+    /// a request sets `chat_template_kwargs.enable_thinking` to true.
+    no_think: bool,
+    /// zebra serve --mount ID[=SCALE]: crafts mounted for requests that send no `crafts`.
+    mount: Vec<(String, f32)>,
     /// LoRA adapters to load, as (id, folder): `--craft ID=DIR`, and every folder
     /// in a `--crafts DIR` under its own name.
     crafts: Vec<(String, std::path::PathBuf)>,
@@ -87,7 +92,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new() };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new() };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -108,6 +113,11 @@ fn opts(args: &[String]) -> Opts {
                 Some((id, dir)) if !id.is_empty() && !dir.is_empty() => o.crafts.push((id.into(), dir.into())),
                 _ => usage(),
             },
+            "--mount" => o.mount.push(match v.split_once('=') {
+                Some((id, sc)) => (id.into(), sc.parse().unwrap_or_else(|_| usage())),
+                None if !v.is_empty() => (v.clone(), 1.0),
+                None => usage(),
+            }),
             "--crafts" => o.crafts.extend(craft_dirs(std::path::Path::new(&v))),
             "--cache" => o.cache = Some(v),
             "--organ" => match v.split_once('=') {
@@ -127,6 +137,11 @@ fn opts(args: &[String]) -> Opts {
             }
             "--draft-exact" | "--exact" => {
                 o.draft_exact = true;
+                i += 1;
+                continue;
+            }
+            "--no-think" => {
+                o.no_think = true;
                 i += 1;
                 continue;
             }
@@ -507,6 +522,20 @@ fn serve_cmd(path: &str, o: Opts) {
     // on the CPU they would only take turns, so there it stays one.
     let parallel = if gpu.is_some() { o.parallel } else { 1 };
     let crafts = load_crafts(m, &o.crafts);
+    let mount_default: Vec<zebra::lora::Mount> = o
+        .mount
+        .iter()
+        .map(|(id, scale)| match crafts.iter().find(|a| &a.id == id) {
+            Some(a) => zebra::lora::Mount { adapter: a.clone(), scale: *scale },
+            None => {
+                eprintln!("[zebra] --mount {id}: no --craft with that id");
+                std::process::exit(2)
+            }
+        })
+        .collect();
+    if !mount_default.is_empty() {
+        eprintln!("[zebra] mounted for every request that names no crafts: {}", o.mount.iter().map(|(i, s)| format!("{i} x{s}")).collect::<Vec<_>>().join(", "));
+    }
     #[cfg(target_os = "macos")]
     if let Some(g) = &gpu {
         g.set_parallel(parallel);
@@ -545,10 +574,12 @@ fn serve_cmd(path: &str, o: Opts) {
         ctx,
         timeout: std::time::Duration::from_secs(o.timeout),
         served: std::sync::atomic::AtomicUsize::new(0),
+        think: !o.no_think,
         model: m,
         tok,
         embed: std::sync::Mutex::new(None),
         crafts,
+        mount_default,
         organs,
     }));
     serve::serve(server, &o.host, o.port);
