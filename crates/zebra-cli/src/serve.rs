@@ -65,7 +65,10 @@ pub struct Server {
     /// that asks for a schema.
     pub vocab: OnceLock<Arc<Vocab>>,
     /// The adapters requests may mount, by id.
-    pub crafts: Vec<std::sync::Arc<Adapter>>,
+    /// A running server takes more (`POST /v1/crafts`) and drops them (`DELETE /v1/crafts/ID`).
+    pub crafts: std::sync::RwLock<Vec<std::sync::Arc<Adapter>>>,
+    /// The `--crafts` folders. A craft loaded while running must lie inside one.
+    pub craft_roots: Vec<std::path::PathBuf>,
     /// Crafts mounted for requests that send no `crafts` field (`--mount ID[=SCALE]`).
     pub mount_default: Vec<Mount>,
     /// EGM organs (`--organ`), reached at /v1/organs.
@@ -455,7 +458,7 @@ impl Server {
                 Json::Str(s) => (s.as_str(), 1.0),
                 _ => (c.get("id").and_then(|v| v.str()).ok_or("each craft is an id or {\"id\", \"scale\"}")?, c.get("scale").and_then(|v| v.num()).unwrap_or(1.0) as f32),
             };
-            let adapter = self.crafts.iter().find(|a| a.id == id).ok_or_else(|| format!("craft {id} is not loaded on this server"))?;
+            let adapter = self.craft_list().into_iter().find(|a| a.id == id).ok_or_else(|| format!("craft {id} is not loaded on this server"))?;
             if out.iter().any(|m| m.adapter.id == id) {
                 return Err(format!("craft {id} is listed twice"));
             }
@@ -465,6 +468,56 @@ impl Server {
             out.push(Mount { adapter: adapter.clone(), scale });
         }
         Ok(out)
+    }
+
+    fn craft_list(&self) -> Vec<std::sync::Arc<Adapter>> {
+        self.crafts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn craft_ids(&self) -> Json {
+        Json::Arr(self.craft_list().iter().map(|c| Json::s(&c.id)).collect())
+    }
+
+    /// `POST /v1/crafts {"id", "dir"}`: load a craft folder into the running server, so
+    /// the next request can name it. The folder must lie inside a `--crafts DIR` the
+    /// server was started with: a request never makes the server read anywhere else.
+    /// An id the server already holds is left as it is (`false`).
+    fn load_craft(&self, body: &[u8]) -> Result<bool, (u16, String)> {
+        let b = std::str::from_utf8(body).ok().and_then(|t| Json::parse(t).ok()).ok_or((400, "the body must be JSON".to_string()))?;
+        let id = b.get("id").and_then(|v| v.str()).filter(|s| !s.is_empty()).ok_or((400, "id is required".to_string()))?;
+        let dir = b.get("dir").and_then(|v| v.str()).ok_or((400, "dir is required".to_string()))?;
+        if self.craft_roots.is_empty() {
+            return Err((400, "this server was started without --crafts DIR, so it loads no crafts while running".into()));
+        }
+        let real = std::path::Path::new(dir).canonicalize().map_err(|e| (400, format!("{dir}: {e}")))?;
+        if !self.craft_roots.iter().any(|root| real.starts_with(root) && &real != root) {
+            return Err((400, format!("{dir} is not inside a --crafts folder of this server")));
+        }
+        if self.craft_list().iter().any(|a| a.id == id) {
+            return Ok(false);
+        }
+        // Read outside the lock: requests keep running while the file loads.
+        let adapter = crate::read_craft(self.model, id, &real).map_err(|e| (400, format!("craft {id}: {e}")))?;
+        let mut list = self.crafts.write().unwrap_or_else(|e| e.into_inner());
+        if list.iter().any(|a| a.id == id) {
+            return Ok(false);
+        }
+        list.push(std::sync::Arc::new(adapter));
+        Ok(true)
+    }
+
+    /// `DELETE /v1/crafts/ID`: forget a craft. A request already running with it finishes.
+    fn drop_craft(&self, id: &str) -> Result<(), (u16, String)> {
+        if self.mount_default.iter().any(|m| m.adapter.id == id) {
+            return Err((400, format!("craft {id} is mounted by default (--mount) and stays")));
+        }
+        let mut list = self.crafts.write().unwrap_or_else(|e| e.into_inner());
+        let n = list.len();
+        list.retain(|a| a.id != id);
+        if list.len() == n {
+            return Err((404, format!("craft {id} is not loaded on this server")));
+        }
+        Ok(())
     }
 
     fn handle(&self, mut stream: TcpStream) {
@@ -491,13 +544,28 @@ impl Server {
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let m = Json::obj(vec![
                     ("object", Json::s("list")),
-                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into()), ("crafts", Json::Arr(self.crafts.iter().map(|c| Json::s(&c.id)).collect()))])])),
+                    ("data", Json::Arr(vec![Json::obj(vec![("id", Json::s(&self.model_id)), ("object", Json::s("model")), ("created", now().into()), ("owned_by", Json::s("zebra")), ("context_length", self.ctx.into()), ("crafts", self.craft_ids())])])),
                 ]);
                 respond(&mut stream, 200, &m.to_string());
             }
             ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => self.chat(&mut stream, &req.body, true, start, &mut note),
             ("POST", "/v1/completions") | ("POST", "/completions") => self.chat(&mut stream, &req.body, false, start, &mut note),
             ("POST", "/v1/embeddings") | ("POST", "/embeddings") => self.embeddings(&mut stream, &req.body, start, &mut note),
+            ("GET", "/v1/crafts") => respond(&mut stream, 200, &Json::obj(vec![("object", Json::s("list")), ("data", self.craft_ids())]).to_string()),
+            ("POST", "/v1/crafts") => match self.load_craft(&req.body) {
+                Ok(loaded) => respond(&mut stream, 200, &Json::obj(vec![("loaded", loaded.into()), ("data", self.craft_ids())]).to_string()),
+                Err((code, why)) => {
+                    note.status = code;
+                    error(&mut stream, code, &why)
+                }
+            },
+            ("DELETE", p) if p.starts_with("/v1/crafts/") => match self.drop_craft(&p["/v1/crafts/".len()..]) {
+                Ok(()) => respond(&mut stream, 200, &Json::obj(vec![("data", self.craft_ids())]).to_string()),
+                Err((code, why)) => {
+                    note.status = code;
+                    error(&mut stream, code, &why)
+                }
+            },
             ("GET", "/v1/organs") => {
                 let data = Json::Arr(self.organs.iter().map(crate::organs::describe).collect());
                 respond(&mut stream, 200, &Json::obj(vec![("object", Json::s("list")), ("data", data)]).to_string());

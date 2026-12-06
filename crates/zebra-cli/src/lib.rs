@@ -69,6 +69,8 @@ struct Opts {
     /// LoRA adapters to load, as (id, folder): `--craft ID=DIR`, and every folder
     /// in a `--crafts DIR` under its own name.
     crafts: Vec<(String, std::path::PathBuf)>,
+    /// zebra serve: every `--crafts DIR`. A running server loads more crafts only from inside these.
+    craft_roots: Vec<std::path::PathBuf>,
     /// zebra serve: EGM organs to load (`--organ ID=FILE`).
     organs: Vec<(String, String)>,
     /// zebra run --schema FILE: the reply must be JSON of this JSON Schema.
@@ -94,7 +96,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -121,7 +123,10 @@ fn opts(args: &[String]) -> Opts {
                 None if !v.is_empty() => (v.clone(), 1.0),
                 None => usage(),
             }),
-            "--crafts" => o.crafts.extend(craft_dirs(std::path::Path::new(&v))),
+            "--crafts" => {
+                o.crafts.extend(craft_dirs(std::path::Path::new(&v)));
+                o.craft_roots.push(std::path::PathBuf::from(&v));
+            }
             "--cache" => o.cache = Some(v),
             "--organ" => match v.split_once('=') {
                 Some((id, file)) if !id.is_empty() => o.organs.push((id.into(), file.into())),
@@ -584,6 +589,16 @@ fn craft_dirs(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
+/// Reads one craft folder's adapter for `m`.
+pub(crate) fn read_craft(m: &Model<'_>, id: &str, dir: &std::path::Path) -> Result<zebra::lora::Adapter, String> {
+    let file = adapter_file(dir).ok_or("no adapters.safetensors")?;
+    let weights = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let config = std::fs::read_to_string(file.with_file_name("adapter_config.json")).ok();
+    let a = zebra::lora::Adapter::from_mlx(id, &weights, config.as_deref(), m)?;
+    eprintln!("[zebra] craft {id}: {} matrices, scale {}, {} KiB", a.deltas(), a.scale, a.bytes() >> 10);
+    Ok(a)
+}
+
 /// Reads the adapters for `m`; any that does not fit the model stops the program.
 fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<std::sync::Arc<zebra::lora::Adapter>> {
     let mut out: Vec<std::sync::Arc<zebra::lora::Adapter>> = Vec::new();
@@ -595,12 +610,7 @@ fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<st
         if out.iter().any(|a| &a.id == id) {
             die("the id is given twice".into());
         }
-        let Some(file) = adapter_file(dir) else { die("no adapters.safetensors".into()) };
-        let weights = std::fs::read(&file).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
-        let config = std::fs::read_to_string(file.with_file_name("adapter_config.json")).ok();
-        let a = zebra::lora::Adapter::from_mlx(id, &weights, config.as_deref(), m).unwrap_or_else(|e| die(e));
-        eprintln!("[zebra] craft {id}: {} matrices, scale {}, {} KiB", a.deltas(), a.scale, a.bytes() >> 10);
-        out.push(std::sync::Arc::new(a));
+        out.push(std::sync::Arc::new(read_craft(m, id, dir).unwrap_or_else(|e| die(e))));
     }
     out
 }
@@ -687,7 +697,8 @@ fn serve_cmd(path: &str, o: Opts) {
         tok,
         embed: std::sync::Mutex::new(None),
         vocab: std::sync::OnceLock::new(),
-        crafts,
+        crafts: std::sync::RwLock::new(crafts),
+        craft_roots: o.craft_roots.iter().filter_map(|d| d.canonicalize().ok()).collect(),
         mount_default,
         organs,
     }));
