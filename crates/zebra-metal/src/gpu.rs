@@ -141,6 +141,8 @@ struct Pipes {
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
+    /// The same with 64 queries by 32 keys.
+    attend_tile64: Option<[Obj; 2]>,
     /// One token's attention in chunks of keys, then the chunks added.
     attend_part: Obj,
     attend_join: Obj,
@@ -182,11 +184,13 @@ impl GemmChoice {
     const DEFAULT: GemmChoice = GemmChoice::S64;
 }
 
-/// A prompt pass's attention: `tile` (attend_tile_*, 32 queries, scores in thread
-/// group memory) or `nax` (attend_nax_*, 64 queries, all in registers).
+/// A prompt pass's attention: `tile` (attend_tile_*, 32 queries by 64-key blocks,
+/// scores in thread group memory), `tile64` (the same, 64 queries by 32 keys) or
+/// `nax` (attend_nax_*, 64 queries, all in registers).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttChoice {
     Tile,
+    Tile64,
     Nax,
 }
 
@@ -196,6 +200,7 @@ impl AttChoice {
     fn from_env() -> AttChoice {
         match std::env::var("ZEBRA_METAL_ATT").as_deref() {
             Ok("nax") => AttChoice::Nax,
+            Ok("tile64") => AttChoice::Tile64,
             Ok("tile") | Err(_) => AttChoice::DEFAULT,
             Ok(v) => {
                 eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile or nax; using {:?}", AttChoice::DEFAULT);
@@ -703,6 +708,10 @@ impl Pipes {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
             },
+            attend_tile64: match (pipe("attend_tile64_64"), pipe("attend_tile64_128")) {
+                (Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
         })
     }
 }
@@ -918,6 +927,22 @@ struct Ahead {
     pos: usize,
 }
 
+/// ZEBRA_PASS_LOG=1: every pass of more than one token prints its encode, GPU and wall
+/// time, and the time since the previous pass ended (what the CPU did in between).
+fn pass_log() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("ZEBRA_PASS_LOG").is_some_and(|v| v != "0"))
+}
+
+/// Seconds from the end of the previous logged pass to `start`; notes this pass's end.
+fn pass_gap(start: Instant) -> f64 {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let gap = l.map_or(0.0, |e| start.saturating_duration_since(e).as_secs_f64());
+    *l = Some(Instant::now());
+    gap
+}
+
 /// Waits for a committed command buffer and checks it ran.
 fn wait(cb: &Obj) {
     // SAFETY: a live, committed command buffer.
@@ -1016,6 +1041,19 @@ impl<'a> Enc<'a> {
             msg!((); self.cb.get(), sel("commit"));
             Obj(msg!(Id; self.cb.get(), sel("retain")))
         }
+    }
+
+    /// `finish`, plus the GPU seconds of the last command buffer.
+    fn finish_timed(self) -> (f64, Option<[f64; CLASSES.len()]>) {
+        let gpu = self.flush();
+        (
+            gpu,
+            self.timing.map(|t| {
+                let mut t = t.into_inner();
+                t.2[t.0] += gpu;
+                t.2
+            }),
+        )
     }
 
     fn finish(self) -> Option<[f64; CLASSES.len()]> {
@@ -1772,6 +1810,11 @@ impl MetalSeq {
                     e.pipeline(&m.pipes.att_nax.as_ref().unwrap()[(hd == 128) as usize]);
                     e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
                 }
+                // Prompt passes: 64 queries by 32-key blocks on the matrix units.
+                Some(_) if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Tile64 && m.pipes.attend_tile64.is_some() => {
+                    e.pipeline(&m.pipes.attend_tile64.as_ref().unwrap()[(hd == 128) as usize]);
+                    e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
+                }
                 // Prompt passes: query tiles of 32 on the matrix units.
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
@@ -1866,12 +1909,18 @@ impl Accel for MetalSeq {
                 }
             }
         }
-        let times = objc::pool(|| {
+        let t0 = Instant::now();
+        let (times, gpu, enc_s) = objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, self.profile.is_some());
             self.encode(&e, pos, n, all.is_some(), last.is_some());
-            e.finish()
+            let enc_s = t0.elapsed().as_secs_f64();
+            let (gpu, times) = e.finish_timed();
+            (times, gpu, enc_s)
         });
+        if pass_log() && n > 1 {
+            eprintln!("[zebra] pass at {pos}, {n} tokens: encode {:.2} ms, gpu {:.2} ms, wall {:.2} ms (+{:.2} ms before)", enc_s * 1e3, gpu * 1e3, t0.elapsed().as_secs_f64() * 1e3, pass_gap(t0) * 1e3);
+        }
         if let (Some(p), Some(t)) = (self.profile.as_mut(), times) {
             p.passes += 1;
             p.tokens += n;
@@ -1888,6 +1937,11 @@ impl Accel for MetalSeq {
 
     fn batch(&self) -> usize {
         self.batch
+    }
+
+    fn reserve(&mut self, need: usize, keep: usize) {
+        self.settle();
+        MetalSeq::reserve(self, need.min(self.ctx), keep);
     }
 
     fn chain_greedy(&mut self, on: bool) {

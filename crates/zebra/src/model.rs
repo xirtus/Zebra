@@ -314,6 +314,10 @@ pub trait Accel: Send {
     /// While greedy chaining is on: whether the next token's pass may be started
     /// ahead (`false` when the caller may check guesses next instead).
     fn chain_next(&mut self, _on: bool) {}
+    /// Positions `0..need` are about to be used (a long prompt and its reply): a device
+    /// that grows its cache as the text gets longer may make room for them at once,
+    /// keeping positions `0..keep`.
+    fn reserve(&mut self, _need: usize, _keep: usize) {}
 }
 
 /// Everything one sequence's decoding needs between tokens.
@@ -374,6 +378,14 @@ impl State {
     }
 
     /// Prompt tokens read per pass.
+    /// Tells the device that positions up to `need` (at most the context) are coming.
+    pub fn reserve(&mut self, need: usize) {
+        let (pos, need) = (self.pos, need.min(self.ctx));
+        if let Some(a) = self.accel.as_mut() {
+            a.reserve(need, pos);
+        }
+    }
+
     pub fn batch(&self) -> usize {
         self.accel.as_ref().map_or_else(Model::batch, |a| a.batch())
     }

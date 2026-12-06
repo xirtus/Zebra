@@ -199,6 +199,12 @@ impl<'m, 'a> Session<'m, 'a> {
         self.state.pos = same;
         let rest = &ids[same..];
         let read_now = rest.len();
+        // Room for the prompt and the reply in one go: a device cache that doubled as
+        // it went would copy itself several times on the way (Metal, 12k tokens: four
+        // times, ~0.9 GB copied and 1.9 GB allocated).
+        if rest.len() > self.state.batch() {
+            self.state.reserve(ids.len() + p.max_tokens);
+        }
         let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
         for (i, chunk) in rest.chunks(batch).enumerate() {
