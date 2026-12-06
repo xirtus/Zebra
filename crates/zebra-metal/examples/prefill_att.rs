@@ -15,7 +15,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    let names = ["attend_tile_128", "attend_tile64_128", "attend_nax_128", "attend_naxb_128", "attend_naxf_128", "attend_naxbf_128", "attend_naxs_128"];
+    let names = ["attend_tile_128", "attend_naxs_128"];
     let n = 512;
     println!("kernel              keys before  GPU ms   TFLOPS  max threads  max|diff|");
     for pos0 in [0usize, 3072, 11264] {

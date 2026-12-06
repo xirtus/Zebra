@@ -114,8 +114,7 @@ struct Pipes {
     /// (`prefill.metal`): 64 and 128 tokens by 64 rows a thread group.
     staged: Option<[Obj; 2]>,
     /// A prompt pass's attention in registers (`prefill.metal`, after MLX's
-    /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|nax picks it.
-    att_nax: Option<[Obj; 2]>,
+    /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|naxs picks it.
     att_naxs: Option<[Obj; 2]>,
     att_choice: AttChoice,
     /// Which long-pass kernel A4 products take (ZEBRA_METAL_GEMM).
@@ -142,8 +141,6 @@ struct Pipes {
     attend: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
-    /// The same with 64 queries by 32 keys.
-    attend_tile64: Option<[Obj; 2]>,
     /// One token's attention in chunks of keys, then the chunks added.
     attend_part: Obj,
     attend_join: Obj,
@@ -185,27 +182,24 @@ impl GemmChoice {
     const DEFAULT: GemmChoice = GemmChoice::S64;
 }
 
-/// A prompt pass's attention: `tile` (attend_tile_*, 32 queries by 64-key blocks,
-/// scores in thread group memory), `tile64` (the same, 64 queries by 32 keys) or
-/// `nax` (attend_nax_*, 64 queries, all in registers) or `naxs` (attend_naxs_*, the
-/// same with keys and values staged in thread group memory).
+/// A prompt pass's attention (ZEBRA_METAL_ATT): `naxs` (attend_naxs_*, prefill.metal:
+/// 64 queries, scores and softmax in registers, keys and values staged in thread
+/// group memory), or `tile` (attend_tile_*, 32 queries by 64-key blocks, scores in
+/// thread group memory), which is also used where prefill.metal does not compile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttChoice {
     Tile,
-    Tile64,
-    Nax,
     Naxs,
 }
 
 impl AttChoice {
-    const DEFAULT: AttChoice = AttChoice::Tile;
+    const DEFAULT: AttChoice = AttChoice::Naxs;
 
     fn from_env() -> AttChoice {
         match std::env::var("ZEBRA_METAL_ATT").as_deref() {
-            Ok("nax") => AttChoice::Nax,
-            Ok("tile64") => AttChoice::Tile64,
             Ok("naxs") => AttChoice::Naxs,
-            Ok("tile") | Err(_) => AttChoice::DEFAULT,
+            Ok("tile") => AttChoice::Tile,
+            Err(_) => AttChoice::DEFAULT,
             Ok(v) => {
                 eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile or nax; using {:?}", AttChoice::DEFAULT);
                 AttChoice::DEFAULT
@@ -660,10 +654,9 @@ impl Pipes {
             }
             Ok(p)
         };
-        let (staged, att_nax, att_naxs) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None, None) } else { Self::build_staged(dev) };
+        let (staged, att_naxs) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None) } else { Self::build_staged(dev) };
         Ok(Pipes {
             staged,
-            att_nax,
             att_naxs,
             att_choice: AttChoice::from_env(),
             choice: GemmChoice::from_env(),
@@ -713,10 +706,6 @@ impl Pipes {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
             },
-            attend_tile64: match (pipe("attend_tile64_64"), pipe("attend_tile64_128")) {
-                (Ok(a), Ok(b)) => Some([a, b]),
-                _ => None,
-            },
         })
     }
 }
@@ -724,7 +713,7 @@ impl Pipes {
 impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
-    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>, Option<[Obj; 2]>) {
+    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>) {
         // The source compiles to nothing before Metal 4, so a compile error is a real
         // fault: always say so.
         let asked = true;
@@ -735,7 +724,7 @@ impl Pipes {
             if asked {
                 eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
             }
-            return (None, None, None);
+            return (None, None);
         }
         let pipe = |name: &str| -> Option<Obj> {
             let n = nsstring(name);
@@ -754,9 +743,8 @@ impl Pipes {
             Some(p)
         };
         let gemm = (|| Some([pipe("mpps_a4")?, pipe("mpps2_a4")?]))();
-        let att = (|| Some([pipe("attend_nax_64")?, pipe("attend_nax_128")?]))();
         let atts = (|| Some([pipe("attend_naxs_64")?, pipe("attend_naxs_128")?]))();
-        (gemm, att, atts)
+        (gemm, atts)
     }
 }
 
@@ -1826,16 +1814,6 @@ impl MetalSeq {
                     e.pipeline(&m.pipes.att_naxs.as_ref().unwrap()[(hd == 128) as usize]);
                     e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
                 }
-                // Prompt passes: 64 queries a thread group, in registers.
-                _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Nax && m.pipes.att_nax.is_some() => {
-                    e.pipeline(&m.pipes.att_nax.as_ref().unwrap()[(hd == 128) as usize]);
-                    e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
-                }
-                // Prompt passes: 64 queries by 32-key blocks on the matrix units.
-                Some(_) if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Tile64 && m.pipes.attend_tile64.is_some() => {
-                    e.pipeline(&m.pipes.attend_tile64.as_ref().unwrap()[(hd == 128) as usize]);
-                    e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
-                }
                 // Prompt passes: query tiles of 32 on the matrix units.
                 Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
                     e.pipeline(&p[(hd == 128) as usize]);
@@ -2158,8 +2136,8 @@ impl Drop for MetalSeq {
     }
 }
 
-/// Runs one prompt-attention kernel alone (`attend_tile_*`, `attend_tile64_*`,
-/// `attend_nax*_*`, from either kernel library) for `n` queries after `pos0` keys and
+/// Runs one prompt-attention kernel alone (`attend_tile_*`,
+/// `attend_naxs_*`, from either kernel library) for `n` queries after `pos0` keys and
 /// returns the median GPU seconds of `reps` runs, the pipeline's most threads a
 /// thread group (it falls when a kernel needs many registers) and the output. Keys,
 /// values and queries are fixed pseudo-random numbers. For examples/prefill_att.

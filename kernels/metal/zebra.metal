@@ -1434,8 +1434,7 @@ MPPW_KERNEL(mppw_a4, gemm_load_a4)
 // thread group memory, then O += P V by matmul2d with O rescaled as the maximum
 // grows. Queries and probabilities are halves, sums floats.
 // ---------------------------------------------------------------------------------
-// AQ queries a thread group, AK keys a block: 32 x 64 (attend_tile_*) or 64 x 32
-// (attend_tile64_*: each key and value read serves twice the queries).
+// AQ queries a thread group, AK keys a block (32 x 64; 64 x 32 measured slower on an M5).
 template <uint AHD, uint AQ, uint AK>
 inline void attend_tile_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
                              constant AttArgs& a, uint3 tg, uint tix, threadgroup half* Q, threadgroup float* S,
@@ -1556,7 +1555,6 @@ inline void attend_tile_impl(const device float* q, const device half* kc, const
 
 ATT_TILE_KERNEL(attend_tile_64, 64, 32, 64)
 ATT_TILE_KERNEL(attend_tile_128, 128, 32, 64)
-ATT_TILE_KERNEL(attend_tile64_64, 64, 64, 32)
-ATT_TILE_KERNEL(attend_tile64_128, 128, 64, 32)
+
 
 #endif
