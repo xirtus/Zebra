@@ -25,10 +25,20 @@
 //! measured in soma's `egm/inverse_bench.py` (round 4): 96.7% of 64-128 byte structs
 //! with three hidden types recovered, against 28.5% for a model trained on the inverse.
 //!
-//! The file is GGUF (`general.architecture = "egm"`), written by
-//! `scripts/egm/export_struct_organ.py`.
+//! Two file formats hold the same organ:
+//!
+//! - `.egm.safetensors` (`StructOrgan::from_egm`): a plain safetensors file whose
+//!   metadata carries the graph (node types, factor types and their ports, settling,
+//!   verifier id, vocabulary). The tensors are the full-precision masters, so the
+//!   file Zebra runs is the file soma's `egm/` trains, with no export step
+//!   (soma `egm/egm/format.py`, proposal `soma.egm/0.3-draft`).
+//! - GGUF (`general.architecture = "egm"`, `StructOrgan::from_gguf`), written by
+//!   `scripts/egm/export_struct_organ.py`: the format of contract v0.2 organ crafts.
+//!
+//! `StructOrgan::from_bytes` picks by the file's first bytes.
 
 use crate::gguf::Gguf;
+use crate::json::Json;
 use crate::ops::{exp, ln};
 use crate::{Error, Result};
 use alloc::format;
@@ -216,6 +226,115 @@ impl StructOrgan {
             ct: f32s("ct", nr * N_PAD)?,
             va: f32s("Va", nr * N_ALIGN * d)?,
             ca: f32s("ca", nr * N_ALIGN)?,
+        })
+    }
+
+    /// GGUF or `.egm.safetensors`, by the first bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<StructOrgan> {
+        if bytes.starts_with(b"GGUF") {
+            StructOrgan::from_gguf(&Gguf::parse(bytes)?)
+        } else {
+            StructOrgan::from_egm(bytes)
+        }
+    }
+
+    /// An `.egm.safetensors` file (`soma.egm/0.3-draft`). The graph in the metadata
+    /// must describe the struct-layout chain this runtime implements, and every
+    /// tensor must have the shape its factor type's ports say: a file whose graph
+    /// and tensors disagree is refused, not guessed at.
+    pub fn from_egm(bytes: &[u8]) -> Result<StructOrgan> {
+        let file = crate::safetensors::parse(bytes).map_err(|_| Error::Format("neither GGUF nor safetensors"))?;
+        let key = |k: &str| Error::Key(k.to_string());
+        let graph = file.meta("egm").ok_or_else(|| key("__metadata__.egm"))?;
+        let graph = Json::parse(graph).map_err(|_| key("__metadata__.egm (not JSON)"))?;
+        let text = |j: &Json, k: &str| -> Result<String> { Ok(j.get(k).and_then(|v| v.str()).ok_or_else(|| key(k))?.to_string()) };
+        if text(&graph, "schema")? != "soma.egm/0.3-draft" {
+            return Err(key("schema = soma.egm/0.3-draft"));
+        }
+        if text(&graph, "task")? != "struct_layout" || text(&graph, "topology")? != "chain" {
+            return Err(key("task = struct_layout, topology = chain"));
+        }
+        let list = |j: &Json, k: &str| -> Result<Vec<Json>> { Ok(j.get(k).and_then(|v| v.arr()).ok_or_else(|| key(k))?.to_vec()) };
+        let uint = |j: &Json, k: &str| -> Result<usize> {
+            match j.get(k).and_then(|v| v.num()) {
+                Some(n) if n >= 0.0 && n < 1e9 && (n as usize) as f64 == n => Ok(n as usize),
+                _ => Err(key(k)),
+            }
+        };
+        // node types: name -> dimension
+        let mut dims: Vec<(String, usize)> = Vec::new();
+        for n in list(&graph, "nodes")? {
+            dims.push((text(&n, "type")?, uint(&n, "dim")?));
+        }
+        let dim = |name: &str| -> Result<usize> { dims.iter().find(|(n, _)| n == name).map(|(_, d)| *d).ok_or_else(|| key(name)) };
+        let d = dim("STATE")?;
+        if dim("PAD")? != N_PAD || dim("TAIL")? != N_PAD || dim("ALIGN")? != N_ALIGN || d == 0 {
+            return Err(key("nodes: PAD 8, TAIL 8, ALIGN 4"));
+        }
+        let vocab = graph.get("vocab").ok_or_else(|| key("vocab"))?;
+        let (ft, rp) = (vocab.get("field_type").ok_or_else(|| key("vocab.field_type"))?, vocab.get("repr").ok_or_else(|| key("vocab.repr"))?);
+        let strs = |j: &Json, k: &str| -> Result<Vec<String>> { list(j, k)?.iter().map(|v| v.str().map(|s| s.to_string()).ok_or_else(|| key(k))).collect() };
+        let ints = |j: &Json, k: &str| -> Result<Vec<u64>> {
+            list(j, k)?.iter().map(|v| v.num().filter(|n| *n >= 1.0 && *n < 1e9 && (*n as u64) as f64 == *n).map(|n| n as u64).ok_or_else(|| key(k))).collect()
+        };
+        let (type_names, type_sizes, type_aligns) = (strs(ft, "names")?, ints(ft, "sizes")?, ints(ft, "aligns")?);
+        let (repr_names, repr_caps) = (strs(rp, "names")?, ints(rp, "align_caps")?);
+        let (nt, nr) = (type_names.len(), repr_names.len());
+        if nt == 0 || nr == 0 || type_sizes.len() != nt || type_aligns.len() != nt || repr_caps.len() != nr {
+            return Err(key("vocab: one size and alignment per type, one cap per repr"));
+        }
+        // factor types: (type, instance count, ports after the first as (node, weight, bias))
+        let want: [(&str, usize, [(&str, &str, &str); 2]); 2] = [
+            ("FIELD", nr * nt, [("STATE", "W", "b"), ("PAD", "V", "c")]),
+            ("END", nr, [("TAIL", "Vt", "ct"), ("ALIGN", "Va", "ca")]),
+        ];
+        let factors = list(&graph, "factors")?;
+        let mut got: Vec<Vec<f32>> = Vec::new();
+        for (ty, count, ports) in want {
+            let f = factors.iter().find(|f| f.get("type").and_then(|v| v.str()) == Some(ty)).ok_or_else(|| key(ty))?;
+            if uint(f, "count")? != count || text(f, "energy")? != "pc_affine" {
+                return Err(Error::Key(format!("factor {ty}: count {count}, energy pc_affine")));
+            }
+            let fp = list(f, "ports")?;
+            if fp.len() != 3 || text(&fp[0], "node")? != "STATE" {
+                return Err(Error::Key(format!("factor {ty}: three ports, the first a STATE")));
+            }
+            for (port, (node, w, b)) in fp[1..].iter().zip(ports) {
+                if text(port, "node")? != node || text(port, "weight")? != w || text(port, "bias")? != b {
+                    return Err(Error::Key(format!("factor {ty}: port {node} reads {w}, {b}")));
+                }
+                let out = dim(node)?;
+                for (name, shape) in [(w, vec![count, out, d]), (b, vec![count, out])] {
+                    let t = file.tensor(name).ok_or_else(|| Error::Tensor(name.to_string()))?;
+                    if t.shape != shape || t.dtype != "F32" {
+                        return Err(Error::Tensor(format!("{name}: want F32 {shape:?}")));
+                    }
+                    got.push(t.f32s().map_err(Error::Tensor)?);
+                }
+            }
+        }
+        let receipt = match graph.get("receipt") {
+            Some(Json::Obj(kv)) => kv.iter().filter_map(|(k, v)| Some((k.clone(), v.num()? as f32))).collect(),
+            _ => Vec::new(),
+        };
+        let mut t = got.into_iter();
+        let mut next = || t.next().unwrap();
+        Ok(StructOrgan {
+            d,
+            type_names,
+            type_sizes,
+            type_aligns,
+            repr_names,
+            repr_caps,
+            receipt,
+            w: next(),
+            b: next(),
+            v: next(),
+            c: next(),
+            vt: next(),
+            ct: next(),
+            va: next(),
+            ca: next(),
         })
     }
 

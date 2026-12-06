@@ -92,3 +92,76 @@ fn a_verified_proposal_is_kept() {
     assert!(s.verified);
     assert_eq!(s.proposal_verified, Some(true));
 }
+
+fn egm_bytes() -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/organs/struct_layout.egm.safetensors");
+    std::fs::read(p).expect("assets/organs/struct_layout.egm.safetensors")
+}
+
+/// The trainable master file (`.egm.safetensors`) and the GGUF export hold the same
+/// organ: every logit is bit-identical, so is every settle.
+#[test]
+fn egm_safetensors_is_the_same_organ_as_the_gguf() {
+    let (g, e) = (organ_bytes(), egm_bytes());
+    let a = StructOrgan::from_gguf(&Gguf::parse(&g).unwrap()).unwrap();
+    let b = StructOrgan::from_bytes(&e).unwrap();
+    assert_eq!((a.d, &a.type_names, &a.type_sizes, &a.type_aligns), (b.d, &b.type_names, &b.type_sizes, &b.type_aligns));
+    assert_eq!((&a.repr_names, &a.repr_caps), (&b.repr_names, &b.repr_caps));
+    assert_eq!(a.receipt.len(), 2);
+    assert_eq!(a.receipt, b.receipt);
+    let mut seed = 7u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for case in 0..50 {
+        let types: Vec<usize> = (0..3 + next(20)).map(|_| next(8)).collect();
+        let repr = case % 3;
+        let (x, y) = (a.forward(&types, repr), b.forward(&types, repr));
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(x.pads.len(), y.pads.len());
+        for (p, q) in x.pads.iter().zip(&y.pads) {
+            assert_eq!(bits(p), bits(q));
+        }
+        assert_eq!((bits(&x.tail), bits(&x.align)), (bits(&y.tail), bits(&y.align)));
+        let l = a.layout(&types, repr);
+        let obs = Observed::Offsets { offsets: l.offsets, size: l.size, align: l.align };
+        let mut fields: Vec<Option<usize>> = types.iter().map(|&t| Some(t)).collect();
+        fields[0] = None;
+        fields[2] = None;
+        let s = Settle { repr, observed: obs, fields, proposal: None, prior: 0.0, restarts: 2, rounds: 3, seed: case as u64 };
+        let (sa, sb) = (a.settle(&s).unwrap(), b.settle(&s).unwrap());
+        assert_eq!((sa.types, sa.energy.to_bits(), sa.verified), (sb.types, sb.energy.to_bits(), sb.verified));
+    }
+    // GGUF bytes through the same entry point
+    assert_eq!(StructOrgan::from_bytes(&g).unwrap().d, a.d);
+}
+
+/// A file whose graph and tensors disagree is refused.
+#[test]
+fn egm_safetensors_with_a_wrong_graph_is_refused() {
+    let e = egm_bytes();
+    let n = u64::from_le_bytes(e[..8].try_into().unwrap()) as usize;
+    let head = std::str::from_utf8(&e[8..8 + n]).unwrap();
+    let rebuild = |head: String| {
+        let mut out = (head.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(&e[8 + n..]);
+        out
+    };
+    // sanity: an unchanged header still loads
+    assert!(StructOrgan::from_bytes(&rebuild(head.to_string())).is_ok());
+    for (from, to) in [
+        (r#"\"count\":24"#, r#"\"count\":25"#),                    // more factor types than tensors
+        (r#"\"weight\":\"V\""#, r#"\"weight\":\"W\""#),          // a port reading another port's tensor
+        (r#"\"energy\":\"pc_affine\""#, r#"\"energy\":\"other\""#), // an energy this runtime does not implement
+        (r#"\"schema\":\"soma.egm/0.3-draft\""#, r#"\"schema\":\"soma.egm/9.9\""#),
+        (r#""shape":[24,64,64]"#, r#""shape":[24,64,63]"#),
+    ] {
+        assert!(head.contains(from), "fixture no longer contains {from}");
+        let bad = rebuild(head.replacen(from, to, 1));
+        assert!(StructOrgan::from_bytes(&bad).is_err(), "{to} was accepted");
+    }
+    assert!(StructOrgan::from_bytes(b"not a model").is_err());
+    assert!(StructOrgan::from_bytes(&e[..e.len() - 9]).is_err());
+}
