@@ -2146,3 +2146,81 @@ impl Drop for MetalSeq {
         }
     }
 }
+
+/// Runs one prompt-attention kernel alone (`attend_tile_*`, `attend_tile64_*`,
+/// `attend_nax*_*`, from either kernel library) for `n` queries after `pos0` keys and
+/// returns the median GPU seconds of `reps` runs, the pipeline's most threads a
+/// thread group (it falls when a kernel needs many registers) and the output. Keys,
+/// values and queries are fixed pseudo-random numbers. For examples/prefill_att.
+#[allow(clippy::too_many_arguments)]
+pub fn bench_att(name: &str, heads: usize, kv_heads: usize, hd: usize, pos0: usize, n: usize, reps: usize) -> Result<(f64, usize, Vec<f32>), String> {
+    objc::pool(|| {
+        // SAFETY: plain Metal calls with checked results.
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice_checked()?;
+            let queue = Obj(msg!(Id; dev.0, sel("newCommandQueue")));
+            let mut pipe = None;
+            for src in [crate::PREFILL_KERNELS, crate::KERNELS] {
+                let s = nsstring(src);
+                let mut err: Id = std::ptr::null_mut();
+                let lib = Obj(msg!(Id; dev.0, sel("newLibraryWithSource:options:error:"), Id: s.0, Id: std::ptr::null_mut(), *mut Id: &mut err));
+                if lib.0.is_null() {
+                    return Err(format!("kernels did not compile: {}", error_text(err)));
+                }
+                let f = Obj(msg!(Id; lib.0, sel("newFunctionWithName:"), Id: nsstring(name).0));
+                if !f.0.is_null() {
+                    let mut err: Id = std::ptr::null_mut();
+                    let p = Obj(msg!(Id; dev.0, sel("newComputePipelineStateWithFunction:error:"), Id: f.0, *mut Id: &mut err));
+                    if p.0.is_null() {
+                        return Err(format!("{name}: {}", error_text(err)));
+                    }
+                    pipe = Some(p);
+                    break;
+                }
+            }
+            let pipe = pipe.ok_or_else(|| format!("no kernel {name}"))?;
+            let max_threads: usize = msg!(usize; pipe.0, sel("maxTotalThreadsPerThreadgroup"));
+            let (qd, kvd, keys) = (heads * hd, kv_heads * hd, pos0 + n);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut rnd = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % 2001) as f32 / 1000.0 - 1.0
+            };
+            let mut q = Buf::new(dev.0, n * qd * 4)?;
+            q.f32s_mut().iter_mut().for_each(|v| *v = rnd());
+            let mut kc = Buf::new(dev.0, keys * kvd * 2)?;
+            kc.u16s_mut().iter_mut().for_each(|v| *v = zebra::f16::f32_to_f16(rnd()));
+            let mut vc = Buf::new(dev.0, keys * kvd * 2)?;
+            vc.u16s_mut().iter_mut().for_each(|v| *v = zebra::f16::f32_to_f16(rnd()));
+            let out = Buf::new(dev.0, n * qd * 4)?;
+            let sels = Sels {
+                set_pipeline: sel("setComputePipelineState:"),
+                set_buffer: sel("setBuffer:offset:atIndex:"),
+                set_bytes: sel("setBytes:length:atIndex:"),
+                dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            };
+            let att = AttArgs { heads: heads as u32, group: (heads / kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos0 as u32, ctx: keys as u32, scale: 1.0 / (hd as f32).sqrt(), ntok: n as u32 };
+            let per = if name.starts_with("attend_tile_") { 32 } else { 64 };
+            let mut secs = Vec::new();
+            for i in 0..reps.max(1) + 2 {
+                let e = Enc::begin(queue.0, &sels, false);
+                e.pipeline(&pipe);
+                e.buf(0, &q, 0);
+                e.buf(1, &kc, 0);
+                e.buf(2, &vc, 0);
+                e.buf(4, &out, 0);
+                e.args(5, &att);
+                e.dispatch((heads, n.div_ceil(per), 1), (32, 4, 1));
+                let cb = e.commit();
+                wait(&cb);
+                if i >= 2 {
+                    secs.push(msg!(f64; cb.0, sel("GPUEndTime")) - msg!(f64; cb.0, sel("GPUStartTime")));
+                }
+            }
+            secs.sort_by(|a, b| a.total_cmp(b));
+            Ok((secs[secs.len() / 2], max_threads, out.f32s()[..n * qd].to_vec()))
+        }
+    })
+}

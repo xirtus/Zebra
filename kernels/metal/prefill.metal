@@ -49,14 +49,15 @@ inline short2 ps_coord(ushort lane) {
 
 // c0 | c1 (16 x 32) += a (16 x 16) * b (16 x 32). TB: b0 and b1 hold bᵀ's rows 0-15 and
 // 16-31 (each 16 x 16, rows by columns); else b's columns 0-15 and 16-31.
-template <bool TB = true>
-inline void ps_mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<half, 8>& a,
+// TA: the type of a (half, or float for attention's probabilities as MLX passes them).
+template <bool TB = true, typename TA = half>
+inline void ps_mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<TA, 8>& a,
                    thread const vec<half, 8>& b0, thread const vec<half, 8>& b1) {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, TB, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
-    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto ca = op.template get_left_input_cooperative_tensor<TA, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<TA, half, float>();
     auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>,
                                                     metal::remove_addrspace_t<decltype(cb)>, float>();
     PS_UNROLL
@@ -198,7 +199,7 @@ inline void ps_a4(const device uint* w, const device half* x, device float* y, c
                             av[c] = a_cur[s][m][0][c];
                             av[4 + c] = a_cur[s][m][1][c];
                         }
-                        ps_mma<true>(D[m][j], D[m][j + 1], av, b0, b1);
+                        ps_mma<true, half>(D[m][j], D[m][j + 1], av, b0, b1);
                     }
                 }
             }
@@ -292,7 +293,9 @@ struct AttArgs {
 
 #define PA_NEG (-3.0e38f)
 
-template <short HD>
+// BAR: a SIMD-group barrier halfway through O += P V (MLX's register-pressure hint);
+// PF: P goes to the matrix units as floats, as MLX does, instead of halves.
+template <short HD, bool BAR = false, bool PF = false>
 inline void pa_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
                     constant AttArgs& a, uint3 tg, ushort sg, ushort lane) {
     constexpr short TD = HD / 16;
@@ -352,7 +355,7 @@ inline void pa_impl(const device float* q, const device half* kc, const device h
                     k1[i * 4 + c] = u1[c];
                 }
             }
-            ps_mma<true>(S0, S1, qa, k0, k1);
+            ps_mma<true, half>(S0, S1, qa, k0, k1);
         }
         PS_UNROLL
         for (short c = 0; c < 8; c++) {
@@ -405,14 +408,20 @@ inline void pa_impl(const device float* q, const device half* kc, const device h
             }
         }
         vec<half, 8> P0, P1;
-        PS_UNROLL
-        for (short c = 0; c < 8; c++) {
-            P0[c] = half(S0[c]);
-            P1[c] = half(S1[c]);
+        if (!PF) {
+            PS_UNROLL
+            for (short c = 0; c < 8; c++) {
+                P0[c] = half(S0[c]);
+                P1[c] = half(S1[c]);
+            }
         }
+        simdgroup_barrier(mem_flags::mem_none);
         const device half* vb_ptr = vc + uint(j0) * kvd + ko + uint(sc.x);
         PS_UNROLL
         for (short d = 0; d < TD; d += 2) {
+            if (BAR && d == TD / 2) {
+                simdgroup_barrier(mem_flags::mem_none);
+            }
             PS_UNROLL
             for (short f = 0; f < 2; f++) {
                 vec<half, 8> v0, v1;
@@ -428,7 +437,11 @@ inline void pa_impl(const device float* q, const device half* kc, const device h
                         v1[i * 4 + c] = u1[c];
                     }
                 }
-                ps_mma<false>(O[d], O[d + 1], f == 0 ? P0 : P1, v0, v1);
+                if (PF) {
+                    ps_mma<false, float>(O[d], O[d + 1], f == 0 ? S0 : S1, v0, v1);
+                } else {
+                    ps_mma<false, half>(O[d], O[d + 1], f == 0 ? P0 : P1, v0, v1);
+                }
             }
         }
     }
@@ -461,5 +474,18 @@ kernel void attend_nax_128(const device float* q [[buffer(0)]], const device hal
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     pa_impl<128>(q, kc, vc, out, a, tg, sg, lane);
 }
+
+#define PA_VARIANT(NAME, BAR, PF)                                                                                    \
+    kernel void NAME(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],                       \
+                     const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],                           \
+                     constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {     \
+        pa_impl<128, BAR, PF>(q, kc, vc, out, a, tg, sg, lane);                                                      \
+    }
+
+// Variants for examples/prefill_att (head width 128 only).
+PA_VARIANT(attend_naxb_128, true, false)
+PA_VARIANT(attend_naxf_128, false, true)
+PA_VARIANT(attend_naxbf_128, true, true)
 
 #endif
