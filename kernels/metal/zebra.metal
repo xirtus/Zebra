@@ -1473,6 +1473,7 @@ inline void attend_tile_impl(const device float* q, const device half* kc, const
     constexpr uint CPT = AK / TPR; // columns a thread
     uint row = tix / TPR, quad = tix % TPR;
     uint limit = a.pos0 + t0 + row; // last key this row may see
+    const float scale2 = a.scale * 1.44269504089f;
     for (uint j0 = 0; j0 < nk; j0 += AK) {
         int32_t cnt = int32_t(min(uint(AK), nk - j0));
         KT tk((device half*)(kc + j0 * a.kvd + ko), dextents<int32_t, 2>(AHD, cnt), array<int32_t, 2>{1, int32_t(a.kvd)});
@@ -1480,13 +1481,17 @@ inline void attend_tile_impl(const device float* q, const device half* kc, const
         opqk.run(tq, tk, sc);
         sc.store(ts);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // A quarter of a row a thread: mask, maximum, exponentials, sums.
+        // Part of a row a thread: mask, maximum, exponentials (base 2, the scale times
+        // log2(e) folded in), sums. Blocks every query of the tile sees whole skip the mask.
+        const bool whole = j0 + AK <= a.pos0 + t0 + 1;
         float v[CPT];
         float mx = -3.0e38f;
         for (uint c = 0; c < CPT; c++) {
             uint col = quad * CPT + c;
-            uint j = j0 + col;
-            float x = (j <= limit && int32_t(col) < cnt) ? S[row * AK + col] * a.scale : -3.0e38f;
+            float x = S[row * AK + col] * scale2;
+            if (!whole) {
+                x = (j0 + col <= limit && int32_t(col) < cnt) ? x : -3.0e38f;
+            }
             v[c] = x;
             mx = max(mx, x);
         }
@@ -1498,7 +1503,7 @@ inline void attend_tile_impl(const device float* q, const device half* kc, const
         float m_new = max(m_old, mx);
         float sum = 0.0f;
         for (uint c = 0; c < CPT; c++) {
-            float e = v[c] > -1.0e38f ? exp(v[c] - m_new) : 0.0f;
+            float e = v[c] > -1.0e38f ? fast::exp2(v[c] - m_new) : 0.0f;
             P[row * AK + quad * CPT + c] = half(e);
             sum += e;
         }
@@ -1506,9 +1511,11 @@ inline void attend_tile_impl(const device float* q, const device half* kc, const
         if (TPR == 4) {
             sum += simd_shuffle_xor(sum, 2);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A row's threads are lanes of one SIMD group and have all read mrow[row] (the
+        // shuffles above keep them together), so its first thread may update it now:
+        // one barrier covers P and the row factors.
         if (quad == 0) {
-            float al = exp(m_old - m_new);
+            float al = fast::exp2(m_old - m_new);
             arow[row] = al;
             mrow[row] = m_new;
             lrow[row] = lrow[row] * al + sum;

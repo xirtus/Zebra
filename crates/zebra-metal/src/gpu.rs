@@ -800,6 +800,10 @@ pub struct MetalSeq {
     mo: Buf,
     /// Halves of the activations of a tiled Metal 4 product (whole tiles of tokens).
     xh: Buf,
+    /// What `xh` holds while a pass is encoded: (source, offset, gate, length), so
+    /// products of one input convert it once. Cleared by every norm (which rewrites
+    /// the inputs) and at each pass.
+    xh_from: Cell<Option<(usize, usize, usize, usize)>>,
     scores: Buf,
     /// Tokens the attention scratch has room for (`batch`, or 16 where prompt passes
     /// attend on the matrix units).
@@ -1131,6 +1135,7 @@ impl MetalSeq {
             mh2: f(batch * m.moe_shape.1 * m.moe_shape.2)?,
             mo: f(batch * m.moe_shape.1 * d)?,
             xh: Buf::new(dev, batch.next_multiple_of(MPP_TOKENS) * d.max(qd).max(m.ff) * 2)?,
+            xh_from: Cell::new(None),
             scores: f(scratch * m.heads * cap)?,
             scratch,
             tab: f(batch * m.hd)?,
@@ -1201,7 +1206,10 @@ impl MetalSeq {
         }
         // The Metal 4 ones read the activations as halves, converted here once.
         let halves = tiled && m.pipes.mpp.is_some();
-        if halves {
+        // q, k and v (and gate and up) read the same activations: converted once.
+        let key = (x.obj.0 as usize, x_off, gate.map_or(0, |g| g.obj.0 as usize), n * w.cols);
+        if halves && self.xh_from.get() != Some(key) {
+            self.xh_from.set(Some(key));
             to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
         }
         let tile_rows = if tiled {
@@ -1337,6 +1345,7 @@ impl MetalSeq {
 
     fn norm(&self, e: &Enc<'_>, x: &Buf, x_off: usize, which: usize, y: &Buf, n: usize) {
         let m = &self.m;
+        self.xh_from.set(None);
         e.pipeline(&m.pipes.rmsnorm);
         e.buf(0, x, x_off);
         e.buf(1, &m.norms, which * m.dim * 4);
@@ -1658,6 +1667,7 @@ impl MetalSeq {
     }
 
     fn encode(&mut self, e: &Enc<'_>, pos: usize, n: usize, all: bool, last: bool) {
+        self.xh_from.set(None);
         let m = &*self.m;
         let (d, hd, kvd) = (m.dim, m.hd, m.kv_heads * m.hd);
         let layer_bytes = self.cap * kvd * 2;
