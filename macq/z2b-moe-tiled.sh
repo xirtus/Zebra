@@ -11,6 +11,8 @@
 # (ZEBRA_MOE_TILED=0), each against the per-token path, at 512 and 4096 tokens.
 # Also runs the Metal test suite (needs the fixtures: python3 with gguf + numpy).
 set -euo pipefail
+# The worker's python3 lacks gguf: use the Z1 fixtures venv when it is there.
+[ -x /tmp/z1-fixtures-venv/bin/python3 ] && export PATH="/tmp/z1-fixtures-venv/bin:$PATH"
 MODEL="$HOME/Projects/Sex/models/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf"
 test -f "$MODEL"
 git fetch origin claude/project-thread-eu85gt
