@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -71,6 +71,8 @@ struct Opts {
     crafts: Vec<(String, std::path::PathBuf)>,
     /// zebra serve: EGM organs to load (`--organ ID=FILE`).
     organs: Vec<(String, String)>,
+    /// zebra run --schema FILE: the reply must be JSON of this JSON Schema.
+    schema: Option<String>,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -92,7 +94,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new() };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -104,6 +106,7 @@ fn opts(args: &[String]) -> Opts {
             "--seed" => o.seed = v.parse().unwrap_or_else(|_| usage()),
             "-c" => o.ctx = v.parse().unwrap_or_else(|_| usage()),
             "--host" => o.host = v,
+            "--schema" => o.schema = Some(v),
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--draft" => o.draft = Some(v.parse().unwrap_or_else(|_| usage())),
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
@@ -312,7 +315,21 @@ fn run(path: &str, o: Opts) {
         session.store = Some(Box::new(cache::Shared::new(store)));
         session.store_min = 32;
     }
-    let p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
+    let mut p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
+    if let Some(file) = &o.schema {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
+            eprintln!("zebra: {file}: {e}");
+            std::process::exit(1)
+        });
+        let schema = zebra::json::Json::parse(&text).map_err(String::from).and_then(|j| zebra::grammar::Schema::compile(&j)).unwrap_or_else(|e| {
+            eprintln!("zebra: {file}: {e}");
+            std::process::exit(1)
+        });
+        let t = Instant::now();
+        let vocab = std::sync::Arc::new(zebra::grammar::Vocab::new(&tok));
+        eprintln!("[zebra] schema {file}: vocabulary indexed in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        p.constraint = Some(zebra::grammar::Constraint { schema: std::sync::Arc::new(schema), vocab, start: zebra::grammar::Start::Now, then: zebra::grammar::Then::Stop });
+    }
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
     let _ = out.write_all(tok.decode(&ids).as_bytes());
@@ -345,6 +362,9 @@ fn run(path: &str, o: Opts) {
         st.checks,
         st.rechecks
     );
+    if p.constraint.is_some() {
+        eprintln!("[zebra] schema: {} of {} tokens needed the full mask", st.masks, o2.completion_tokens);
+    }
     if o2.cached_tokens > 0 {
         eprintln!("[zebra] {} of the prompt's {} tokens came from the prompt cache", o2.cached_tokens, o2.prompt_tokens);
     }
@@ -666,6 +686,7 @@ fn serve_cmd(path: &str, o: Opts) {
         model: m,
         tok,
         embed: std::sync::Mutex::new(None),
+        vocab: std::sync::OnceLock::new(),
         crafts,
         mount_default,
         organs,

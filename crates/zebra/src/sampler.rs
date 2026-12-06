@@ -14,6 +14,7 @@ pub struct Sampler {
     pub repeat_window: usize,
     rng: u64,
     scratch: Vec<(f32, u32)>,
+    masked: Vec<f32>,
 }
 
 impl Sampler {
@@ -21,7 +22,7 @@ impl Sampler {
         Sampler::new(0.0, 0)
     }
     pub fn new(temperature: f32, seed: u64) -> Sampler {
-        Sampler { temperature, top_k: 40, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.0, repeat_window: 64, rng: seed | 1, scratch: Vec::new() }
+        Sampler { temperature, top_k: 40, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.0, repeat_window: 64, rng: seed | 1, scratch: Vec::new(), masked: Vec::new() }
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -30,6 +31,17 @@ impl Sampler {
         self.rng ^= self.rng << 25;
         self.rng ^= self.rng >> 27;
         ((self.rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32) / (1u64 << 24) as f32
+    }
+
+    /// Like `sample`, over the tokens whose bit is set in `allowed` only (bit `id % 64`
+    /// of word `id / 64`): the others count as impossible, before any other setting.
+    pub fn sample_masked(&mut self, logits: &[f32], history: &[u32], allowed: &[u64]) -> u32 {
+        let mut m = core::mem::take(&mut self.masked);
+        m.clear();
+        m.extend(logits.iter().enumerate().map(|(i, &v)| if allowed.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1) { v } else { f32::NEG_INFINITY }));
+        let t = self.sample(&m, history);
+        self.masked = m;
+        t
     }
 
     pub fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {

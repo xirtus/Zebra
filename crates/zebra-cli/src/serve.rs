@@ -11,6 +11,12 @@
 //! Log-probabilities in OpenAI's two shapes: `logprobs: true` with `top_logprobs: N`
 //! on chat, `logprobs: N` on completions (N up to 20), where `echo: true` also scores
 //! the prompt's own tokens (with `max_tokens: 0`: scoring only).
+//! Constrained output: `response_format` `{"type": "json_object"}` or
+//! `{"type": "json_schema", "json_schema": {"schema": {...}}}` makes the reply JSON
+//! (of that schema); offered `tools` make every tool call's arguments valid for that
+//! tool's `parameters` (with `tool_choice` `"required"` or a named function, the
+//! reply is one such call). Both work by a token mask in the sampler: see
+//! `zebra::grammar` for the schema keywords it enforces.
 //! Both take `"crafts": ["ID", {"id": "ID", "scale": 0.5}]`: the LoRA adapters,
 //! of those the server was started with (`--craft ID=DIR`, `--crafts DIR`), that
 //! this request runs with. A request without the field runs the bare model.
@@ -28,6 +34,8 @@ use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zebra::chat::{self, Family, Message};
 use zebra::host::Threads;
+use std::sync::{Arc, OnceLock};
+use zebra::grammar::{Constraint, Schema, Start, Then, Vocab};
 use zebra::json::Json;
 use zebra::logprob::{self, Pooling, TokenLogprob};
 use zebra::model::{Model, State};
@@ -53,6 +61,9 @@ pub struct Server {
     /// The CPU state embeddings are read with, made at the first request for one and
     /// as long as the longest text asked for so far.
     pub embed: Mutex<Option<State>>,
+    /// The vocabulary as constrained decoding needs it, made at the first request
+    /// that asks for a schema.
+    pub vocab: OnceLock<Arc<Vocab>>,
     /// The adapters requests may mount, by id.
     pub crafts: Vec<std::sync::Arc<Adapter>>,
     /// Crafts mounted for requests that send no `crafts` field (`--mount ID[=SCALE]`).
@@ -364,7 +375,71 @@ fn tool_calls_json(calls: &[chat::ToolCall], with_index: bool) -> Json {
     )
 }
 
+/// What a request's constraint changes besides the sampler.
+struct Shape {
+    constraint: Option<Constraint>,
+    /// Text the reply is made to start with (appended to the prompt; put back in front
+    /// of the reply before it is read for tool calls).
+    prefill: &'static str,
+}
+
 impl Server {
+    fn vocab(&self) -> Arc<Vocab> {
+        self.vocab.get_or_init(|| Arc::new(Vocab::new(self.tok))).clone()
+    }
+
+    /// The constraint a request asks for: `response_format`, or the offered tools.
+    fn shape(&self, b: &Json, is_chat: bool, tools: &[Json], think: bool) -> Result<Shape, String> {
+        let none = Shape { constraint: None, prefill: "" };
+        let choice = b.get("tool_choice");
+        let named = choice.and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(|n| n.str());
+        let required = matches!(choice, Some(Json::Str(s)) if s == "required") || named.is_some();
+        if required && tools.is_empty() && is_chat {
+            return Err("tool_choice needs tools".into());
+        }
+        let format = match b.get("response_format") {
+            None | Some(Json::Null) => None,
+            Some(f) => match f.get("type").and_then(|t| t.str()) {
+                Some("text") => None,
+                Some("json_object") => Some(Schema::any_object()),
+                Some("json_schema") => {
+                    let s = f.get("json_schema").and_then(|j| j.get("schema")).ok_or("response_format json_schema needs json_schema.schema")?;
+                    Some(Schema::compile(s).map_err(|e| format!("response_format schema: {e}"))?)
+                }
+                _ => return Err("response_format type must be text, json_object or json_schema".into()),
+            },
+        };
+        let chatml = self.family == Family::ChatMl;
+        if is_chat && !tools.is_empty() && (required || format.is_none()) {
+            let tools: Vec<Json> = match named {
+                Some(n) => {
+                    let t: Vec<Json> = tools.iter().filter(|t| t.get("function").unwrap_or(t).get("name").and_then(|v| v.str()) == Some(n)).cloned().collect();
+                    if t.is_empty() {
+                        return Err(format!("tool_choice names {n}, which is not among the tools"));
+                    }
+                    t
+                }
+                None => tools.to_vec(),
+            };
+            let args_key = if self.family == Family::Llama3 { "parameters" } else { "arguments" };
+            let schema = Arc::new(Schema::tool_call(&tools, args_key)?);
+            let vocab = self.vocab();
+            return Ok(match (required, chatml) {
+                // One call, made to start right away.
+                (true, true) => Shape { constraint: Some(Constraint { schema, vocab, start: Start::Now, then: Then::Stop }), prefill: "<tool_call>\n" },
+                (true, false) => Shape { constraint: Some(Constraint { schema, vocab, start: Start::Now, then: Then::Stop }), prefill: "" },
+                // The model may answer in words, or call tools: each call inside
+                // <tool_call> tags (ChatML), or the whole reply one JSON call (Llama 3).
+                (false, true) => Shape { constraint: Some(Constraint { schema, vocab, start: Start::After("<tool_call>".into()), then: Then::Free }), prefill: "" },
+                (false, false) => Shape { constraint: Some(Constraint { schema, vocab, start: Start::Lead("{".into()), then: Then::Stop }), prefill: "" },
+            });
+        }
+        let Some(schema) = format else { return Ok(none) };
+        // A thinking model may think first: the value starts after its thoughts.
+        let start = if is_chat && chatml && think { Start::Block("<think>".into(), "</think>".into()) } else { Start::Now };
+        Ok(Shape { constraint: Some(Constraint { schema: Arc::new(schema), vocab: self.vocab(), start, then: Then::Stop }), prefill: "" })
+    }
+
     /// The adapters a request asks for: `"crafts"` is a list of ids, or of
     /// `{"id", "scale"}` (scale 1 = as trained). An id the server does not hold
     /// is an error, never the bare model in its place.
@@ -497,17 +572,21 @@ impl Server {
         let tools: Vec<Json> = b.get("tools").and_then(|t| t.arr()).map(|a| a.to_vec()).unwrap_or_default();
         let tools_off = matches!(b.get("tool_choice"), Some(Json::Str(s)) if s == "none");
         let tools: &[Json] = if tools_off { &[] } else { &tools };
-        let prompt = if is_chat {
+        // Same switch as the Qwen3 template and vLLM/mlx-lm servers:
+        // chat_template_kwargs.enable_thinking (or a top-level enable_thinking).
+        let think = b
+            .get("chat_template_kwargs")
+            .and_then(|k| k.get("enable_thinking"))
+            .or_else(|| b.get("enable_thinking"))
+            .and_then(|v| v.bool())
+            .unwrap_or(self.think);
+        let shape = match self.shape(&b, is_chat, tools, think) {
+            Ok(s) => s,
+            Err(e) => return error(stream, 400, &e),
+        };
+        let mut prompt = if is_chat {
             let Some(msgs) = b.get("messages").and_then(|m| m.arr()) else { return error(stream, 400, "messages is required") };
             let msgs: Vec<Message> = msgs.iter().map(Message::from_json).collect();
-            // Same switch as the Qwen3 template and vLLM/mlx-lm servers:
-            // chat_template_kwargs.enable_thinking (or a top-level enable_thinking).
-            let think = b
-                .get("chat_template_kwargs")
-                .and_then(|k| k.get("enable_thinking"))
-                .or_else(|| b.get("enable_thinking"))
-                .and_then(|v| v.bool())
-                .unwrap_or(self.think);
             let mut p = chat::render(self.family, &msgs, tools, true);
             if !think && self.family == Family::ChatMl {
                 p.push_str(chat::NO_THINK);
@@ -519,10 +598,13 @@ impl Server {
                 _ => return error(stream, 400, "prompt is required"),
             }
         };
-        let p = match params(&b, is_chat) {
+        let mut p = match params(&b, is_chat) {
             Ok(p) => p,
             Err(e) => return error(stream, 400, &e),
         };
+        p.constraint = shape.constraint;
+        let prefill = shape.prefill;
+        prompt.push_str(prefill);
         if p.echo && p.logprobs.is_some() {
             // A prompt cut to fit the context would be scored as another text.
             let n = self.tok.encode(&prompt, true).len();
@@ -605,7 +687,7 @@ impl Server {
                 return;
             }
             let choice = if is_chat {
-                let r = chat::parse_reply(&o.text, !tools.is_empty());
+                let r = chat::parse_reply(&format!("{prefill}{}", o.text), !tools.is_empty());
                 let mut msg = vec![("role", Json::s("assistant")), ("content", if r.content.is_empty() && !r.tool_calls.is_empty() { Json::Null } else { Json::s(&r.content) })];
                 if !r.reasoning.is_empty() {
                     msg.push(("reasoning_content", Json::s(&r.reasoning)));
@@ -684,8 +766,10 @@ impl Server {
                     think = false;
                     ("reasoning_content", r)
                 } else {
-                    let r = out.replace("<think>", "");
-                    streamed = so_far.len();
+                    // Hold back what may be the start of a `</think>` split over tokens.
+                    let keep = (1..8.min(out.len() + 1)).rev().find(|&k| out.is_char_boundary(out.len() - k) && "</think>".starts_with(&out[out.len() - k..])).unwrap_or(0);
+                    let r = out[..out.len() - keep].replace("<think>", "");
+                    streamed += out.len() - keep;
                     ("reasoning_content", r)
                 }
             } else {
@@ -711,7 +795,7 @@ impl Server {
         if why.get() == "client left" {
             return;
         }
-        let r = chat::parse_reply(&o.text, offered);
+        let r = chat::parse_reply(&format!("{prefill}{}", o.text), offered);
         let has_calls = !r.tool_calls.is_empty();
         if has_calls {
             let _ = stream.write_all(chunk(Json::obj(vec![("tool_calls", tool_calls_json(&r.tool_calls, true))]), None, None).as_bytes());

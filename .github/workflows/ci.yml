@@ -26,6 +26,8 @@ jobs:
           python-version: "3.12"
       - name: Oracle fixtures (gguf-py + numpy)
         run: pip install gguf==0.19.0 numpy && python scripts/make_fixtures.py
+      - name: Chat fixtures for constrained decoding
+        run: python scripts/make_chat_fixtures.py
       # Mixed-bit MLX folders (Fnords-style) and what mlx_lm generates from them:
       # `zebra import` must give the same text. MLX's CPU build is Linux only.
       - name: mlx_lm fixtures (mixed-bit Qwen 3)
@@ -74,6 +76,8 @@ jobs:
           python-version: "3.12"
       - name: Oracle fixtures (gguf-py + numpy)
         run: pip install gguf==0.19.0 numpy && python scripts/make_fixtures.py
+      - name: Chat fixtures for constrained decoding
+        run: python scripts/make_chat_fixtures.py
       - name: Cross toolchain
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q qemu-user gcc-aarch64-linux-gnu
