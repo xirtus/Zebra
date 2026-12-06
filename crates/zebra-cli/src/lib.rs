@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 

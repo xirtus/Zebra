@@ -27,6 +27,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--egm", required=True, help="path to soma's egm/ folder")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--egm-out", help="also write the trainable master file (.egm.safetensors, soma egm/egm/format.py)")
     ap.add_argument("--parity", help="also write a JSON of reference outputs for Zebra's tests")
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=0)
@@ -73,6 +74,13 @@ def main():
     w.write_tensors_to_file()
     w.close()
     print("wrote", args.out)
+    if args.egm_out:
+        from egm.format import save_struct_egm
+
+        save_struct_egm(egm, args.egm_out,
+                        train={"rule": "sweep", "wcap": 2.5, "steps": args.steps, "seed": args.seed, "data": "repr(C) only, 16-32B"},
+                        receipt={"forward_exact_16_32": acc["16-32B"], "forward_exact_64_128": acc["64-128B"]})
+        print("wrote", args.egm_out)
 
     if args.parity:
         pr = np.random.default_rng(7)
