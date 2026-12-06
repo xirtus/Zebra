@@ -58,6 +58,9 @@ jobs:
           gate="--min-speedup 2"
           [ "$RUNNER_OS" = macOS ] && gate="--min-speedup 1.5"
           [ "$RUNNER_OS" = Windows ] && gate=""
+          # The packed expert kernels on x86 need AVX-512 VNNI. Some Linux runners are AVX2
+          # only and then measure about 1.2x, like Windows: report there, do not gate.
+          if [ "$RUNNER_OS" = Linux ] && ! grep -q avx512_vnni /proc/cpuinfo; then gate=""; fi
           cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64 --reps 3 --cpu
           cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 512 --reps 5 --cpu $gate
           if [ "$RUNNER_OS" = macOS ]; then

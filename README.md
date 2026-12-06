@@ -14,6 +14,50 @@ cargo build --release
 ./target/release/zebra serve model.gguf --port 8080   # OpenAI API on http://127.0.0.1:8080/v1
 ```
 
+## At a glance: Zebra against MLX and llama.cpp
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/charts/scorecard-dark.svg">
+  <img src="assets/charts/scorecard-light.svg" alt="Zebra's speed relative to MLX on an Apple M5 GPU and to llama.cpp on the CPU. Faster: short prompts (up to 2.7 times), one chat through the server, CPU prompt reading. Slower: long prompts, several chats at once, generation after very long prompts." width="860">
+</picture>
+
+Where Zebra is ahead today, and where it is not:
+
+- **Ahead of MLX on chat-sized prompts.** A 55-token turn is read 2.7 times faster, a
+  286-token one 1.2 times faster, on the same weights and the same M5 GPU.
+- **Ahead of llama.cpp at reading prompts on the CPU**: 1.5 times on an M5 (Zebra uses
+  the SME2 matrix unit), 1.2 times on x86 with AVX-512.
+- **Level at plain generation** with both engines: one token at a time is limited by
+  memory bandwidth, and all three reach it.
+- **Behind MLX on long prompts and on several chats at once.** From about 400 tokens
+  up MLX reads faster (11 to 16% in the latest rounds), it batches three or four chats
+  better, and after a 12,000-token prompt it generates faster. These are the open
+  items, in that order; pull request 38 is the work on the first.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/charts/prompt-length-dark.svg">
+  <img src="assets/charts/prompt-length-light.svg" alt="Prompt reading speed by prompt length on an Apple M5 GPU. Zebra: 975 tokens per second at 55 tokens rising to 1,740 at 3,438 tokens. MLX: 356 at 55 tokens rising to 1,964 at 3,438 tokens. The lines cross near 400 tokens." width="860">
+</picture>
+
+How the three differ:
+
+| | llama.cpp (Ollama) | MLX (mlx-lm) | Zebra |
+|---|---|---|---|
+| Written in | C and C++ (Ollama adds Go) | C++ and Metal under Python | Rust only, kernels included; the core uses no crates |
+| What you install | Server, engine libraries, GPU runtimes | Python, the MLX framework, mlx-lm | One binary |
+| Runs without an OS C library (SexOS) | No | No | Yes: the core is `no_std` |
+| Model files | GGUF | MLX folders (safetensors) | Both: GGUF as is, MLX folders through `zebra import` |
+| Speculative decoding from the prompt | Opt-in | With a second draft model | On by default, no second model |
+| EGM organs (small solvers the model can call inside the engine) | No | No | Yes |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/charts/own-kernels-dark.svg">
+  <img src="assets/charts/own-kernels-light.svg" alt="Before and after in tokens per second: mixture-of-experts prompts 838 to 3,969 (4.7 times), Apple SME2 49 to 168 (3.4 times), speculative decoding on repeating text 39 to 94 (2.4 times)." width="860">
+</picture>
+
+The numbers behind every bar, with their ranges and methods, are in [Measured](#measured).
+The charts are drawn from those tables by `scripts/make_charts.py`.
+
 ## Why Zebra instead of Ollama
 
 Ollama is a Go server wrapped around llama.cpp, a C++ engine. Zebra is the whole
@@ -130,14 +174,6 @@ weights a token against 1724 MiB (its output and some other matrices are 6-bit).
 
 Llama 3.2 3B Q4_K_M, a 545-token prompt, 64 tokens generated, greedy.
 
-```mermaid
-xychart-beta
-    title "Prompt reading, tokens per second (higher is better)"
-    x-axis ["Zebra before SME2", "llama.cpp CPU (best)", "Zebra with SME2"]
-    y-axis "tok/s" 0 --> 180
-    bar [49, 131, 170]
-```
-
 | Engine | Prompt reading | Generation |
 |---|---|---|
 | Zebra, SME2 matrix unit | 166–170 tok/s | 30–33 tok/s |
@@ -148,17 +184,47 @@ xychart-beta
 Zebra reads prompts 1.3 to 1.9 times faster than llama.cpp's CPU path. Generation
 is level: it is limited by memory bandwidth, and both engines reach it.
 
+### Mixture-of-experts prompts (Apple M5, GPU)
+
+Granite 3.1 1B-A400M Q4_K_M (32 experts, 8 used per token). Reading a prompt one token
+at a time sends every token through its own experts; Zebra groups the tokens of a pass
+by expert and runs each expert once over its group, in tiled kernels. Same greedy text
+either way. Raw output: [docs/macq/z2b-moe-tiled](docs/macq/z2b-moe-tiled/RESULTS.md).
+
+| Prompt | One token at a time | Grouped by expert | |
+|---|---|---|---|
+| 512 tokens | 838 tok/s | 3969 tok/s | 4.7× |
+| 4096 tokens | 761 tok/s | 3075 tok/s | 4.0× |
+
+This is Zebra against its own earlier path. MLX and llama.cpp have not been measured on
+this model here yet.
+
+### EGM organs (Llama 3.2 3B, Apple M5)
+
+An organ is a small energy-based solver in a GGUF file of its own
+(`zebra serve MODEL --organ struct_layout=assets/organs/struct_layout.gguf`). The
+language model proposes, the organ settles the proposal against hard rules in 2 to 9 ms
+on the CPU. First measurement, on working out the hidden field types of a C struct from
+its offsets, size and alignment (60 tasks per row; full tables and caveats in
+[docs/organs](docs/organs/README.md)):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/charts/organ-dark.svg">
+  <img src="assets/charts/organ-light.svg" alt="Share of layout-consistent answers for 16 to 32 byte structs: Llama 3.2 3B alone 37, 22 and 13 percent with one, two and three hidden fields; with the struct-layout organ 100 percent in all three." width="860">
+</picture>
+
+| Hidden fields | Llama 3.2 3B alone | With the organ | The organ alone, random start |
+|---|---|---|---|
+| 1 | 36.7% | 100% | 100% |
+| 2 | 21.7% | 100% | 98.3% |
+| 3 | 13.3% | 100% | 91.7% |
+
+Most of the gain is the organ's own work, as the last column shows; the model's guess
+adds the most where three fields are hidden.
+
 ### x86-64 with AVX-512 VNNI (4-core cloud machine)
 
 A 1B Q4_K_M-shaped model, both engines on the same machine.
-
-```mermaid
-xychart-beta
-    title "475-token prompt, tokens per second (higher is better)"
-    x-axis ["llama.cpp", "Zebra"]
-    y-axis "tok/s" 0 --> 300
-    bar [231, 268]
-```
 
 | | llama.cpp | Zebra |
 |---|---|---|

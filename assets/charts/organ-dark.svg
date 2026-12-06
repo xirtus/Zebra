@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 268" width="860" height="268" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Struct layout answers with and without an EGM organ</title><desc>Llama 3.2 3B alone gives a layout-consistent answer 13 to 37 percent of the time; with the organ mounted, 100 percent.</desc>
+<text x="0.0" y="20.0" font-size="16" fill="#e6edf3" text-anchor="start" font-weight="600">A small solver mounted in the engine: 13 to 37% right becomes 100%</text>
+<text x="0.0" y="40.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">Share of answers that reproduce a C struct's real layout (16 to 32 byte structs, 60 tasks per row). Llama 3.2 3B, Apple M5.</text>
+<rect x="0.0" y="54.0" width="12" height="12" rx="2" fill="#6e7681"/>
+<text x="18.0" y="64.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">Llama 3.2 3B alone</text>
+<rect x="156.0" y="54.0" width="12" height="12" rx="2" fill="#338ced"/>
+<text x="174.0" y="64.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">Llama 3.2 3B + struct-layout organ</text>
+<line x1="132.0" y1="82.0" x2="132.0" y2="232.0" stroke="#e6edf3" stroke-width="1"/>
+<text x="132.0" y="250.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">0%</text>
+<line x1="299.0" y1="82.0" x2="299.0" y2="232.0" stroke="#3d444d" stroke-width="1"/>
+<text x="299.0" y="250.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">25%</text>
+<line x1="466.0" y1="82.0" x2="466.0" y2="232.0" stroke="#3d444d" stroke-width="1"/>
+<text x="466.0" y="250.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">50%</text>
+<line x1="633.0" y1="82.0" x2="633.0" y2="232.0" stroke="#3d444d" stroke-width="1"/>
+<text x="633.0" y="250.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">75%</text>
+<line x1="800.0" y1="82.0" x2="800.0" y2="232.0" stroke="#3d444d" stroke-width="1"/>
+<text x="800.0" y="250.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">100%</text>
+<text x="120.0" y="114.0" font-size="12.5" fill="#e6edf3" text-anchor="end" font-weight="400">1 hidden field</text>
+<path d="M132.0,90.0 H373.2 Q377.2,90.0 377.2,94.0 V102.0 Q377.2,106.0 373.2,106.0 H132.0 Z" fill="#6e7681"/>
+<text x="383.2" y="102.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">37%</text>
+<path d="M132.0,108.0 H796.0 Q800.0,108.0 800.0,112.0 V120.0 Q800.0,124.0 796.0,124.0 H132.0 Z" fill="#338ced"/>
+<text x="806.0" y="120.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">100%</text>
+<text x="120.0" y="162.0" font-size="12.5" fill="#e6edf3" text-anchor="end" font-weight="400">2 hidden fields</text>
+<path d="M132.0,138.0 H273.0 Q277.0,138.0 277.0,142.0 V150.0 Q277.0,154.0 273.0,154.0 H132.0 Z" fill="#6e7681"/>
+<text x="283.0" y="150.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">22%</text>
+<path d="M132.0,156.0 H796.0 Q800.0,156.0 800.0,160.0 V168.0 Q800.0,172.0 796.0,172.0 H132.0 Z" fill="#338ced"/>
+<text x="806.0" y="168.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">100%</text>
+<text x="120.0" y="210.0" font-size="12.5" fill="#e6edf3" text-anchor="end" font-weight="400">3 hidden fields</text>
+<path d="M132.0,186.0 H216.8 Q220.8,186.0 220.8,190.0 V198.0 Q220.8,202.0 216.8,202.0 H132.0 Z" fill="#6e7681"/>
+<text x="226.8" y="198.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">13%</text>
+<path d="M132.0,204.0 H796.0 Q800.0,204.0 800.0,208.0 V216.0 Q800.0,220.0 796.0,220.0 H132.0 Z" fill="#338ced"/>
+<text x="806.0" y="216.5" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">100%</text>
+</svg>
