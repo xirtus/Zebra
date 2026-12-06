@@ -488,4 +488,210 @@ PA_VARIANT(attend_naxb_128, true, false)
 PA_VARIANT(attend_naxf_128, false, true)
 PA_VARIANT(attend_naxbf_128, true, true)
 
+
+// ---------------------------------------------------------------------------------
+// The same, with each 32-key block of keys and values staged once per thread group in
+// thread group memory (rows padded to HD + 8 halves), read from there by all four SIMD
+// groups: the cache's rows of one head lie kv_heads * HD halves apart (a power of two),
+// which direct fragment loads from device memory serve badly (attend_nax: ~2 TFLOPS).
+// Queries are rounded to halves into registers once. Every SIMD group takes part in
+// each block's loads and barriers; one past its own last key skips the products.
+// ---------------------------------------------------------------------------------
+template <short HD>
+inline void pas_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
+                     constant AttArgs& a, uint3 tg, ushort sg, ushort lane, threadgroup half* Ks, threadgroup half* Vs) {
+    constexpr short TD = HD / 16;
+    constexpr short RP = HD + 8; // halves between staged rows
+    const int ntok = int(a.ntok);
+    const int tg0 = int(tg.y) * 64;
+    const int t0 = tg0 + 16 * int(sg);
+    const bool live = t0 < ntok;
+    const uint h = tg.x;
+    const uint qd = a.heads * HD;
+    const uint ko = (h / a.group) * HD;
+    const uint kvd = a.kvd;
+    const short2 sc = ps_coord(lane);
+    const float scale2 = a.scale * 1.44269504089f;
+    const int pos0 = int(a.pos0);
+
+    int qpos[2];
+    vec<half, 8> Q[TD];
+    PS_UNROLL
+    for (short i = 0; i < 2; i++) {
+        int t = t0 + int(sc.y) + 8 * i;
+        qpos[i] = pos0 + t;
+        const device float* qr = q + uint(clamp(t, 0, ntok - 1)) * qd + h * HD + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            float4 qv = *(const device float4*)(qr + d * 16);
+            PS_UNROLL
+            for (short c = 0; c < 4; c++) {
+                Q[d][i * 4 + c] = half(qv[c]);
+            }
+        }
+    }
+    const int nk_tg = pos0 + min(tg0 + 63, ntok - 1) + 1; // keys the thread group's last query sees
+    const int nkb = (nk_tg + 31) / 32;
+    const int nk = pos0 + min(t0 + 15, ntok - 1) + 1; // ... and this SIMD group's
+    const int kb_mask = (pos0 + t0) / 32;
+
+    // Staging: thread `tid` copies HD / 4 halves of key row tid / 4 (and of its value row).
+    const uint tid = uint(sg) * 32 + lane;
+    const uint sr = tid >> 2;
+    constexpr uint SEG = HD / 4;
+    const uint sc0 = (tid & 3) * SEG;
+
+    vec<float, 8> O[TD];
+    PS_UNROLL
+    for (short d = 0; d < TD; d++) {
+        O[d] = vec<float, 8>(0.0f);
+    }
+    float mx[2] = {PA_NEG, PA_NEG};
+    float sm[2] = {0.0f, 0.0f};
+
+    for (int kb = 0; kb < nkb; kb++) {
+        const int j0 = kb * 32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const int r = j0 + int(sr);
+            const bool ok = r < nk_tg;
+            const device half* kp = kc + uint(r) * kvd + ko + sc0;
+            const device half* vp = vc + uint(r) * kvd + ko + sc0;
+            PS_UNROLL
+            for (uint u = 0; u < SEG; u += 8) {
+                vec<half, 8> kv = ok ? *(const device vec<half, 8>*)(kp + u) : vec<half, 8>(0.0h);
+                vec<half, 8> vv = ok ? *(const device vec<half, 8>*)(vp + u) : vec<half, 8>(0.0h);
+                *(threadgroup vec<half, 8>*)(Ks + sr * RP + sc0 + u) = kv;
+                *(threadgroup vec<half, 8>*)(Vs + sr * RP + sc0 + u) = vv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!live || j0 >= nk) {
+            continue;
+        }
+        vec<float, 8> S0 = vec<float, 8>(0.0f), S1 = vec<float, 8>(0.0f);
+        const threadgroup half* kt = Ks + uint(sc.y) * RP + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            vec<half, 8> k0, k1;
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                half4 u0 = *(const threadgroup half4*)(kt + (8 * i) * RP + d * 16);
+                half4 u1 = *(const threadgroup half4*)(kt + (16 + 8 * i) * RP + d * 16);
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    k0[i * 4 + c] = u0[c];
+                    k1[i * 4 + c] = u1[c];
+                }
+            }
+            ps_mma<true, half>(S0, S1, Q[d], k0, k1);
+        }
+        PS_UNROLL
+        for (short c = 0; c < 8; c++) {
+            S0[c] *= scale2;
+            S1[c] *= scale2;
+        }
+        if (kb >= kb_mask) {
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    int col = j0 + int(sc.x) + c;
+                    S0[i * 4 + c] = col > qpos[i] ? PA_NEG : S0[i * 4 + c];
+                    S1[i * 4 + c] = col + 16 > qpos[i] ? PA_NEG : S1[i * 4 + c];
+                }
+            }
+        }
+        float fac[2];
+        PS_UNROLL
+        for (short i = 0; i < 2; i++) {
+            float m = max(max(max(S0[i * 4], S0[i * 4 + 1]), max(S0[i * 4 + 2], S0[i * 4 + 3])),
+                          max(max(S1[i * 4], S1[i * 4 + 1]), max(S1[i * 4 + 2], S1[i * 4 + 3])));
+            m = max(m, simd_shuffle_xor(m, ushort(1)));
+            m = max(m, simd_shuffle_xor(m, ushort(8)));
+            float mn = max(mx[i], m);
+            fac[i] = fast::exp2(mx[i] - mn);
+            mx[i] = mn;
+            float sum = 0.0f;
+            PS_UNROLL
+            for (short c = 0; c < 4; c++) {
+                float e0 = fast::exp2(S0[i * 4 + c] - mn);
+                float e1 = fast::exp2(S1[i * 4 + c] - mn);
+                S0[i * 4 + c] = e0;
+                S1[i * 4 + c] = e1;
+                sum += e0 + e1;
+            }
+            sum += simd_shuffle_xor(sum, ushort(1));
+            sum += simd_shuffle_xor(sum, ushort(8));
+            sm[i] = sm[i] * fac[i] + sum;
+        }
+        vec<half, 8> P0, P1;
+        PS_UNROLL
+        for (short c = 0; c < 8; c++) {
+            P0[c] = half(S0[c]);
+            P1[c] = half(S1[c]);
+        }
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            PS_UNROLL
+            for (short i = 0; i < 2; i++) {
+                PS_UNROLL
+                for (short c = 0; c < 4; c++) {
+                    O[d][i * 4 + c] *= fac[i];
+                }
+            }
+        }
+        const threadgroup half* vt = Vs + uint(sc.y) * RP + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d += 2) {
+            PS_UNROLL
+            for (short f = 0; f < 2; f++) {
+                vec<half, 8> v0, v1;
+                PS_UNROLL
+                for (short i = 0; i < 2; i++) {
+                    const threadgroup half* vr = vt + (16 * f + 8 * i) * RP;
+                    half4 u0 = *(const threadgroup half4*)(vr + d * 16);
+                    half4 u1 = *(const threadgroup half4*)(vr + (d + 1) * 16);
+                    PS_UNROLL
+                    for (short c = 0; c < 4; c++) {
+                        v0[i * 4 + c] = u0[c];
+                        v1[i * 4 + c] = u1[c];
+                    }
+                }
+                ps_mma<false, half>(O[d], O[d + 1], f == 0 ? P0 : P1, v0, v1);
+            }
+        }
+    }
+
+    if (!live) {
+        return;
+    }
+    PS_UNROLL
+    for (short i = 0; i < 2; i++) {
+        int t = t0 + int(sc.y) + 8 * i;
+        if (t >= ntok) {
+            continue;
+        }
+        float r = 1.0f / sm[i];
+        device float* o = out + uint(t) * qd + h * HD + uint(sc.x);
+        PS_UNROLL
+        for (short d = 0; d < TD; d++) {
+            *(device float4*)(o + d * 16) = float4(O[d][i * 4], O[d][i * 4 + 1], O[d][i * 4 + 2], O[d][i * 4 + 3]) * r;
+        }
+    }
+}
+
+#define PAS_KERNEL(NAME, HD)                                                                                         \
+    kernel void NAME(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],                       \
+                     const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],                           \
+                     constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],                   \
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {     \
+        threadgroup half Ks[32 * (HD + 8)];                                                                          \
+        threadgroup half Vs[32 * (HD + 8)];                                                                          \
+        pas_impl<HD>(q, kc, vc, out, a, tg, sg, lane, Ks, Vs);                                                       \
+    }
+
+PAS_KERNEL(attend_naxs_64, 64)
+PAS_KERNEL(attend_naxs_128, 128)
+
 #endif

@@ -116,6 +116,7 @@ struct Pipes {
     /// A prompt pass's attention in registers (`prefill.metal`, after MLX's
     /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|nax picks it.
     att_nax: Option<[Obj; 2]>,
+    att_naxs: Option<[Obj; 2]>,
     att_choice: AttChoice,
     /// Which long-pass kernel A4 products take (ZEBRA_METAL_GEMM).
     choice: GemmChoice,
@@ -186,12 +187,14 @@ impl GemmChoice {
 
 /// A prompt pass's attention: `tile` (attend_tile_*, 32 queries by 64-key blocks,
 /// scores in thread group memory), `tile64` (the same, 64 queries by 32 keys) or
-/// `nax` (attend_nax_*, 64 queries, all in registers).
+/// `nax` (attend_nax_*, 64 queries, all in registers) or `naxs` (attend_naxs_*, the
+/// same with keys and values staged in thread group memory).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttChoice {
     Tile,
     Tile64,
     Nax,
+    Naxs,
 }
 
 impl AttChoice {
@@ -201,6 +204,7 @@ impl AttChoice {
         match std::env::var("ZEBRA_METAL_ATT").as_deref() {
             Ok("nax") => AttChoice::Nax,
             Ok("tile64") => AttChoice::Tile64,
+            Ok("naxs") => AttChoice::Naxs,
             Ok("tile") | Err(_) => AttChoice::DEFAULT,
             Ok(v) => {
                 eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile or nax; using {:?}", AttChoice::DEFAULT);
@@ -656,10 +660,11 @@ impl Pipes {
             }
             Ok(p)
         };
-        let (staged, att_nax) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None) } else { Self::build_staged(dev) };
+        let (staged, att_nax, att_naxs) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None, None) } else { Self::build_staged(dev) };
         Ok(Pipes {
             staged,
             att_nax,
+            att_naxs,
             att_choice: AttChoice::from_env(),
             choice: GemmChoice::from_env(),
             mat: [
@@ -719,7 +724,7 @@ impl Pipes {
 impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
-    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>) {
+    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>, Option<[Obj; 2]>) {
         // The source compiles to nothing before Metal 4, so a compile error is a real
         // fault: always say so.
         let asked = true;
@@ -730,7 +735,7 @@ impl Pipes {
             if asked {
                 eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
             }
-            return (None, None);
+            return (None, None, None);
         }
         let pipe = |name: &str| -> Option<Obj> {
             let n = nsstring(name);
@@ -750,7 +755,8 @@ impl Pipes {
         };
         let gemm = (|| Some([pipe("mpps_a4")?, pipe("mpps2_a4")?]))();
         let att = (|| Some([pipe("attend_nax_64")?, pipe("attend_nax_128")?]))();
-        (gemm, att)
+        let atts = (|| Some([pipe("attend_naxs_64")?, pipe("attend_naxs_128")?]))();
+        (gemm, att, atts)
     }
 }
 
@@ -1814,6 +1820,11 @@ impl MetalSeq {
                             e.dispatch((m.heads, 1, 1), (256, 1, 1));
                         }
                     }
+                }
+                // Prompt passes: 64 queries a thread group, keys and values staged.
+                _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Naxs && m.pipes.att_naxs.is_some() => {
+                    e.pipeline(&m.pipes.att_naxs.as_ref().unwrap()[(hd == 128) as usize]);
+                    e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
                 }
                 // Prompt passes: 64 queries a thread group, in registers.
                 _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Nax && m.pipes.att_nax.is_some() => {
