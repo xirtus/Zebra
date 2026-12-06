@@ -51,10 +51,13 @@ jobs:
         run: |
           python scripts/make_bench_model.py "$RUNNER_TEMP/moe.gguf" --dim 1024 --heads 16 --kv 8 --experts 32 --used 8 --ff 512 --layers 4 --vocab 8000
           cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5 --cpu
+          # macOS runners (3 shared M1 cores) measured 1.89-2.07x between runs: a looser
+          # bound there catches regressions without flaking.
           gate="--min-speedup 2"
+          [ "$RUNNER_OS" = macOS ] && gate="--min-speedup 1.5"
           [ "$RUNNER_OS" = Windows ] && gate=""
           cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64 --reps 3 --cpu
-          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 512 --reps 3 --cpu $gate
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 512 --reps 5 --cpu $gate
           if [ "$RUNNER_OS" = macOS ]; then
             cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5
             cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3
