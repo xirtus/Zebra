@@ -361,6 +361,9 @@ pub trait Accel: Send {
 
 /// Everything one sequence's decoding needs between tokens.
 pub struct State {
+    /// CPU prompt chunks are this many times `Model::batch()` (at most 512): experts
+    /// over experts a token for mixture-of-experts models, else 1.
+    moe_chunk: usize,
     pub ctx: usize,
     pub pos: usize,
     x: Vec<f32>,
@@ -422,7 +425,9 @@ impl State {
 
     /// Prompt tokens read per pass.
     pub fn batch(&self) -> usize {
-        self.accel.as_ref().map_or_else(Model::batch, |a| a.batch())
+        // Mixture of experts: longer chunks, so each expert's grouped product (see
+        // `Model::moe_rows`) still gets about a plain chunk's worth of tokens.
+        self.accel.as_ref().map_or_else(|| (Model::batch() * self.moe_chunk).min(512).max(Model::batch()), |a| a.batch())
     }
 
     fn build(m: &Model<'_>, ctx: usize, accel: Option<Box<dyn Accel>>) -> State {
@@ -431,6 +436,7 @@ impl State {
         let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let ff = c.ff.max(c.expert_ff);
         State {
+            moe_chunk: if c.experts > 0 { (c.experts / c.experts_used.max(1)).max(1) } else { 1 },
             ctx,
             pos: 0,
             x: vec![0.0; c.dim],

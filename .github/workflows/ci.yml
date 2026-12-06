@@ -42,7 +42,8 @@ jobs:
         run: cargo run --release --locked -p zebra-cli -- bench
       # Prompt passes of mixture-of-experts layers grouped by expert against the old
       # token-by-token path. Gate: at least 2x on a Granite-1B-A400M-shaped model
-      # (32 experts, 8 a token, Q4_K/Q6_K, 4 layers). The tiny fixture fits in cache,
+      # (32 experts, 8 a token, Q4_K/Q6_K, 4 layers) at 512 tokens (64: informational,
+      # one short chunk gives each expert only ~16 tokens). The tiny fixture fits in cache,
       # so there the two paths read weights equally fast: informational only. The
       # gate needs the packed panel kernels (AVX-512 VNNI, NEON SDOT); the Windows
       # runner has only AVX2, where both paths are compute-bound (~1.25x): informational.
@@ -52,7 +53,8 @@ jobs:
           cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5 --cpu
           gate="--min-speedup 2"
           [ "$RUNNER_OS" = Windows ] && gate=""
-          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3 --cpu $gate
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64 --reps 3 --cpu
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 512 --reps 3 --cpu $gate
           if [ "$RUNNER_OS" = macOS ]; then
             cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5
             cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3
