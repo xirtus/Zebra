@@ -333,9 +333,10 @@ fn run(path: &str, o: Opts) {
     let mut out = std::io::stdout().lock();
     // Echo the prompt as the model sees it as text (control tokens are not printed).
     let _ = out.write_all(tok.decode(&ids).as_bytes());
+    // Timed from here, as mlx_lm.generate times its prompt: after tokenizing.
     let t1 = Instant::now();
     let mut first: Option<Instant> = None;
-    let o2 = session.complete(&pool, &o.prompt, &p, |piece| {
+    let o2 = session.complete_ids(&pool, ids.clone(), &p, |piece| {
         first.get_or_insert_with(Instant::now);
         let _ = out.write_all(piece.as_bytes());
         let _ = out.flush();
