@@ -363,16 +363,20 @@ struct AttArgs {
 // Queries are rounded to halves into registers once. Every SIMD group takes part in
 // each block's loads and barriers; one past its own last key skips the products.
 // ---------------------------------------------------------------------------------
-template <short HD>
+// GQ: a thread group per key head and 64 queries, with 4 SIMD groups for each of
+// the key head's `group` query heads (4 * group SIMD groups): each staged block of
+// keys and values serves all of them, so it is read from memory once, not `group`
+// times. Without GQ a thread group per query head.
+template <short HD, bool GQ>
 inline void pas_impl(const device float* q, const device half* kc, const device half* vc, device float* out,
                      constant AttArgs& a, uint3 tg, ushort sg, ushort lane, threadgroup half* Ks, threadgroup half* Vs) {
     constexpr short TD = HD / 16;
     constexpr short RP = HD + 8; // halves between staged rows
     const int ntok = int(a.ntok);
     const int tg0 = int(tg.y) * 64;
-    const int t0 = tg0 + 16 * int(sg);
+    const int t0 = tg0 + 16 * int(GQ ? sg & 3 : sg);
     const bool live = t0 < ntok;
-    const uint h = tg.x;
+    const uint h = GQ ? tg.x * a.group + uint(sg >> 2) : tg.x;
     const uint qd = a.heads * HD;
     const uint ko = (h / a.group) * HD;
     const uint kvd = a.kvd;
@@ -418,7 +422,7 @@ inline void pas_impl(const device float* q, const device half* kc, const device 
     for (int kb = 0; kb < nkb; kb++) {
         const int j0 = kb * 32;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (tid < 128) {
             const int r = j0 + int(sr);
             const bool ok = r < nk_tg;
             const device half* kp = kc + uint(r) * kvd + ko + sc0;
@@ -547,17 +551,19 @@ inline void pas_impl(const device float* q, const device half* kc, const device 
     }
 }
 
-#define PAS_KERNEL(NAME, HD)                                                                                         \
+#define PAS_KERNEL(NAME, HD, GQ)                                                                                         \
     kernel void NAME(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],                       \
                      const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],                           \
                      constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],                   \
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {     \
         threadgroup half Ks[32 * (HD + 8)];                                                                          \
         threadgroup half Vs[32 * (HD + 8)];                                                                          \
-        pas_impl<HD>(q, kc, vc, out, a, tg, sg, lane, Ks, Vs);                                                       \
+        pas_impl<HD, GQ>(q, kc, vc, out, a, tg, sg, lane, Ks, Vs);                                                   \
     }
 
-PAS_KERNEL(attend_naxs_64, 64)
-PAS_KERNEL(attend_naxs_128, 128)
+PAS_KERNEL(attend_naxs_64, 64, false)
+PAS_KERNEL(attend_naxs_128, 128, false)
+PAS_KERNEL(attend_naxg_64, 64, true)
+PAS_KERNEL(attend_naxg_128, 128, true)
 
 #endif

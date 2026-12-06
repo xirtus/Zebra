@@ -176,6 +176,9 @@ struct Pipes {
     /// A prompt pass's attention in registers (`prefill.metal`, after MLX's
     /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|naxs picks it.
     att_naxs: Option<[Obj; 2]>,
+    /// The same with a thread group per key head (all its query heads share each
+    /// staged block), and the most threads its pipelines take a thread group.
+    att_naxg: Option<([Obj; 2], usize)>,
     att_choice: AttChoice,
     /// Which long-pass kernel A4 products take (ZEBRA_METAL_GEMM).
     choice: GemmChoice,
@@ -264,6 +267,7 @@ impl GemmChoice {
 pub enum AttChoice {
     Tile,
     Naxs,
+    Naxg,
 }
 
 impl AttChoice {
@@ -272,10 +276,11 @@ impl AttChoice {
     fn from_env() -> AttChoice {
         match std::env::var("ZEBRA_METAL_ATT").as_deref() {
             Ok("naxs") => AttChoice::Naxs,
+            Ok("naxg") => AttChoice::Naxg,
             Ok("tile") => AttChoice::Tile,
             Err(_) => AttChoice::DEFAULT,
             Ok(v) => {
-                eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile or nax; using {:?}", AttChoice::DEFAULT);
+                eprintln!("[zebra] ZEBRA_METAL_ATT={v}: not tile, naxs or naxg; using {:?}", AttChoice::DEFAULT);
                 AttChoice::DEFAULT
             }
         }
@@ -827,11 +832,12 @@ impl Pipes {
             }
             Ok(p)
         };
-        let (staged, att_naxs, fused) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None, None) } else { Self::build_staged(dev) };
+        let (staged, att_naxs, fused, att_naxg) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None, None, None) } else { Self::build_staged(dev) };
         let fused = fused.filter(|_| std::env::var("ZEBRA_METAL_FUSE").as_deref() != Ok("0"));
         Ok(Pipes {
             staged,
             fused,
+            att_naxg,
             att_naxs,
             att_choice: AttChoice::from_env(),
             choice: GemmChoice::from_env(),
@@ -899,7 +905,8 @@ impl Pipes {
 impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
-    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>, Option<Obj>) {
+    #[allow(clippy::type_complexity)]
+    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>, Option<Obj>, Option<([Obj; 2], usize)>) {
         // The source compiles to nothing before Metal 4, so a compile error is a real
         // fault: always say so.
         let asked = true;
@@ -910,7 +917,7 @@ impl Pipes {
             if asked {
                 eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
             }
-            return (None, None, None);
+            return (None, None, None, None);
         }
         let pipe = |name: &str| -> Option<Obj> {
             let n = nsstring(name);
@@ -931,7 +938,11 @@ impl Pipes {
         let gemm = (|| Some([pipe("mpps_a4")?, pipe("mpps2_a4")?]))();
         let atts = (|| Some([pipe("attend_naxs_64")?, pipe("attend_naxs_128")?]))();
         let fused = pipe("mppsf_a4");
-        (gemm, atts, fused)
+        let naxg = (|| Some([pipe("attend_naxg_64")?, pipe("attend_naxg_128")?]))().map(|p| {
+            let most = p.iter().map(|p| msg!(usize; p.0, sel("maxTotalThreadsPerThreadgroup"))).min().unwrap_or(0);
+            (p, most)
+        });
+        (gemm, atts, fused, naxg)
     }
 }
 
@@ -2288,8 +2299,19 @@ impl MetalSeq {
                         }
                     }
                 }
+                // The same, a thread group per key head: 4 SIMD groups a query head.
+                _ if n >= 16
+                    && (hd == 64 || hd == 128)
+                    && m.pipes.att_choice == AttChoice::Naxg
+                    && m.heads % m.kv_heads == 0
+                    && m.pipes.att_naxg.as_ref().is_some_and(|(_, most)| m.heads / m.kv_heads * 128 <= *most) =>
+                {
+                    let group = m.heads / m.kv_heads;
+                    e.pipeline(&m.pipes.att_naxg.as_ref().unwrap().0[(hd == 128) as usize]);
+                    e.dispatch((m.kv_heads, n.div_ceil(64), 1), (32, 4 * group, 1));
+                }
                 // Prompt passes: 64 queries a thread group, keys and values staged.
-                _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice == AttChoice::Naxs && m.pipes.att_naxs.is_some() => {
+                _ if n >= 16 && (hd == 64 || hd == 128) && m.pipes.att_choice != AttChoice::Tile && m.pipes.att_naxs.is_some() => {
                     e.pipeline(&m.pipes.att_naxs.as_ref().unwrap()[(hd == 128) as usize]);
                     e.dispatch((m.heads, n.div_ceil(64), 1), (32, 4, 1));
                 }
@@ -2739,6 +2761,7 @@ pub fn bench_att(name: &str, heads: usize, kv_heads: usize, hd: usize, pos0: usi
             };
             let att = AttArgs { heads: heads as u32, group: (heads / kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos0 as u32, ctx: keys as u32, scale: 1.0 / (hd as f32).sqrt(), ntok: n as u32 };
             let per = if name.starts_with("attend_tile_") { 32 } else { 64 };
+            let grouped = name.starts_with("attend_naxg_");
             let mut secs = Vec::new();
             for i in 0..reps.max(1) + 2 {
                 let e = Enc::begin(queue.0, &sels, false);
@@ -2748,7 +2771,11 @@ pub fn bench_att(name: &str, heads: usize, kv_heads: usize, hd: usize, pos0: usi
                 e.buf(2, &vc, 0);
                 e.buf(4, &out, 0);
                 e.args(5, &att);
-                e.dispatch((heads, n.div_ceil(per), 1), (32, 4, 1));
+                if grouped {
+                    e.dispatch((kv_heads, n.div_ceil(per), 1), (32, 4 * (heads / kv_heads), 1));
+                } else {
+                    e.dispatch((heads, n.div_ceil(per), 1), (32, 4, 1));
+                }
                 let cb = e.commit();
                 wait(&cb);
                 if i >= 2 {
