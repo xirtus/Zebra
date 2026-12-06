@@ -44,6 +44,20 @@ pub fn exact() -> bool {
     EXACT.load(Ordering::Relaxed) != 0
 }
 
+static MOE_PER_TOKEN: AtomicU32 = AtomicU32::new(0);
+
+/// Runs prompt passes of mixture-of-experts layers token by token (the old path:
+/// every chosen expert read once per token) instead of grouped by expert. For A/B
+/// runs and tests.
+pub fn set_moe_per_token(on: bool) {
+    MOE_PER_TOKEN.store(on as u32, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn moe_per_token() -> bool {
+    MOE_PER_TOKEN.load(Ordering::Relaxed) != 0
+}
+
 static NO_AVX512: AtomicU32 = AtomicU32::new(0);
 static NO_SME: AtomicU32 = AtomicU32::new(0);
 

@@ -598,7 +598,8 @@ pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     }
 }
 
-fn ln(x: f64) -> f64 {
+/// Natural log for positive finite x (series; used off the hot path).
+pub fn ln(x: f64) -> f64 {
     // x = m * 2^e with m in [1,2); ln m by atanh series.
     let bits = x.to_bits();
     let e = ((bits >> 52) & 0x7ff) as i64 - 1023;

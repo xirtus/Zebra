@@ -26,12 +26,44 @@ jobs:
           python-version: "3.12"
       - name: Oracle fixtures (gguf-py + numpy)
         run: pip install gguf==0.19.0 numpy && python scripts/make_fixtures.py
+      - name: Chat fixtures for constrained decoding
+        run: python scripts/make_chat_fixtures.py
+      # Mixed-bit MLX folders (Fnords-style) and what mlx_lm generates from them:
+      # `zebra import` must give the same text. MLX's CPU build is Linux only.
+      - name: mlx_lm fixtures (mixed-bit Qwen 3)
+        if: runner.os == 'Linux'
+        run: |
+          pip install "mlx[cpu]==0.32.5" "mlx-lm==0.32.2"
+          python scripts/make_mlx_fixtures.py
+          echo "ZEBRA_MLX_FIXTURES_REQUIRED=1" >> "$GITHUB_ENV"
       - name: Tests
         env:
           ZEBRA_FIXTURES_REQUIRED: "1"
         run: cargo test --release --locked
       - name: Bench (informational)
         run: cargo run --release --locked -p zebra-cli -- bench
+      # Prompt passes of mixture-of-experts layers grouped by expert against the old
+      # token-by-token path. Gate: at least 2x on a Granite-1B-A400M-shaped model
+      # (32 experts, 8 a token, Q4_K/Q6_K, 4 layers) at 512 tokens (64: informational,
+      # one short chunk gives each expert only ~16 tokens). The tiny fixture fits in cache,
+      # so there the two paths read weights equally fast: informational only. The
+      # gate needs the packed panel kernels (AVX-512 VNNI, NEON SDOT); the Windows
+      # runner has only AVX2, where both paths are compute-bound (~1.25x): informational.
+      - name: MoE prompt bench (grouped vs per token)
+        run: |
+          python scripts/make_bench_model.py "$RUNNER_TEMP/moe.gguf" --dim 1024 --heads 16 --kv 8 --experts 32 --used 8 --ff 512 --layers 4 --vocab 8000
+          cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5 --cpu
+          # macOS runners (3 shared M1 cores) measured 1.89-2.07x between runs: a looser
+          # bound there catches regressions without flaking.
+          gate="--min-speedup 2"
+          [ "$RUNNER_OS" = macOS ] && gate="--min-speedup 1.5"
+          [ "$RUNNER_OS" = Windows ] && gate=""
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64 --reps 3 --cpu
+          cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 512 --reps 5 --cpu $gate
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo run --release --locked -p zebra-cli -- moe-bench crates/zebra/tests/fixtures/tiny-moe.gguf --tokens 64,512 --reps 5
+            cargo run --release --locked -p zebra-cli -- moe-bench "$RUNNER_TEMP/moe.gguf" --tokens 64,512 --reps 3
+          fi
 
   arm-qemu:
     # AArch64 under QEMU with SME (512-bit streaming vectors) and SDOT: the SME
@@ -44,6 +76,8 @@ jobs:
           python-version: "3.12"
       - name: Oracle fixtures (gguf-py + numpy)
         run: pip install gguf==0.19.0 numpy && python scripts/make_fixtures.py
+      - name: Chat fixtures for constrained decoding
+        run: python scripts/make_chat_fixtures.py
       - name: Cross toolchain
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q qemu-user gcc-aarch64-linux-gnu

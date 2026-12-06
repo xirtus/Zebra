@@ -5,6 +5,12 @@ speed runs where no real model can be downloaded (the cloud CI). Its text is noi
 only the shapes, formats and byte counts are real.
 
   python3 scripts/make_bench_model.py OUT.gguf [--layers N] [--vocab N]
+
+With --experts the feed-forward is a mixture of experts (Mixtral-style llama), e.g.
+Granite 3.1 1B-A400M's shape, for prompt speed runs of the routed experts:
+
+  python3 scripts/make_bench_model.py moe.gguf --dim 1024 --heads 16 --kv 8 \
+      --experts 32 --used 8 --ff 512 --layers 4 --vocab 8000
 """
 import argparse
 import os
@@ -39,6 +45,8 @@ def main():
     p.add_argument("--heads", type=int, default=32)
     p.add_argument("--kv", type=int, default=8)
     p.add_argument("--vocab", type=int, default=32000)
+    p.add_argument("--experts", type=int, default=0, help="experts a layer (0: dense)")
+    p.add_argument("--used", type=int, default=8, help="experts a token")
     a = p.parse_args()
     hd = a.dim // a.heads
     w = gguf.GGUFWriter(a.out, "llama")
@@ -50,6 +58,9 @@ def main():
     w.add_head_count_kv(a.kv)
     w.add_layer_norm_rms_eps(1e-5)
     w.add_rope_freq_base(500000.0)
+    if a.experts:
+        w.add_expert_count(a.experts)
+        w.add_expert_used_count(a.used)
     pieces = ["<unk>", "<s>", "</s>"] + [f"<0x{b:02X}>" for b in range(256)]
     types = [2, 3, 3] + [6] * 256
     letters = "▁abcdefghijklmnopqrstuvwxyz"
@@ -74,6 +85,13 @@ def main():
         w.add_tensor(n("attn_v.weight"), blocks(T.Q6_K, a.kv * hd, a.dim), raw_dtype=T.Q6_K)
         w.add_tensor(n("attn_output.weight"), blocks(T.Q4_K, a.dim, a.heads * hd), raw_dtype=T.Q4_K)
         w.add_tensor(n("ffn_norm.weight"), np.ones(a.dim, np.float32))
+        if a.experts:
+            ne = a.experts
+            w.add_tensor(n("ffn_gate_inp.weight"), RNG.standard_normal((ne, a.dim)).astype(np.float32))
+            w.add_tensor(n("ffn_gate_exps.weight"), blocks(T.Q4_K, ne * a.ff, a.dim).reshape(ne, a.ff, -1), raw_dtype=T.Q4_K)
+            w.add_tensor(n("ffn_up_exps.weight"), blocks(T.Q4_K, ne * a.ff, a.dim).reshape(ne, a.ff, -1), raw_dtype=T.Q4_K)
+            w.add_tensor(n("ffn_down_exps.weight"), blocks(T.Q6_K, ne * a.dim, a.ff).reshape(ne, a.dim, -1), raw_dtype=T.Q6_K)
+            continue
         w.add_tensor(n("ffn_gate.weight"), blocks(T.Q4_K, a.ff, a.dim), raw_dtype=T.Q4_K)
         w.add_tensor(n("ffn_up.weight"), blocks(T.Q4_K, a.ff, a.dim), raw_dtype=T.Q4_K)
         w.add_tensor(n("ffn_down.weight"), blocks(T.Q6_K, a.dim, a.ff), raw_dtype=T.Q6_K)

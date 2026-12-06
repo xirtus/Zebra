@@ -6,6 +6,7 @@
 //! only the small norm vectors are copied out as f32.
 
 use crate::gguf::Gguf;
+use crate::lora::{self, Mount, Target};
 use crate::ops::{self, Mat, Pool, RopeKind};
 use crate::quant::{self, Act, GgmlType};
 use crate::{Error, Result};
@@ -34,6 +35,19 @@ pub struct Config {
     pub experts_used: usize,
     pub expert_ff: usize,
     pub expert_norm: bool,
+    /// Attention logits are `scale * q.k`: `1/sqrt(head_dim)`, or the file's
+    /// `attention.scale` (Granite).
+    pub attn_scale: f32,
+    /// Token embeddings are multiplied by this (1 for most models). Granite's
+    /// `embedding_scale` divided by its `residual_scale`, see `residual_scale`.
+    pub embed_scale: f32,
+    /// Granite adds each block's output times this. Zebra runs the residual stream
+    /// divided by it instead (RMS norms see the same direction; `eps` is divided by
+    /// its square), so no pass needs it: kept for information. 1 for other models.
+    pub residual_scale: f32,
+    /// Granite divides the logits by this; folded into the output norm at load. 1
+    /// for other models.
+    pub logit_scale: f32,
 }
 
 pub enum Ffn<'a> {
@@ -80,7 +94,7 @@ impl Config {
     pub fn from_gguf(g: &Gguf<'_>) -> Result<Config> {
         let arch = g.get("general.architecture").and_then(|v| v.as_str()).ok_or_else(|| Error::Key("general.architecture".into()))?;
         let rope = match arch {
-            "llama" => RopeKind::Normal,
+            "llama" | "granite" | "granitemoe" => RopeKind::Normal,
             "qwen2" | "qwen3" | "qwen3moe" => RopeKind::Neox,
             other => return Err(Error::Key(format!("general.architecture = {other} (not supported yet)"))),
         };
@@ -102,6 +116,10 @@ impl Config {
             .tensor("token_embd.weight")
             .map(|t| t.dims[1] as usize)
             .ok_or_else(|| Error::Tensor("token_embd.weight".into()))?;
+        let granite = matches!(arch, "granite" | "granitemoe");
+        let gf = |k: &str| if granite { key_f_or(g, &p(k), 1.0) } else { 1.0 };
+        let residual_scale = gf("residual_scale");
+        let eps = key_f_or(g, &p("attention.layer_norm_rms_epsilon"), 1e-5) / (residual_scale * residual_scale);
         Ok(Config {
             arch: arch.into(),
             dim,
@@ -112,7 +130,7 @@ impl Config {
             ff: key_u_or(g, &p("feed_forward_length"), 0),
             vocab,
             ctx_train: key_u_or(g, &p("context_length"), 2048),
-            eps: key_f_or(g, &p("attention.layer_norm_rms_epsilon"), 1e-5),
+            eps,
             rope_base: key_f_or(g, &p("rope.freq_base"), 10000.0),
             rope_dim: key_u_or(g, &p("rope.dimension_count"), head_dim),
             rope,
@@ -120,6 +138,13 @@ impl Config {
             experts_used: key_u_or(g, &p("expert_used_count"), 0),
             expert_ff: key_u_or(g, &p("expert_feed_forward_length"), key_u_or(g, &p("feed_forward_length"), 0)),
             expert_norm: g.get(&p("expert_weights_norm")).and_then(|v| v.as_bool()).unwrap_or(true),
+            attn_scale: match g.get(&p("attention.scale")).and_then(|v| v.as_f32()) {
+                Some(v) if granite => v,
+                _ => 1.0 / ops::libm_sqrt(head_dim as f32),
+            },
+            embed_scale: gf("embedding_scale") / residual_scale,
+            residual_scale,
+            logit_scale: gf("logit_scale"),
         })
     }
 }
@@ -198,7 +223,15 @@ impl<'a> Model<'a> {
         }
         let factors = opt_vecf(g, "rope_freqs.weight", cfg.rope_dim / 2)?;
         let freqs = ops::rope_freqs(cfg.rope_dim, cfg.rope_base, factors.as_deref());
-        Ok(Model { embed, out_norm: vecf(g, "output_norm.weight", d)?, output, layers, freqs, cfg })
+        let mut out_norm = vecf(g, "output_norm.weight", d)?;
+        if cfg.logit_scale != 1.0 {
+            out_norm.iter_mut().for_each(|w| *w /= cfg.logit_scale);
+        }
+        if cfg.residual_scale != 1.0 && layers.iter().any(|l| l.q_norm.is_some() || l.k_norm.is_some()) {
+            // q/k norms are not on the residual stream: they would need the plain eps.
+            return Err(Error::Key("residual_scale with q/k norms (not supported yet)".into()));
+        }
+        Ok(Model { embed, out_norm, output, layers, freqs, cfg })
     }
 
     /// Rearranges the dense matrices for batched reading (prompts, speculative
@@ -209,8 +242,9 @@ impl<'a> Model<'a> {
         let mut mats: Vec<&mut Mat<'a>> = Vec::new();
         for l in self.layers.iter_mut() {
             mats.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
-            if let Ffn::Dense { gate, up, down } = &mut l.ffn {
-                mats.extend([gate, up, down]);
+            match &mut l.ffn {
+                Ffn::Dense { gate, up, down } => mats.extend([gate, up, down]),
+                Ffn::Moe { gate, up, down, .. } => mats.extend(gate.iter_mut().chain(up.iter_mut()).chain(down.iter_mut())),
             }
         }
         mats.push(&mut self.output);
@@ -258,10 +292,11 @@ impl<'a> Model<'a> {
             for m in [&l.wq, &l.wk, &l.wv, &l.wo] {
                 take(m);
             }
-            if let Ffn::Dense { gate, up, down } = &l.ffn {
-                for m in [gate, up, down] {
-                    take(m);
-                }
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => [gate, up, down].into_iter().for_each(&mut take),
+                // Experts too (the router stays: it is small and read by the CPU's
+                // routing either way).
+                Ffn::Moe { gate, up, down, .. } => gate.iter().chain(up).chain(down).for_each(&mut take),
             }
         }
         take(&self.output);
@@ -318,10 +353,21 @@ pub trait Accel: Send {
     /// that grows its cache as the text gets longer may make room for them at once,
     /// keeping positions `0..keep`.
     fn reserve(&mut self, _need: usize, _keep: usize) {}
+    /// Runs the passes that follow with `set` of adapters (empty: the bare model):
+    /// after every corrected matrix's product the device adds
+    /// `adapter.scale * mount.scale * B (A x)`, as the CPU passes do. The keys and
+    /// values the device holds came from the set before; the caller starts the
+    /// sequence again. A device without a side path refuses a set that is not empty.
+    fn mount(&mut self, set: &[Mount]) -> core::result::Result<(), &'static str> {
+        if set.is_empty() { Ok(()) } else { Err("this device takes no adapters (start with --cpu)") }
+    }
 }
 
 /// Everything one sequence's decoding needs between tokens.
 pub struct State {
+    /// CPU prompt chunks are this many times `Model::batch()` (at most 512): experts
+    /// over experts a token for mixture-of-experts models, else 1.
+    moe_chunk: usize,
     pub ctx: usize,
     pub pos: usize,
     x: Vec<f32>,
@@ -347,6 +393,10 @@ pub struct State {
     pub expert_hits: Vec<u32>,
     /// Set by [`State::with_accel`]: the device that runs this sequence.
     accel: Option<Box<dyn Accel>>,
+    /// The adapters this sequence runs with (see [`State::mount`]).
+    lora: Vec<Mount>,
+    /// Scratch for the adapters' side path.
+    lora_z: Vec<f32>,
 }
 
 impl State {
@@ -377,7 +427,6 @@ impl State {
         }
     }
 
-    /// Prompt tokens read per pass.
     /// Tells the device that positions up to `need` (at most the context) are coming.
     pub fn reserve(&mut self, need: usize) {
         let (pos, need) = (self.pos, need.min(self.ctx));
@@ -386,8 +435,11 @@ impl State {
         }
     }
 
+    /// Prompt tokens read per pass.
     pub fn batch(&self) -> usize {
-        self.accel.as_ref().map_or_else(Model::batch, |a| a.batch())
+        // Mixture of experts: longer chunks, so each expert's grouped product (see
+        // `Model::moe_rows`) still gets about a plain chunk's worth of tokens.
+        self.accel.as_ref().map_or_else(|| (Model::batch() * self.moe_chunk).min(512).max(Model::batch()), |a| a.batch())
     }
 
     fn build(m: &Model<'_>, ctx: usize, accel: Option<Box<dyn Accel>>) -> State {
@@ -396,6 +448,7 @@ impl State {
         let (qd, kvd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let ff = c.ff.max(c.expert_ff);
         State {
+            moe_chunk: if c.experts > 0 { (c.experts / c.experts_used.max(1)).max(1) } else { 1 },
             ctx,
             pos: 0,
             x: vec![0.0; c.dim],
@@ -417,7 +470,28 @@ impl State {
             logits: vec![0.0; c.vocab],
             expert_hits: vec![0; c.layers * c.experts],
             accel,
+            lora: Vec::new(),
+            lora_z: Vec::new(),
         }
+    }
+
+    /// Runs this sequence with `set` (empty: the bare model) from the next token
+    /// on. Keys and values computed under another set are another model's: the
+    /// caller starts the sequence again (`reset`) when the set changes, as
+    /// [`crate::session::Session::mount`] does. A sequence that runs on a device
+    /// hands the set to it; `Err` (the set before stays) when the device cannot
+    /// run it.
+    pub fn mount(&mut self, set: Vec<Mount>) -> core::result::Result<(), &'static str> {
+        if let Some(a) = self.accel.as_mut() {
+            a.mount(&set)?;
+        }
+        self.lora = set;
+        Ok(())
+    }
+
+    /// The adapters this sequence runs with.
+    pub fn mounted(&self) -> &[Mount] {
+        &self.lora
     }
 
     pub fn reset(&mut self) {
@@ -599,12 +673,20 @@ fn add_bias(x: &mut [f32], b: &Option<Vec<f32>>) {
 }
 
 impl Model<'_> {
+    /// Token `tok`'s embedding (times `cfg.embed_scale`) in `out`.
+    pub fn embed_row(&self, tok: u32, out: &mut [f32]) {
+        self.embed.row_f32(tok as usize, out);
+        if self.cfg.embed_scale != 1.0 {
+            out.iter_mut().for_each(|v| *v *= self.cfg.embed_scale);
+        }
+    }
+
     /// Runs one token at `s.pos` and advances; logits land in `s.logits`.
     pub fn forward<'s>(&self, pool: &dyn Pool, s: &'s mut State, token: u32) -> &'s [f32] {
         let c = &self.cfg;
         assert!(s.pos < s.ctx, "context full");
         if let Some(a) = s.accel.as_mut() {
-            self.embed.row_f32(token as usize, &mut s.x);
+            self.embed_row(token, &mut s.x);
             a.run(s.pos, &s.x, None, Some(&mut s.logits));
             s.pos += 1;
             return &s.logits;
@@ -612,7 +694,7 @@ impl Model<'_> {
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
         let group = c.heads / c.kv_heads;
         let pos = s.pos;
-        self.embed.row_f32(token as usize, &mut s.x);
+        self.embed_row(token, &mut s.x);
         for (li, l) in self.layers.iter().enumerate() {
             // Attention.
             ops::rmsnorm(&mut s.xb, &s.x, &l.attn_norm, c.eps);
@@ -620,6 +702,11 @@ impl Model<'_> {
             ops::matvec(pool, &l.wq, &mut s.a_dim, &mut s.q);
             ops::matvec(pool, &l.wk, &mut s.a_dim, &mut s.k);
             ops::matvec(pool, &l.wv, &mut s.a_dim, &mut s.v);
+            if !s.lora.is_empty() {
+                lora::add(&s.lora, li, Target::Q, &s.a_dim.f, &mut s.q, &mut s.lora_z);
+                lora::add(&s.lora, li, Target::K, &s.a_dim.f, &mut s.k, &mut s.lora_z);
+                lora::add(&s.lora, li, Target::V, &s.a_dim.f, &mut s.v, &mut s.lora_z);
+            }
             add_bias(&mut s.q, &l.bq);
             add_bias(&mut s.k, &l.bk);
             add_bias(&mut s.v, &l.bv);
@@ -643,7 +730,7 @@ impl Model<'_> {
                 let scores = P(s.scores.as_mut_ptr());
                 let out = P(s.att_out.as_mut_ptr());
                 let ctx = s.ctx;
-                let scale = 1.0 / ops::libm_sqrt(hd as f32);
+                let scale = c.attn_scale;
                 let head = |h: usize| {
                     let (scores, out) = (scores, out);
                     // SAFETY: head `h` owns scores[h*ctx..] and att_out[h*hd..].
@@ -657,6 +744,7 @@ impl Model<'_> {
             }
             s.a_q.set(&s.att_out);
             ops::matvec(pool, &l.wo, &mut s.a_q, &mut s.xb);
+            lora::add(&s.lora, li, Target::O, &s.a_q.f, &mut s.xb, &mut s.lora_z);
             for i in 0..c.dim {
                 s.x[i] += s.xb[i];
             }
@@ -665,7 +753,7 @@ impl Model<'_> {
             s.a_dim.set(&s.xb);
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    self.swiglu(pool, s, gate, up, down, c.ff);
+                    self.swiglu(pool, s, gate, up, down, c.ff, Some(li));
                     for i in 0..c.dim {
                         s.x[i] += s.xb[i];
                     }
@@ -733,7 +821,30 @@ impl Model<'_> {
         all
     }
 
+    /// Runs `tokens` like `prefill` and returns what the last layer leaves for every
+    /// one of them, after the output norm (`tokens.len() * dim`): the vectors text
+    /// embeddings are pooled from. The output layer is not run, so `s.logits` keeps
+    /// what it had. On the CPU only: `None` for a state that runs on a device, which
+    /// hands out logits and nothing before them.
+    pub fn hidden(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32]) -> Option<Vec<f32>> {
+        if s.accel.is_some() {
+            return None;
+        }
+        let d = self.cfg.dim;
+        let mut out = vec![0f32; tokens.len() * d];
+        for (toks, o) in tokens.chunks(Model::batch()).zip(out.chunks_mut(Model::batch() * d)) {
+            self.chunk(pool, s, toks, None, false, Some(o));
+        }
+        Some(out)
+    }
+
     fn prefill_chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool) {
+        self.chunk(pool, s, tokens, all, logits, None)
+    }
+
+    /// One pass over `tokens`. `all`: every token's logits; `logits`: the last
+    /// token's, in `s.logits`; `hidden`: every token's normed last-layer vector (CPU).
+    fn chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool, hidden: Option<&mut [f32]>) {
         let c = &self.cfg;
         let n = tokens.len();
         if let Some(a) = s.accel.as_mut() {
@@ -741,7 +852,7 @@ impl Model<'_> {
             let d = c.dim;
             let mut x = vec![0f32; n * d];
             for (t, &tok) in tokens.iter().enumerate() {
-                self.embed.row_f32(tok as usize, &mut x[t * d..(t + 1) * d]);
+                self.embed_row(tok, &mut x[t * d..(t + 1) * d]);
             }
             match all {
                 Some(all) => {
@@ -753,7 +864,7 @@ impl Model<'_> {
             s.pos += n;
             return;
         }
-        if n == 1 {
+        if n == 1 && hidden.is_none() {
             self.forward(pool, s, tokens[0]);
             if let Some(all) = all {
                 all.copy_from_slice(&s.logits);
@@ -767,7 +878,7 @@ impl Model<'_> {
         let p0 = s.pos;
         let mut x = vec![0f32; n * d];
         for (t, &tok) in tokens.iter().enumerate() {
-            self.embed.row_f32(tok as usize, &mut x[t * d..(t + 1) * d]);
+            self.embed_row(tok, &mut x[t * d..(t + 1) * d]);
         }
         let mut xb = vec![0f32; n * d];
         let mut q = vec![0f32; n * qd];
@@ -786,12 +897,16 @@ impl Model<'_> {
             }
         };
         let mut scores = vec![0f32; c.heads * (p0 + n)];
+        let mut moe = if c.experts > 0 { Some(MoeScratch::new(c, n)) } else { None };
         for (li, l) in self.layers.iter().enumerate() {
             norm_rows(pool, &mut xb, &x, d, &l.attn_norm, c.eps);
             set(&mut acts, &xb, d);
             ops::matmat(pool, &l.wq, &mut acts, &mut q, qd);
             ops::matmat(pool, &l.wk, &mut acts, &mut k, kvd);
             ops::matmat(pool, &l.wv, &mut acts, &mut v, kvd);
+            lora::add_rows(pool, &s.lora, li, Target::Q, &acts, &mut q, qd);
+            lora::add_rows(pool, &s.lora, li, Target::K, &acts, &mut k, kvd);
+            lora::add_rows(pool, &s.lora, li, Target::V, &acts, &mut v, kvd);
             let base = li * s.ctx * kvd;
             {
                 let (qp, kp, vp) = (P(q.as_mut_ptr()), P(k.as_mut_ptr()), P(v.as_mut_ptr()));
@@ -830,7 +945,7 @@ impl Model<'_> {
                 let width = p0 + n;
                 let sp = P(scores.as_mut_ptr());
                 let op = P(att.as_mut_ptr());
-                let scale = 1.0 / ops::libm_sqrt(hd as f32);
+                let scale = c.attn_scale;
                 let head = |h: usize| {
                     let (sp, op) = (sp, op);
                     // SAFETY: head `h` owns scores[h*width..] and att[t*qd + h*hd..] for every t.
@@ -844,6 +959,7 @@ impl Model<'_> {
             }
             set(&mut acts_q, &att, qd);
             ops::matmat(pool, &l.wo, &mut acts_q, &mut xb, d);
+            lora::add_rows(pool, &s.lora, li, Target::O, &acts_q, &mut xb, d);
             add_rows(pool, &mut x, &xb, d);
             norm_rows(pool, &mut xb, &x, d, &l.ffn_norm, c.eps);
             match &l.ffn {
@@ -851,6 +967,8 @@ impl Model<'_> {
                     set(&mut acts, &xb, d);
                     ops::matmat(pool, gate, &mut acts, &mut hb, ff);
                     ops::matmat(pool, up, &mut acts, &mut hb2, ff);
+                    lora::add_rows(pool, &s.lora, li, Target::Gate, &acts, &mut hb, ff);
+                    lora::add_rows(pool, &s.lora, li, Target::Up, &acts, &mut hb2, ff);
                     {
                         // Per token, across the pool.
                         let hp = P(hb.as_mut_ptr());
@@ -865,10 +983,14 @@ impl Model<'_> {
                     }
                     set(&mut acts_ff, &hb, ff);
                     ops::matmat(pool, down, &mut acts_ff, &mut xb, d);
+                    lora::add_rows(pool, &s.lora, li, Target::Down, &acts_ff, &mut xb, d);
                     add_rows(pool, &mut x, &xb, d);
                 }
+                Ffn::Moe { .. } if !crate::cpu::moe_per_token() => {
+                    self.moe_rows(pool, s, li, l, &xb, &mut x, n, &mut acts, &mut moe);
+                }
                 Ffn::Moe { .. } => {
-                    // Experts differ per token: run the routed FFN token by token.
+                    // The old path: the routed FFN token by token.
                     for t in 0..n {
                         s.a_dim.set(&xb[t * d..(t + 1) * d]);
                         let add = self.moe_ffn(pool, s, li, l);
@@ -877,6 +999,11 @@ impl Model<'_> {
                         }
                     }
                 }
+            }
+        }
+        if let Some(h) = hidden {
+            for t in 0..n {
+                ops::rmsnorm(&mut h[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
             }
         }
         if let Some(all) = all {
@@ -895,29 +1022,82 @@ impl Model<'_> {
         s.pos += n;
     }
 
+    /// A prompt pass's routed experts, grouped by expert: every token of `xb` (rows
+    /// of `dim`) picks its experts, then each picked expert reads its weights once for
+    /// all the tokens that chose it (one batched product per matrix) instead of once a
+    /// token. Each token's sum is taken in its own pick order, as [`Self::moe_ffn`]
+    /// does, and added to `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_rows(&self, pool: &dyn Pool, s: &mut State, li: usize, l: &Layer<'_>, xb: &[f32], x: &mut [f32], n: usize, acts: &mut [Act], scratch: &mut Option<MoeScratch>) {
+        let c = &self.cfg;
+        let Ffn::Moe { router, gate, up, down } = &l.ffn else { unreachable!() };
+        let m = scratch.as_mut().expect("MoE scratch");
+        let (d, ne, k, ef) = (c.dim, c.experts, c.experts_used, c.expert_ff);
+        for (t, a) in acts.iter_mut().enumerate().take(n) {
+            a.set(&xb[t * d..(t + 1) * d]);
+        }
+        ops::matmat(pool, router, &mut acts[..n], &mut m.logits, ne);
+        // Each token's choice; then the (token, slot) pairs of each expert.
+        for list in m.by_expert.iter_mut() {
+            list.clear();
+        }
+        for t in 0..n {
+            let picked = pick_experts(&mut m.logits[t * ne..(t + 1) * ne], k);
+            let total: f32 = picked.iter().map(|p| p.1).sum();
+            for (j, &(e, w)) in picked.iter().enumerate() {
+                s.expert_hits[li * ne + e] += 1;
+                m.weight[t * k + j] = if c.expert_norm { w / total } else { w };
+                m.by_expert[e].push((t * k + j) as u32);
+            }
+        }
+        for e in 0..ne {
+            let cnt = m.by_expert[e].len();
+            if cnt == 0 {
+                continue;
+            }
+            for (i, &slot) in m.by_expert[e].iter().enumerate() {
+                let t = slot as usize / k;
+                m.acts[i].set(&xb[t * d..(t + 1) * d]);
+            }
+            ops::matmat(pool, &gate[e], &mut m.acts[..cnt], &mut m.hb, ef);
+            ops::matmat(pool, &up[e], &mut m.acts[..cnt], &mut m.hb2, ef);
+            for i in 0..cnt {
+                ops::silu_mul(&mut m.hb[i * ef..(i + 1) * ef], &m.hb2[i * ef..(i + 1) * ef]);
+                m.acts_ff[i].set(&m.hb[i * ef..(i + 1) * ef]);
+            }
+            ops::matmat(pool, &down[e], &mut m.acts_ff[..cnt], &mut m.down, d);
+            for (i, &slot) in m.by_expert[e].iter().enumerate() {
+                let slot = slot as usize;
+                m.out[slot * d..(slot + 1) * d].copy_from_slice(&m.down[i * d..(i + 1) * d]);
+            }
+        }
+        for t in 0..n {
+            let acc = &mut s.moe_acc;
+            acc.fill(0.0);
+            for j in 0..k {
+                let (w, o) = (m.weight[t * k + j], &m.out[(t * k + j) * d..(t * k + j + 1) * d]);
+                for i in 0..d {
+                    acc[i] += w * o[i];
+                }
+            }
+            for i in 0..d {
+                x[t * d + i] += acc[i];
+            }
+        }
+    }
+
     /// The routed experts for `s.a_dim`; returns the weighted sum (in `s.moe_acc`).
     fn moe_ffn<'s>(&self, pool: &dyn Pool, s: &'s mut State, li: usize, l: &Layer<'_>) -> &'s [f32] {
         let c = &self.cfg;
         let Ffn::Moe { router, gate, up, down } = &l.ffn else { unreachable!() };
         ops::matvec(pool, router, &mut s.a_dim, &mut s.router);
-        ops::softmax(&mut s.router);
-        let mut picked: Vec<(usize, f32)> = Vec::with_capacity(c.experts_used);
-        for _ in 0..c.experts_used {
-            let (mut best, mut bw) = (0, f32::NEG_INFINITY);
-            for (e, &w) in s.router.iter().enumerate() {
-                if w > bw && !picked.iter().any(|p| p.0 == e) {
-                    best = e;
-                    bw = w;
-                }
-            }
-            picked.push((best, bw));
-        }
+        let picked = pick_experts(&mut s.router, c.experts_used);
         let total: f32 = picked.iter().map(|p| p.1).sum();
         s.moe_acc.fill(0.0);
         for &(e, w) in &picked {
             s.expert_hits[li * c.experts + e] += 1;
             let w = if c.expert_norm { w / total } else { w };
-            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff);
+            self.swiglu(pool, s, &gate[e], &up[e], &down[e], c.expert_ff, None);
             for i in 0..c.dim {
                 s.moe_acc[i] += w * s.xb[i];
             }
@@ -925,12 +1105,74 @@ impl Model<'_> {
         &s.moe_acc
     }
 
-    /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`.
-    fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize) {
+    /// `xb = down(silu(gate a) * up a)` with `a = s.a_dim`; `layer` is the dense
+    /// layer whose mounted adapters apply (experts take none).
+    fn swiglu(&self, pool: &dyn Pool, s: &mut State, gate: &Mat<'_>, up: &Mat<'_>, down: &Mat<'_>, ff: usize, layer: Option<usize>) {
+        let li = layer.filter(|_| !s.lora.is_empty());
         ops::matvec(pool, gate, &mut s.a_dim, &mut s.hb[..ff]);
         ops::matvec(pool, up, &mut s.a_dim, &mut s.hb2[..ff]);
+        if let Some(li) = li {
+            lora::add(&s.lora, li, Target::Gate, &s.a_dim.f, &mut s.hb[..ff], &mut s.lora_z);
+            lora::add(&s.lora, li, Target::Up, &s.a_dim.f, &mut s.hb2[..ff], &mut s.lora_z);
+        }
         ops::silu_mul(&mut s.hb[..ff], &s.hb2[..ff]);
         s.a_ff.set(&s.hb[..ff]);
         ops::matvec(pool, down, &mut s.a_ff, &mut s.xb);
+        if let Some(li) = li {
+            lora::add(&s.lora, li, Target::Down, &s.a_ff.f, &mut s.xb, &mut s.lora_z);
+        }
+    }
+}
+
+/// Softmaxes router logits in place and picks the `k` heaviest experts, heaviest
+/// first (ties: the lower index), as (expert, probability).
+fn pick_experts(router: &mut [f32], k: usize) -> Vec<(usize, f32)> {
+    ops::softmax(router);
+    let mut picked: Vec<(usize, f32)> = Vec::with_capacity(k);
+    for _ in 0..k {
+        let (mut best, mut bw) = (0, f32::NEG_INFINITY);
+        for (e, &w) in router.iter().enumerate() {
+            if w > bw && !picked.iter().any(|p| p.0 == e) {
+                best = e;
+                bw = w;
+            }
+        }
+        picked.push((best, bw));
+    }
+    picked
+}
+
+/// Buffers for one prompt pass's grouped experts (see [`Model::moe_rows`]).
+struct MoeScratch {
+    /// Router logits, then probabilities: [token][expert].
+    logits: Vec<f32>,
+    /// Each (token, slot)'s weight in its token's sum: [token][slot].
+    weight: Vec<f32>,
+    /// Per expert, the (token * k + slot) indices that picked it, in token order.
+    by_expert: Vec<Vec<u32>>,
+    /// One expert's batch: inputs, gate and up outputs, ff inputs, down outputs.
+    acts: Vec<Act>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    acts_ff: Vec<Act>,
+    down: Vec<f32>,
+    /// Every (token, slot)'s expert output: [token][slot][dim].
+    out: Vec<f32>,
+}
+
+impl MoeScratch {
+    fn new(c: &Config, n: usize) -> Self {
+        let (d, ne, k, ef) = (c.dim, c.experts, c.experts_used, c.expert_ff);
+        MoeScratch {
+            logits: vec![0.0; n * ne],
+            weight: vec![0.0; n * k],
+            by_expert: (0..ne).map(|_| Vec::with_capacity(n)).collect(),
+            acts: (0..n).map(|_| Act::new(d)).collect(),
+            hb: vec![0.0; n * ef],
+            hb2: vec![0.0; n * ef],
+            acts_ff: (0..n).map(|_| Act::new(ef)).collect(),
+            down: vec![0.0; n * d],
+            out: vec![0.0; n * k * d],
+        }
     }
 }

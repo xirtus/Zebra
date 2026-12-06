@@ -5,6 +5,9 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
+use crate::grammar::{Constraint, Live};
+use crate::logprob::{self, TokenLogprob};
+use crate::lora::{self, Mount};
 use crate::model::{Model, Saved, State};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
@@ -27,11 +30,22 @@ pub struct Params {
     /// Speculative decoding: the most guessed tokens checked per pass (0 turns it
     /// off). The reply is the same either way; only the speed changes.
     pub draft: usize,
+    /// Report every reply token's log-probability, with this many of the most
+    /// likely tokens at its place (0: the chosen token's only). They are the
+    /// model's own distribution, before the sampling settings reshape it.
+    pub logprobs: Option<usize>,
+    /// With `logprobs`: score the prompt's tokens too (how likely each was after
+    /// the ones before it). The prompt is then read from its first token, without
+    /// the caches, since those hold no logits.
+    pub echo: bool,
+    /// The reply must be JSON of a schema (all of it, or the parts after a trigger
+    /// such as `<tool_call>`): tokens that would break it are masked in the sampler.
+    pub constraint: Option<Constraint>,
 }
 
 impl Default for Params {
     fn default() -> Params {
-        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8 }
+        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8, logprobs: None, echo: false, constraint: None }
     }
 }
 
@@ -53,6 +67,10 @@ pub struct Outcome {
     /// Prompt tokens that came from the cache instead of being computed.
     pub cached_tokens: usize,
     pub completion_tokens: usize,
+    /// With `Params::logprobs`: one entry per token, the prompt's first when
+    /// `Params::echo` asked for them (`echoed` of them), then the reply's.
+    pub logprobs: Vec<TokenLogprob>,
+    pub echoed: usize,
 }
 
 pub struct Session<'m, 'a> {
@@ -78,6 +96,9 @@ pub struct Session<'m, 'a> {
     pub store_min: usize,
     /// A prompt read in full by this request, offered to `store` when it is done.
     to_offer: Vec<u32>,
+    /// The request's log-probabilities so far, and how many are the prompt's.
+    lps: Vec<TokenLogprob>,
+    echoed: usize,
 }
 
 /// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
@@ -100,7 +121,7 @@ pub trait PrefixStore {
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new() }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0 }
     }
 
     /// A session over a state made elsewhere (one that runs on a GPU, say).
@@ -110,6 +131,23 @@ impl<'m, 'a> Session<'m, 'a> {
 
     pub fn ctx(&self) -> usize {
         self.state.ctx
+    }
+
+    /// Runs the following requests with `set` of adapters (empty: the bare model).
+    /// A change of set forgets the cached conversation and the kept shared start:
+    /// their keys and values came from another set, which is another model. For
+    /// the same reason the outside store (`store`) is used by the bare model only.
+    pub fn mount(&mut self, set: Vec<Mount>) -> Result<(), &'static str> {
+        if lora::same(self.state.mounted(), &set) {
+            return Ok(());
+        }
+        self.state.mount(set)?;
+        self.state.reset();
+        self.history.clear();
+        self.last_prompt.clear();
+        self.to_offer.clear();
+        self.kept = None;
+        Ok(())
     }
 
     /// Tokens of the kept shared start (0 when none).
@@ -160,9 +198,13 @@ impl<'m, 'a> Session<'m, 'a> {
             ids.extend(tail);
         }
         let prompt_tokens = ids.len();
+        self.lps.clear();
+        self.echoed = 0;
+        // Scoring the prompt needs the logits after every one of its tokens.
+        let scoring = p.echo && p.logprobs.is_some();
         // Reuse the cached prefix; always recompute at least the last prompt token.
-        let mut same = common(&self.history, &ids);
-        if let Some((toks, saved)) = &self.kept {
+        let mut same = if scoring { 0 } else { common(&self.history, &ids) };
+        if let Some((toks, saved)) = self.kept.as_ref().filter(|_| !scoring) {
             if toks.len() > same && ids.len() > toks.len() && ids.starts_with(toks) {
                 self.state.restore(saved);
                 self.history.clear();
@@ -171,7 +213,10 @@ impl<'m, 'a> Session<'m, 'a> {
             }
         }
         // A start held outside (another conversation's, or one from before a restart).
-        if let Some(store) = self.store.as_mut() {
+        // The store holds the bare model's keys and values only: with adapters
+        // mounted it is neither read nor written.
+        let bare = self.state.mounted().is_empty();
+        if let Some(store) = self.store.as_mut().filter(|_| bare && !scoring) {
             let (layers, per) = self.state.kv_shape();
             let found = store.find(&ids, same, layers, per).filter(|&n| n > same && n <= ids.len() && n <= ctx);
             // What the cache holds now goes to the store first, if it is long and
@@ -207,7 +252,26 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
-        for (i, chunk) in rest.chunks(batch).enumerate() {
+        let vocab = self.model.cfg.vocab;
+        if scoring && !ids.is_empty() {
+            let top = p.logprobs.unwrap_or(0);
+            self.lps.push(TokenLogprob { token: ids[0], logprob: None, top: Vec::new() });
+            // Every position's logits are kept for a moment: short passes.
+            for chunk in ids.chunks(batch.min(32)) {
+                if !alive() {
+                    self.lps.clear();
+                    return self.done(String::new(), Finish::Cancelled, prompt_tokens, 0, 0, SpecStats::default());
+                }
+                let all = self.model.verify(pool, &mut self.state, chunk);
+                self.history.extend_from_slice(chunk);
+                // Row `i` is the model's guess at the token after `chunk[i]`.
+                for (row, &tok) in all.chunks_exact(vocab).zip(&ids[self.history.len() - chunk.len() + 1..]) {
+                    self.lps.push(logprob::of(row, tok, top));
+                }
+            }
+            self.echoed = self.lps.len();
+        }
+        for (i, chunk) in rest.chunks(batch).enumerate().filter(|_| !scoring) {
             if !alive() {
                 return self.done(String::new(), Finish::Cancelled, prompt_tokens, same, 0, SpecStats::default());
             }
@@ -224,21 +288,23 @@ impl<'m, 'a> Session<'m, 'a> {
         // A long read is worth keeping outside: the next program run, or the request
         // after another conversation's, gets it back without reading it again. It is
         // written once the reply is done, so writing does not hold up the first token.
-        if read_now >= self.store_min && self.store.is_some() {
+        if bare && read_now >= self.store_min && self.store.is_some() {
             self.to_offer = ids.clone();
         }
 
+        let mut live = p.constraint.as_ref().map(Live::new);
         let mut sampler = Sampler::new(p.temperature, p.seed);
         sampler.top_p = p.top_p;
         sampler.top_k = p.top_k;
         sampler.min_p = p.min_p;
         sampler.repeat_penalty = p.repeat_penalty;
         let mut out = Emitter::new(p.stop.iter().map(|s| s.len()).max().unwrap_or(0));
-        let vocab = self.model.cfg.vocab;
         let mut made = 0;
         let mut finish = Finish::Length;
-        // A token the model already chose (while checking a draft) but has not run yet.
-        let mut pending: Option<u32> = None;
+        // A token the model already chose (while checking a draft) but has not run
+        // yet, with its log-probability when those are asked for.
+        let mut pending: Option<(u32, Option<TokenLogprob>)> = None;
+        let want_lp = p.logprobs;
         // Draft length adapts: grows while guesses land, shrinks when they miss.
         let mut want = p.draft.min(4);
         let mut stats = SpecStats::default();
@@ -254,7 +320,8 @@ impl<'m, 'a> Session<'m, 'a> {
         let guard = self.state.accelerated() && p.temperature <= 0.0;
         // Greedy decoding: a GPU can choose each next token itself and start its pass
         // ahead. With drafting only while no guesses can be checked next (cool-down).
-        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0);
+        // A constrained reply picks every token on the host, after the mask.
+        self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && live.is_none());
         self.state.chain_next(p.draft == 0);
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
@@ -262,22 +329,35 @@ impl<'m, 'a> Session<'m, 'a> {
                 finish = Finish::Cancelled;
                 break;
             }
-            let next = match pending.take() {
+            let (next, lp) = match pending.take() {
                 Some(t) => t,
-                None => sampler.sample(&logits, &self.history),
+                None => {
+                    let left = (p.max_tokens - made - 1).min(ctx - self.state.pos - 1);
+                    let t = pick(&mut sampler, &logits, &self.history, live.as_mut(), left);
+                    (t, want_lp.map(|k| logprob::of(&logits, t, k)))
+                }
             };
             if self.tok.is_stop(next) {
                 finish = Finish::Stop;
                 break;
             }
             made += 1;
+            self.lps.extend(lp);
             match out.push(&self.tok.piece(next), &p.stop, &mut on_text) {
                 Emit::Go => {}
-                Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                Emit::Stop(text) => {
+                    stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                    return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                }
                 Emit::Cancel => {
                     finish = Finish::Cancelled;
                     break;
                 }
+            }
+            // A finished constrained value ends the reply (no stop token to wait for).
+            if live.as_ref().is_some_and(|g| g.finished()) {
+                finish = Finish::Stop;
+                break;
             }
             // Room left for guessed tokens: context, and the tokens still allowed.
             let room = (ctx - self.state.pos - 1).min(p.max_tokens - made).min(want);
@@ -315,14 +395,18 @@ impl<'m, 'a> Session<'m, 'a> {
                     break;
                 }
                 // Exactly what plain decoding would pick after toks[..=i].
-                let x = sampler.sample(row, &self.history);
+                let left = p.max_tokens.saturating_sub(made + i + 1).min(ctx.saturating_sub(base + i + 2));
+                let x = pick(&mut sampler, row, &self.history, live.as_mut(), left);
                 if x != guess {
-                    pending = Some(x);
+                    pending = Some((x, want_lp.map(|k| logprob::of(row, x, k))));
                     break;
                 }
                 if self.tok.is_stop(x) {
                     stop_hit = true;
                     break;
+                }
+                if let Some(k) = want_lp {
+                    self.lps.push(logprob::of(row, x, k));
                 }
                 self.history.push(x);
                 took += 1;
@@ -355,12 +439,20 @@ impl<'m, 'a> Session<'m, 'a> {
                 made += 1;
                 match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
                     Emit::Go => {}
-                    Emit::Stop(text) => return self.done(text, Finish::Stop, prompt_tokens, same, made, stats),
+                    Emit::Stop(text) => {
+                        stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                        return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                    }
                     Emit::Cancel => {
                         finish = Finish::Cancelled;
                         break 'gen;
                     }
                 }
+            }
+            // (A pick still pending was taken into the constraint, not yet into the text.)
+            if pending.is_none() && live.as_ref().is_some_and(|g| g.finished()) {
+                finish = Finish::Stop;
+                break;
             }
             if stop_hit {
                 finish = Finish::Stop;
@@ -368,6 +460,7 @@ impl<'m, 'a> Session<'m, 'a> {
             }
         }
         let text = out.finish(finish != Finish::Cancelled, &mut on_text);
+        stats.masks = live.as_ref().map_or(0, |g| g.masks);
         self.done(text, finish, prompt_tokens, same, made, stats)
     }
 
@@ -381,7 +474,11 @@ impl<'m, 'a> Session<'m, 'a> {
             let (layers, per) = state.kv_shape();
             store.offer(&toks, layers, per, &mut |l, n, k, v| state.save_layer(l, n, k, v));
         }
-        Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made }
+        // A stop string can end the reply before the last tokens checked were used.
+        let echoed = core::mem::take(&mut self.echoed);
+        let mut logprobs = core::mem::take(&mut self.lps);
+        logprobs.truncate(echoed + made);
+        Outcome { text, finish, prompt_tokens, cached_tokens: cached, completion_tokens: made, logprobs, echoed }
     }
 
     /// How speculative decoding went in the last `complete` call.
@@ -400,6 +497,20 @@ pub struct SpecStats {
     pub accepted: usize,
     /// Check-pass positions redone one token at a time (near-ties on a GPU).
     pub rechecks: usize,
+    /// Constrained replies: steps where the sampler's own pick broke the constraint
+    /// and the full mask was made.
+    pub masks: usize,
+}
+
+/// The next token: the sampler's own pick when the constraint allows it (the usual
+/// case, and cheap to check), else a pick among the tokens the constraint allows.
+/// `left`: tokens that may still come after this one.
+fn pick(sampler: &mut Sampler, logits: &[f32], history: &[u32], live: Option<&mut Live>, left: usize) -> u32 {
+    let t = sampler.sample(logits, history);
+    let Some(g) = live else { return t };
+    let t = if g.allows(t, left) { t } else { sampler.sample_masked(logits, history, g.mask(left)) };
+    g.accept(t);
+    t
 }
 
 /// Prompt lookup: finds the latest earlier place where the text ended the way it

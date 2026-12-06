@@ -164,6 +164,12 @@ impl<'a> Tokenizer<'a> {
         self.tokens.len()
     }
 
+    /// Control and user-defined tokens (`<|im_start|>`, `<tool_call>`, `<think>`):
+    /// tokens that stand for markup, not for text written out.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.control.get(id as usize).copied().unwrap_or(false) || self.specials.iter().any(|&(_, i)| i == id)
+    }
+
     pub fn is_stop(&self, id: u32) -> bool {
         self.stops.contains(&id)
     }

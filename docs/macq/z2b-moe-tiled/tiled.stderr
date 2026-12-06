@@ -1,0 +1,20 @@
+[zebra] mapped /Users/xmacbookm5/Projects/Sex/models/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf: 783 MiB in 0.0 s
+[zebra] GPU: Apple M5 · 799 MiB of weights uploaded and warmed in 4.11s; 702 MiB of the file handed back
+       34.37 real         1.39 user         2.95 sys
+          1898692608  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              233849  page reclaims
+               50281  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  36  voluntary context switches
+               68057  involuntary context switches
+         10975266296  instructions retired
+          5448485132  cycles elapsed
+          1182976136  peak memory footprint

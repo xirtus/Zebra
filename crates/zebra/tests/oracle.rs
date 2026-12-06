@@ -186,6 +186,63 @@ fn prefill_moe() {
     prefill_matches_forward("tiny-moe");
 }
 
+/// MoE prompt passes grouped by expert (each expert's weights read once per layer
+/// for all the tokens that picked it) give what the token-by-token path gives:
+/// same experts picked, same logits for every token, same cache for decoding on.
+#[test]
+fn moe_grouped_prefill_matches_per_token() {
+    for name in ["tiny-moe", "tiny-granite", "tiny-moe-k"] {
+        moe_grouped_matches(name);
+    }
+}
+
+fn moe_grouped_matches(name: &str) {
+    let _g = MODE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(bytes) = fixture(&format!("{name}.gguf")) else { return };
+    let g = Gguf::parse(&bytes).unwrap();
+    let m = Model::load(&g).unwrap();
+    let vocab = m.cfg.vocab as u32;
+    let mut r = 0x9e37_79b9u32;
+    let toks: Vec<u32> = (0..160)
+        .map(|_| {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r % vocab
+        })
+        .collect();
+    for (pool_name, pool) in [("serial", &Serial as &dyn zebra::ops::Pool), ("threads", &zebra::host::Threads::new(3))] {
+        for (exact, tol) in [(true, 1e-4f32), (false, 0.05)] {
+            zebra::cpu::set_exact(exact);
+            // With Q8 activations the SME prefill (f32 outer products, taken for 8+
+            // tokens) is another arithmetic than the one-token Q8 dot products, which
+            // on these random weights moves logits by tenths (as for dense prefill):
+            // compare the grouped path on the Q8 tiles, whose sums are the same.
+            zebra::cpu::no_sme(!exact);
+            let run = |per_token: bool| {
+                zebra::cpu::set_moe_per_token(per_token);
+                let mut st = State::new(&m, 192);
+                // Two passes, so the second one attends to a cache the first wrote.
+                let (a, b) = toks.split_at(100);
+                let mut all = m.verify(pool, &mut st, a);
+                all.extend(m.verify(pool, &mut st, b));
+                let next = m.forward(pool, &mut st, 5).to_vec();
+                zebra::cpu::set_moe_per_token(false);
+                (all, next, st.expert_hits.clone())
+            };
+            let (all_a, next_a, hits_a) = run(true);
+            let (all_b, next_b, hits_b) = run(false);
+            assert_eq!(hits_a, hits_b, "{name} {pool_name} exact={exact}: experts picked differ");
+            let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+            let (da, dn) = (diff(&all_a, &all_b), diff(&next_a, &next_b));
+            eprintln!("{name} grouped vs per-token, {pool_name} exact={exact}: prompt logits {da:.2e}, next {dn:.2e}");
+            assert!(da < tol && dn < tol, "{name} {pool_name} exact={exact}: grouped MoE prefill differs by {da} / {dn}");
+        }
+    }
+    zebra::cpu::no_sme(false);
+    zebra::cpu::set_exact(false);
+}
+
 #[test]
 fn tiny_llama_matches_numpy() {
     run_model("tiny-llama");
@@ -194,6 +251,21 @@ fn tiny_llama_matches_numpy() {
 #[test]
 fn tiny_moe_matches_numpy() {
     run_model("tiny-moe");
+}
+
+#[test]
+fn tiny_granite_matches_numpy() {
+    run_model("tiny-granite");
+}
+
+#[test]
+fn tiny_moe_k_matches_numpy() {
+    run_model("tiny-moe-k");
+}
+
+#[test]
+fn prefill_granite() {
+    prefill_matches_forward("tiny-granite");
 }
 
 #[test]

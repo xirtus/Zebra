@@ -41,10 +41,87 @@ pub enum GgmlType {
     /// scale, a half bias, then 64 nibbles; a weight is `scale * q + bias`. Not a
     /// ggml type: `zebra import` writes it (private type id [`A4_64_ID`]).
     A4_64,
+    /// Affine at any width MLX writes (see [`Affine`]): what a mixed-bit MLX model
+    /// (Fnords' output) holds wherever a matrix is not 4 bits in groups of 64 with
+    /// half scales. Not a ggml type: `zebra import` writes it.
+    Affine(Affine),
 }
 
 /// The GGUF tensor type id Zebra uses for [`GgmlType::A4_64`].
 pub const A4_64_ID: u32 = 0x5A34;
+
+/// How an affine block stores its scale and its bias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Head {
+    F16,
+    BF16,
+    F32,
+}
+
+/// MLX's affine quantisation in general: `group` weights share a scale and a bias
+/// (stored as the model stored them, so nothing is rounded on import), and each
+/// weight is `scale * q + bias` with `q` a `bits`-bit unsigned number. A block is
+/// the scale, the bias, then the `q` as one little-endian bit stream (weight `i` at
+/// bits `bits * i`), which is how MLX packs them at every width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Affine {
+    /// 2, 3, 4, 5, 6 or 8.
+    pub bits: u8,
+    /// 32, 64 or 128.
+    pub group: u8,
+    pub head: Head,
+}
+
+impl Affine {
+    /// `None` for a width, group or header MLX does not write.
+    pub fn new(bits: usize, group: usize, head: Head) -> Option<Affine> {
+        (matches!(bits, 2..=6 | 8) && matches!(group, 32 | 64 | 128)).then_some(Affine { bits: bits as u8, group: group as u8, head })
+    }
+    /// The private GGUF tensor type id: `0x5A` in the top byte, then the header
+    /// kind, the group size and the bits, a byte each.
+    pub fn id(self) -> u32 {
+        0x5A00_0000 | (self.head as u32) << 16 | (self.group as u32) << 8 | self.bits as u32
+    }
+    fn from_id(v: u32) -> Option<Affine> {
+        if v >> 24 != 0x5A {
+            return None;
+        }
+        let head = match (v >> 16) & 0xff {
+            0 => Head::F16,
+            1 => Head::BF16,
+            2 => Head::F32,
+            _ => return None,
+        };
+        Affine::new((v & 0xff) as usize, ((v >> 8) & 0xff) as usize, head)
+    }
+    /// Bytes of scale and bias at the start of a block.
+    pub fn head_bytes(self) -> usize {
+        if self.head == Head::F32 { 8 } else { 4 }
+    }
+    pub fn block_bytes(self) -> usize {
+        self.head_bytes() + self.group as usize * self.bits as usize / 8
+    }
+    /// A block's scale and bias.
+    #[inline]
+    pub fn scale_bias(self, b: &[u8]) -> (f32, f32) {
+        let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        match self.head {
+            Head::F16 => (f16_to_f32(half(0)), f16_to_f32(half(2))),
+            Head::BF16 => (bf16_to_f32(half(0)), bf16_to_f32(half(2))),
+            Head::F32 => (f32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])),
+        }
+    }
+    /// Weight `e` of a block as stored (`0..2^bits`); `qs` is the block past its header.
+    #[inline]
+    pub fn q(self, qs: &[u8], e: usize) -> u32 {
+        let at = e * self.bits as usize;
+        let (byte, shift) = (at / 8, at % 8);
+        let lo = qs[byte] as u32;
+        // A weight spans at most two bytes (8 bits at any shift below 8).
+        let hi = if shift + self.bits as usize > 8 { qs[byte + 1] as u32 } else { 0 };
+        ((lo | hi << 8) >> shift) & ((1 << self.bits) - 1)
+    }
+}
 
 impl GgmlType {
     pub fn from_u32(v: u32) -> Option<GgmlType> {
@@ -66,7 +143,7 @@ impl GgmlType {
             34 => TQ1_0,
             35 => TQ2_0,
             A4_64_ID => A4_64,
-            _ => return None,
+            other => return self::Affine::from_id(other).map(GgmlType::Affine),
         })
     }
     pub fn block_elems(self) -> usize {
@@ -75,6 +152,7 @@ impl GgmlType {
             F32 | F16 | BF16 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 => QK,
             A4_64 => 64,
+            Affine(a) => a.group as usize,
             Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | TQ1_0 | TQ2_0 => QK_K,
         }
     }
@@ -96,6 +174,7 @@ impl GgmlType {
             TQ1_0 => 54,
             TQ2_0 => 66,
             A4_64 => 36,
+            Affine(a) => a.block_bytes(),
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -195,6 +274,13 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             let (scale, bias) = (h(b, 0), h(b, 2));
             for (e, y) in y.iter_mut().enumerate().take(64) {
                 *y = scale * ((b[4 + e / 2] >> (4 * (e & 1))) & 0xf) as f32 + bias;
+            }
+        }
+        Affine(a) => {
+            let (scale, bias) = a.scale_bias(b);
+            let qs = &b[a.head_bytes()..];
+            for (e, y) in y.iter_mut().enumerate().take(a.group as usize) {
+                *y = scale * a.q(qs, e) as f32 + bias;
             }
         }
         TQ2_0 => {

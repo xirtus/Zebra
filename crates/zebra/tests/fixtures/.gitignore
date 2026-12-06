@@ -1,2 +1,6 @@
 *.gguf
 *.logits
+*.logprobs
+*.embed
+*.safetensors
+*.json
