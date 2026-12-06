@@ -169,6 +169,10 @@ struct Pipes {
     /// Long-pass Metal 4 kernels for MLX 4-bit weights after MLX's staged schedule
     /// (`prefill.metal`): 64 and 128 tokens by 64 rows a thread group.
     staged: Option<[Obj; 2]>,
+    /// The feed-forward's gate and up products in one staged kernel (64 tokens),
+    /// written as silu(gate) * up in halves for the down product. ZEBRA_METAL_FUSE=0
+    /// keeps them apart.
+    fused: Option<Obj>,
     /// A prompt pass's attention in registers (`prefill.metal`, after MLX's
     /// attention_nax): heads 64, 128 wide. ZEBRA_METAL_ATT=tile|naxs picks it.
     att_naxs: Option<[Obj; 2]>,
@@ -823,9 +827,11 @@ impl Pipes {
             }
             Ok(p)
         };
-        let (staged, att_naxs) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None) } else { Self::build_staged(dev) };
+        let (staged, att_naxs, fused) = if std::env::var("ZEBRA_METAL_MPP").as_deref() == Ok("0") { (None, None, None) } else { Self::build_staged(dev) };
+        let fused = fused.filter(|_| std::env::var("ZEBRA_METAL_FUSE").as_deref() != Ok("0"));
         Ok(Pipes {
             staged,
+            fused,
             att_naxs,
             att_choice: AttChoice::from_env(),
             choice: GemmChoice::from_env(),
@@ -893,7 +899,7 @@ impl Pipes {
 impl Pipes {
     /// The kernels of `prefill.metal`, or None (with the reason on stderr when they
     /// were asked for) where the system does not compile them.
-    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>) {
+    unsafe fn build_staged(dev: Id) -> (Option<[Obj; 2]>, Option<[Obj; 2]>, Option<Obj>) {
         // The source compiles to nothing before Metal 4, so a compile error is a real
         // fault: always say so.
         let asked = true;
@@ -904,7 +910,7 @@ impl Pipes {
             if asked {
                 eprintln!("[zebra] prefill.metal did not compile, keeping mppw: {}", error_text(err));
             }
-            return (None, None);
+            return (None, None, None);
         }
         let pipe = |name: &str| -> Option<Obj> {
             let n = nsstring(name);
@@ -924,7 +930,8 @@ impl Pipes {
         };
         let gemm = (|| Some([pipe("mpps_a4")?, pipe("mpps2_a4")?]))();
         let atts = (|| Some([pipe("attend_naxs_64")?, pipe("attend_naxs_128")?]))();
-        (gemm, atts)
+        let fused = pipe("mppsf_a4");
+        (gemm, atts, fused)
     }
 }
 
@@ -1381,6 +1388,50 @@ impl MetalSeq {
         // Shared steps keep to the four-token kernels: on an M5 a four-sequence step took
         // 24.9 ms on them against 32.6 ms on the matrix units' small tiles.
         self.members.is_empty() && !self.exact_now && n >= self.gemm_min && matches!(w.kind, Kind::Q4k | Kind::Q6k | Kind::A4)
+    }
+
+    /// Whether this pass's feed-forward takes `mppsf_a4` (gate and up in one
+    /// kernel, its halves straight into the down product): staged 64-token products of
+    /// MLX 4-bit rows on all three matrices, and no adapters mounted (their terms add
+    /// to gate and up before silu).
+    fn ffn_fused(&self, l: &LayerW, n: usize) -> bool {
+        let p = &self.m.pipes;
+        p.fused.is_some()
+            && p.staged.is_some()
+            && p.mpp.is_some()
+            && p.choice == GemmChoice::S64
+            && self.lora.is_empty()
+            && n > MPP_SMALL_TOKENS
+            && [&l.gate, &l.up, &l.down].iter().all(|w| w.kind == Kind::A4 && w.rows % 64 == 0 && self.tiled(w, n))
+            && l.gate.rows == l.up.rows
+            && l.gate.cols == l.up.cols
+            && l.down.cols == l.gate.rows
+    }
+
+    /// The feed-forward after its norm (`xb`) as `ffn_fused` allows: silu(gate) * up
+    /// as halves into `hb`, then `x += down · hb`.
+    fn ffn_fused_run(&self, e: &Enc<'_>, l: &LayerW, n: usize) {
+        let m = &self.m;
+        let key = (self.xb.obj.0 as usize, 0, 0, n * l.gate.cols);
+        if self.xh_from.get() != Some(key) {
+            self.xh_from.set(Some(key));
+            to_half(e, &m.pipes, &self.xb, 0, None, &self.xh, n * l.gate.cols);
+        }
+        let args = |w: &Wt, acc: bool| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: acc as u32, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
+        e.pipeline(m.pipes.fused.as_ref().unwrap());
+        e.buf(0, &l.gate.buf, 0);
+        e.buf(1, &self.xh, 0);
+        e.buf(2, &l.up.buf, 0);
+        e.buf(3, &self.hb, 0);
+        e.args(4, &args(&l.gate, false));
+        e.dispatch((l.gate.rows / 64, n.div_ceil(64), 1), (32, 4, 1));
+        e.class(6);
+        e.pipeline(&m.pipes.staged.as_ref().unwrap()[0]);
+        e.buf(0, &l.down.buf, 0);
+        e.buf(1, &self.hb, 0);
+        e.buf(3, &self.x, 0);
+        e.args(4, &args(&l.down, true));
+        e.dispatch((l.down.rows / 64, n.div_ceil(64), 1), (32, 4, 1));
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
@@ -2269,6 +2320,10 @@ impl MetalSeq {
                 continue;
             }
             e.class(5);
+            if self.ffn_fused(l, n) {
+                self.ffn_fused_run(e, l, n);
+                continue;
+            }
             self.mat_pair(e, &l.gate, &l.up, &self.xb, &self.hb, &self.hb2, n);
             self.lora(e, li, Target::Gate, &self.xb, None, &self.hb, n);
             self.lora(e, li, Target::Up, &self.xb, None, &self.hb2, n);
@@ -2372,6 +2427,11 @@ impl Accel for MetalSeq {
     }
 
     fn reserve(&mut self, need: usize, keep: usize) {
+        // ZEBRA_RESERVE=0: the cache grows by doubling as it goes instead (to measure
+        // what the fresh memory costs a prompt's first pass).
+        if std::env::var("ZEBRA_RESERVE").as_deref() == Ok("0") {
+            return;
+        }
         self.settle();
         MetalSeq::reserve(self, need.min(self.ctx), keep);
     }

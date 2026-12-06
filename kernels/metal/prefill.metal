@@ -77,9 +77,11 @@ inline void ps_mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread co
 }
 
 // TM: 16-token fragments a SIMD group (BM = 64 * TM tokens a thread group).
+// The products of one thread group's tile into D (zeroed here). Every thread of the
+// group must call it: it holds thread group barriers.
 template <short TM>
-inline void ps_a4(const device uint* w, const device half* x, device float* y, constant MatArgs& a, uint3 tg,
-                  ushort sg, ushort lane, threadgroup half* Ws) {
+inline void ps_a4_core(const device uint* w, const device half* x, constant MatArgs& a, uint3 tg,
+                       ushort sg, ushort lane, threadgroup half* Ws, thread vec<float, 8> (&D)[TM][4]) {
     constexpr short SM = 16 * TM;
     constexpr short BM = 4 * SM;
     constexpr uint TILE = PS_BN * PS_BKP;
@@ -110,7 +112,6 @@ inline void ps_a4(const device uint* w, const device half* x, device float* y, c
         x1[m] = x + (tok0 + uint(r1)) * a.cols + uint(sc.x);
     }
 
-    vec<float, 8> D[TM][4];
     PS_UNROLL
     for (short m = 0; m < TM; m++) {
         PS_UNROLL
@@ -228,10 +229,30 @@ inline void ps_a4(const device uint* w, const device half* x, device float* y, c
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
 
+// Where this SIMD group's tokens of the tile start, and how many there are (<= 0: none).
+template <short TM>
+inline int2 ps_rows(constant MatArgs& a, uint3 tg, ushort sg) {
+    const int tile_rows = min(4 * 16 * TM, int(a.n_tok) - int(tg.y * 4 * 16 * TM));
+    const int sm = 16 * TM * int(sg);
+    return int2(sm, min(16 * TM, tile_rows - sm));
+}
+
+template <short TM>
+inline void ps_a4(const device uint* w, const device half* x, device float* y, constant MatArgs& a, uint3 tg,
+                  ushort sg, ushort lane, threadgroup half* Ws) {
+    vec<float, 8> D[TM][4];
+    ps_a4_core<TM>(w, x, a, tg, sg, lane, Ws, D);
+    const int2 rs = ps_rows<TM>(a, tg, sg);
+    const int sm = rs.x, my_rows = rs.y;
     if (my_rows <= 0) {
         return;
     }
+    const short2 sc = ps_coord(lane);
+    const uint row0 = tg.x * PS_BN;
+    const uint tok0 = tg.y * 4 * 16 * TM;
+    const int tile_rows = sm + my_rows;
     // Fragment (m, j): tokens sm + 16m + c.y (+ 8), rows row0 + 16j + c.x .. + 3.
     PS_UNROLL
     for (short m = 0; m < TM; m++) {
@@ -269,6 +290,48 @@ kernel void mpps2_a4(const device uint* w [[buffer(0)]], const device half* x [[
                      ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half Ws[2 * PS_BN * PS_BKP];
     ps_a4<2>(w, x, y, a, tg, sg, lane, Ws);
+}
+
+// The feed-forward's gate and up products of 64 tokens in one thread group, one
+// after the other on the same staged weights, written as silu(gate) * up in halves:
+// the down product's input as it reads it, with no float round trip (to_half's
+// arithmetic, so the same halves). Gate and up have the same shape (`a`).
+kernel void mppsf_a4(const device uint* wg [[buffer(0)]], const device half* x [[buffer(1)]],
+                     const device uint* wu [[buffer(2)]], device half* y [[buffer(3)]],
+                     constant MatArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup half Ws[2 * PS_BN * PS_BKP];
+    vec<float, 8> G[1][4];
+    vec<float, 8> U[1][4];
+    ps_a4_core<1>(wg, x, a, tg, sg, lane, Ws, G);
+    ps_a4_core<1>(wu, x, a, tg, sg, lane, Ws, U);
+    const int2 rs = ps_rows<1>(a, tg, sg);
+    const int sm = rs.x, my_rows = rs.y;
+    if (my_rows <= 0) {
+        return;
+    }
+    const short2 sc = ps_coord(lane);
+    const uint row0 = tg.x * PS_BN;
+    const uint tok0 = tg.y * 64;
+    PS_UNROLL
+    for (short i = 0; i < 2; i++) {
+        int r = int(sc.y) + 8 * i;
+        if (r >= my_rows) {
+            continue;
+        }
+        device half* yr = y + (tok0 + uint(sm + r)) * a.rows + row0 + uint(sc.x);
+        PS_UNROLL
+        for (short j = 0; j < 4; j++) {
+            half4 h;
+            PS_UNROLL
+            for (short c = 0; c < 4; c++) {
+                float v = G[0][j][4 * i + c];
+                h[c] = half(v / (1.0f + exp(-v)) * U[0][j][4 * i + c]);
+            }
+            *(device half4*)(yr + 16 * j) = h;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------
