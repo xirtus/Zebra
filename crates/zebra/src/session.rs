@@ -183,8 +183,19 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Like `complete`, but also asks `alive` between prompt chunks (64 tokens), so a
     /// long prompt can be given up part way (the reply is then `Cancelled` and empty;
     /// the part already read stays cached for the next request).
-    pub fn complete_while(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, mut on_text: impl FnMut(&str) -> bool, alive: &mut dyn FnMut() -> bool) -> Outcome {
-        let mut ids = self.tok.encode(prompt, true);
+    pub fn complete_while(&mut self, pool: &dyn Pool, prompt: &str, p: &Params, on_text: impl FnMut(&str) -> bool, alive: &mut dyn FnMut() -> bool) -> Outcome {
+        let ids = self.tok.encode(prompt, true);
+        self.complete_ids_while(pool, ids, p, on_text, alive)
+    }
+
+    /// `complete` for a prompt already tokenized (as `Tokenizer::encode(prompt, true)`
+    /// gives it), e.g. to time the reading of a prompt apart from its tokenizing.
+    pub fn complete_ids(&mut self, pool: &dyn Pool, ids: Vec<u32>, p: &Params, on_text: impl FnMut(&str) -> bool) -> Outcome {
+        self.complete_ids_while(pool, ids, p, on_text, &mut || true)
+    }
+
+    /// `complete_while` for a prompt already tokenized.
+    pub fn complete_ids_while(&mut self, pool: &dyn Pool, mut ids: Vec<u32>, p: &Params, mut on_text: impl FnMut(&str) -> bool, alive: &mut dyn FnMut() -> bool) -> Outcome {
         let ctx = self.state.ctx;
         // Room to answer: what was asked for, at most a quarter of the context.
         let room = p.max_tokens.clamp(1, (ctx / 4).max(1));
@@ -244,6 +255,12 @@ impl<'m, 'a> Session<'m, 'a> {
         self.state.pos = same;
         let rest = &ids[same..];
         let read_now = rest.len();
+        // Room for the prompt and the reply in one go: a device cache that doubled as
+        // it went would copy itself several times on the way (Metal, 12k tokens: four
+        // times, ~0.9 GB copied and 1.9 GB allocated).
+        if rest.len() > self.state.batch() {
+            self.state.reserve(ids.len() + p.max_tokens);
+        }
         let batch = self.state.batch();
         let chunks = rest.len().div_ceil(batch);
         let vocab = self.model.cfg.vocab;
