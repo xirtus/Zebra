@@ -16,6 +16,8 @@
 //!   each one in VRAM, RAM or on NVMe.
 //! - [`lora`]: LoRA adapters kept apart from the weights, mounted per conversation.
 //! - [`tokenizer`], [`sampler`]: text in, text out.
+//! - [`logprob`]: log-probabilities of chosen tokens and their nearest rivals, and
+//!   text embeddings from the last layer.
 //!
 //! Threads come from the caller through [`ops::Pool`], so the same code runs on SexOS
 //! workers, on std threads on a host, or on one core.
@@ -29,6 +31,7 @@ pub mod cpu;
 pub mod f16;
 pub mod gguf;
 pub mod json;
+pub mod logprob;
 pub mod lora;
 pub mod model;
 pub mod organ;

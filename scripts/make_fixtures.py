@@ -13,6 +13,8 @@ Outputs (crates/zebra/tests/fixtures/):
   tiny-moe.gguf    2-layer qwen3moe (NeoX RoPE, q/k norms, biases, 4 experts top-2)
   tiny-qwen.gguf   2-layer qwen3 (NeoX RoPE, q/k norms, biases, dense feed-forward)
   *.logits         f32 LE [len(TOKENS), vocab] reference logits
+  *.logprobs       f32 LE [len(TOKENS), vocab] log-softmax of the f64 logits
+  *.embed          f32 LE [2, dim] unit-length embeddings of TOKENS: mean-pooled, last token
   *.lora.safetensors, *.lora.json   an mlx-lm style LoRA adapter for each model
   *.lora.logits    reference logits with the adapter folded into the weights
 """
@@ -184,12 +186,19 @@ def silu(x):
     return x / (1.0 + np.exp(-x))
 
 
-def forward(m, tokens):
+def log_softmax(x):
+    x = x - x.max(axis=-1, keepdims=True)
+    return x - np.log(np.exp(x).sum(axis=-1, keepdims=True))
+
+
+def forward(m, tokens, full=False):
+    """f32 logits [len(tokens), vocab]; with `full`, the f64 logits and the f64
+    output-normed last-layer vectors [len(tokens), dim] instead."""
     c = m["cfg"]
     hd = c["dim"] // c["heads"]
     kc = [[] for _ in m["layers"]]
     vc = [[] for _ in m["layers"]]
-    out = []
+    out, hidden = [], []
     for pos, tok in enumerate(tokens):
         x = m["embed"][tok].astype(np.float64)
         for li, L in enumerate(m["layers"]):
@@ -224,7 +233,10 @@ def forward(m, tokens):
                 x = x + acc
             else:
                 x = x + L["down"] @ (silu(L["gate"] @ h) * (L["up"] @ h))
-        out.append(m["output"] @ rms(x, m["out_norm"], c["eps"]))
+        hidden.append(rms(x, m["out_norm"], c["eps"]))
+        out.append(m["output"] @ hidden[-1])
+    if full:
+        return np.stack(out), np.stack(hidden)
     return np.stack(out).astype(np.float32)
 
 
@@ -286,8 +298,12 @@ def model(path, arch, moe, extras=None):
     w.write_tensors_to_file()
     w.close()
     W.exact = True
-    logits = forward(m, TOKENS)
+    logits64, hidden = forward(m, TOKENS, full=True)
+    logits = logits64.astype(np.float32)
     logits.tofile(path.replace(".gguf", ".logits"))
+    log_softmax(logits64).astype(np.float32).tofile(path.replace(".gguf", ".logprobs"))
+    unit = lambda v: v / np.sqrt((v * v).sum())
+    np.stack([unit(hidden.mean(axis=0)), unit(hidden[-1])]).astype(np.float32).tofile(path.replace(".gguf", ".embed"))
     W.exact = False
     forward(m, TOKENS).tofile(path.replace(".gguf", ".q8.logits"))
     W.exact = True
