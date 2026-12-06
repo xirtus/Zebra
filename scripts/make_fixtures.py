@@ -12,6 +12,7 @@ Outputs (crates/zebra/tests/fixtures/):
   tiny-llama.gguf  2-layer llama (normal RoPE, GQA, mixed quant types), SPM vocab
   tiny-moe.gguf    2-layer qwen3moe (NeoX RoPE, q/k norms, biases, 4 experts top-2)
   tiny-qwen.gguf   2-layer qwen3 (NeoX RoPE, q/k norms, biases, dense feed-forward)
+  tiny-moe-k.gguf  tiny-moe with Q4_K/Q6_K experts (the GPU's tiled expert kernels)
   tiny-granite.gguf 2-layer granitemoe (normal RoPE, 4 experts top-2, Granite's attention,
                    embedding, residual and logit scales)
   *.logits         f32 LE [len(TOKENS), vocab] reference logits
@@ -244,7 +245,7 @@ def forward(m, tokens, full=False):
     return np.stack(out).astype(np.float32)
 
 
-def model(path, arch, moe, extras=None):
+def model(path, arch, moe, extras=None, expert_types=None):
     extras = moe if extras is None else extras
     dim, heads, kv, ff, nl = 256, 4, 2, 512, 2
     eps, base = 1e-5, 10000.0
@@ -294,9 +295,10 @@ def model(path, arch, moe, extras=None):
             r = (RNG.standard_normal((4, dim)) * 1.0).astype(np.float32)
             w.add_tensor(n("ffn_gate_inp.weight"), r)
             L["router"] = W(r, T.F32)
-            L["gate"] = experts(w, n("ffn_gate_exps.weight"), t["g"] if t["g"] in SCALES else T.Q8_0, 4, 256, dim)
-            L["up"] = experts(w, n("ffn_up_exps.weight"), t["u"], 4, 256, dim)
-            L["down"] = experts(w, n("ffn_down_exps.weight"), t["d"] if t["d"] in SCALES else T.Q8_0, 4, dim, 256)
+            g, u, dn = expert_types or (t["g"] if t["g"] in SCALES else T.Q8_0, t["u"], t["d"] if t["d"] in SCALES else T.Q8_0)
+            L["gate"] = experts(w, n("ffn_gate_exps.weight"), g, 4, 256, dim)
+            L["up"] = experts(w, n("ffn_up_exps.weight"), u, 4, 256, dim)
+            L["down"] = experts(w, n("ffn_down_exps.weight"), dn, 4, dim, 256)
         else:
             L["gate"] = add(w, n("ffn_gate.weight"), t["g"], ff, dim)
             L["up"] = add(w, n("ffn_up.weight"), t["u"], ff, dim)
@@ -385,3 +387,7 @@ if __name__ == "__main__":
     for name, arch, moe in (("tiny-llama", "llama", False), ("tiny-moe", "qwen3moe", True), ("tiny-qwen", "qwen3", False), ("tiny-granite", "granitemoe", True)):
         lg = model(os.path.join(OUT, name + ".gguf"), arch, moe, extras=arch not in ("llama", "granitemoe"))
         print(name, "logits", lg.shape, "argmax", lg.argmax(1).tolist(), "std", float(lg.std()), file=sys.stderr)
+    # Experts in the GPU's tiled kinds (Q4_K, Q6_K), so grouped prompt passes take the
+    # tiled expert kernels.
+    lg = model(os.path.join(OUT, "tiny-moe-k.gguf"), "qwen3moe", True, expert_types=(T.Q4_K, T.Q4_K, T.Q6_K))
+    print("tiny-moe-k logits", lg.shape, "argmax", lg.argmax(1).tolist(), "std", float(lg.std()), file=sys.stderr)

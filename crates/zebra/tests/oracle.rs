@@ -191,7 +191,7 @@ fn prefill_moe() {
 /// same experts picked, same logits for every token, same cache for decoding on.
 #[test]
 fn moe_grouped_prefill_matches_per_token() {
-    for name in ["tiny-moe", "tiny-granite"] {
+    for name in ["tiny-moe", "tiny-granite", "tiny-moe-k"] {
         moe_grouped_matches(name);
     }
 }
@@ -256,6 +256,11 @@ fn tiny_moe_matches_numpy() {
 #[test]
 fn tiny_granite_matches_numpy() {
     run_model("tiny-granite");
+}
+
+#[test]
+fn tiny_moe_k_matches_numpy() {
+    run_model("tiny-moe-k");
 }
 
 #[test]
