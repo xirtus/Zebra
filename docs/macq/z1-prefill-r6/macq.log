@@ -1,0 +1,18 @@
+# Z1 round 6 (2026-12-06T10:01:25Z)
+commit: c993769; swap: total = 6144.00M  used = 5394.69M  free = 749.31M  (encrypted)
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+   Compiling zebra-cli v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 12.57s
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.05s
+
+## Attention kernels alone (512 queries, 24/8 heads, width 128, one layer)
+```
+```
+
+## Metal tests
+- test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.74s
+
+## Scorecard 4k / 14k (swap now: total = 6144.00M  used = 5394.69M  free = 749.31M  (encrypted))
+
+done 2026-12-06T10:05:37Z

@@ -1,0 +1,13 @@
+test adapters_match_the_cpu ... ok
+test exact_check_passes_with_adapters_equal_one_token_passes ... ok
+test exact_check_passes_equal_one_token_passes ... ok
+test shared_steps_with_different_adapters_equal_solo_steps ... ok
+test shared_steps_equal_solo_steps ... ok
+test lora_kernel_matches_the_reference ... ok
+test experts_match_the_cpu ... ok
+test grouped_experts_match_the_cpu ... ok
+test model_matches_the_cpu ... ok
+test biases_and_head_norms_match_the_cpu ... ok
+test staged_prompt_kernels_match_the_reference ... ok
+test matrix_kernels_match_the_reference ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.79s

@@ -1,0 +1,32 @@
+==========
+The Sea Voyage of Captain Orion
+
+Captain Orion stood on the deck of his ship, the "Maverick's Revenge", gazing out at the endless expanse of ocean. His crew of seasoned sailors had been at sea for weeks, and they were all eager to reach their destination: the island of Zenith, a fabled land of gold and treasure.
+
+As the sun began to set, Captain Orion gave the order to drop anchor in a small cove, surrounded by towering cliffs and dense jungle. The crew set to work, hauling in the sails and preparing for a night on the beach.
+
+As they settled in for the night, a young sailor named Finnley approached Captain Orion with a look of concern on his face. "Captain, I've been thinking," Finnley said. "We've been at sea for weeks, and we still don't know what's waiting for us on Zenith. Are we sure we're ready for this?"
+
+Captain Orion smiled and clapped Finnley
+==========
+Prompt: 11979 tokens, 1578.853 tokens-per-sec
+Generation: 200 tokens, 37.294 tokens-per-sec
+Peak memory: 3.642 GB
+       17.81 real         6.25 user         2.97 sys
+          2225618944  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              147895  page reclaims
+                  78  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  94  voluntary context switches
+               27068  involuntary context switches
+         26000857511  instructions retired
+         10203639256  cycles elapsed
+          5027613072  peak memory footprint

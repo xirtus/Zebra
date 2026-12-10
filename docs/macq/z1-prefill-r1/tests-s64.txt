@@ -1,0 +1,14 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.00s
+     Running tests/metal.rs (target/release/deps/metal-f6040676a8f8cddc)
+
+running 7 tests
+test biases_and_head_norms_match_the_cpu ... ok
+test exact_check_passes_equal_one_token_passes ... ok
+test experts_match_the_cpu ... ok
+test model_matches_the_cpu ... ok
+test shared_steps_equal_solo_steps ... ok
+test staged_prompt_kernels_match_the_reference ... ok
+test matrix_kernels_match_the_reference ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.54s
+

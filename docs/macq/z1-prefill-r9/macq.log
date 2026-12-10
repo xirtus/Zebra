@@ -1,0 +1,59 @@
+# Z1 round 9 (2026-12-06T14:36:37Z)
+commit: 2da6ed7; swap: total = 11264.00M  used = 10258.94M  free = 1005.06M  (encrypted)
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+   Compiling zebra-cli v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 16.42s
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.94s
+
+## Metal tests
+- fuse=1: test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.79s
+- fuse=0: test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.01s
+
+## Same text: greedy 48 tokens, fused vs not (should be identical: same arithmetic)
+- ~4000: same text
+- ~14000: same text
+
+## GPU time per kernel class, ~4k prompt (ZEBRA_METAL_PROFILE=1: each class in its own command buffers)
+
+### fuse=1
+```
+```
+
+### fuse=0
+```
+```
+
+## Pass timelines (ZEBRA_PASS_LOG=1)
+
+### ~4000 fuse1
+```
+```
+
+### ~4000 fuse0
+```
+```
+
+### ~4000 fuse1-noreserve
+```
+```
+
+### ~14000 fuse1
+```
+```
+
+### ~14000 fuse0
+```
+```
+
+### ~14000 fuse1-noreserve
+```
+```
+
+## Scorecard 4k / 14k
+
+### fuse=1 (before: swap total = 8192.00M  used = 7455.12M  free = 736.88M  (encrypted); free pages 319767.)
+
+### fuse=0 (before: swap total = 8192.00M  used = 7295.12M  free = 896.88M  (encrypted); free pages 324114.)
+
+done 2026-12-06T14:45:18Z

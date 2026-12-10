@@ -1,0 +1,16 @@
+kernel  N     shape     GPU ms   TFLOPS  max|diff| vs mppw
+mppw    512   q,o         2.461     3.93  0.0000
+mppw    512   k,v         0.677     4.76  0.0000
+mppw    512   gate,up     3.886     6.63  0.0000
+mppw    512   down        2.561    10.06  0.0000
+mppw    512   products of a pass: 465.0 ms -> 1101 tok/s ceiling
+s64     512   q,o         0.618    15.63  0.0000
+s64     512   k,v         0.229    14.05  0.0000
+s64     512   gate,up     1.615    15.96  0.0000
+s64     512   down        1.640    15.71  0.0000
+s64     512   products of a pass: 183.8 ms -> 2786 tok/s ceiling
+s128    512   q,o         0.968     9.99  0.0000
+s128    512   k,v         0.389     8.28  0.0000
+s128    512   gate,up     3.003     8.58  0.0000
+s128    512   down        2.578     9.99  0.0000
+s128    512   products of a pass: 316.4 ms -> 1618 tok/s ceiling
