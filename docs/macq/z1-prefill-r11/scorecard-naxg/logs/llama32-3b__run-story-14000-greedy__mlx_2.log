@@ -1,0 +1,41 @@
+==========
+The Sea Voyage of Captain Orion
+
+Captain Orion stood on the deck of his ship, the "Maverick's Revenge", gazing out at the endless expanse of ocean. His crew of seasoned sailors had been at sea for weeks,Traceback (most recent call last):
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/bin/mlx_lm.generate", line 10, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/lib/python3.12/site-packages/mlx_lm/generate.py", line 2158, in main
+    response = generate(
+               ^^^^^^^^^
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/lib/python3.12/site-packages/mlx_lm/generate.py", line 797, in generate
+    for response in stream_generate(model, tokenizer, prompt, **kwargs):
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/lib/python3.12/site-packages/mlx_lm/generate.py", line 734, in stream_generate
+    for n, (token, logprobs, from_draft) in enumerate(token_generator):
+                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/lib/python3.12/site-packages/mlx_lm/generate.py", line 722, in <genexpr>
+    (token, logprobs, False) for token, logprobs in token_generator
+                                                    ^^^^^^^^^^^^^^^
+  File "/Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/lib/python3.12/site-packages/mlx_lm/generate.py", line 472, in generate_step
+    mx.async_eval(next_y, next_logprobs)
+KeyboardInterrupt
+time: command terminated abnormally
+       16.59 real         2.52 user         2.17 sys
+          1643216896  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              162139  page reclaims
+                2288  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   2  signals received
+                3418  voluntary context switches
+               22402  involuntary context switches
+         23639818738  instructions retired
+         12750736646  cycles elapsed
+          5024975080  peak memory footprint

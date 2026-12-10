@@ -1,0 +1,13 @@
+memory: 16 GiB in the machine; 2 cell(s) planned
+llama32-3b / run-story-4000-greedy
+    zebra #1: prompt_tokens=3438, prompt_tok_s=1371.6, gen_tok_s=35.9, first_token_s=2.5066, peak_mem_gib=2.25
+    mlx #1: prompt_tokens=3438, prompt_tok_s=1315.029, gen_tok_s=38.815, first_token_s=2.6144, peak_mem_gib=3.067
+    zebra #2: prompt_tokens=3438, prompt_tok_s=1343.7, gen_tok_s=36.1, first_token_s=2.5586, peak_mem_gib=2.25
+    mlx #2: prompt_tokens=3438, prompt_tok_s=1324.524, gen_tok_s=33.852, first_token_s=2.5956, peak_mem_gib=3.063
+    zebra #3: prompt_tokens=3438, prompt_tok_s=1347.4, gen_tok_s=35.8, first_token_s=2.5516, peak_mem_gib=2.25
+    mlx #3: prompt_tokens=3438, prompt_tok_s=1275.513, gen_tok_s=38.48, first_token_s=2.6954, peak_mem_gib=3.063
+  -> ok
+llama32-3b / run-story-14000-greedy
+    zebra #1: prompt_tokens=11979, prompt_tok_s=1022.8, gen_tok_s=16.8, first_token_s=11.712, peak_mem_gib=3.175
+    mlx #1: prompt_tokens=11979, prompt_tok_s=1069.18, gen_tok_s=25.916, first_token_s=11.2039, peak_mem_gib=4.68
+    zebra #2: prompt_tokens=11979, prompt_tok_s=674.1, gen_tok_s=17.4, first_token_s=17.7704, peak_mem_gib=3.176
