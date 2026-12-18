@@ -204,6 +204,48 @@ fn matvec_a4_fixture() {
     check("matvec_a4.out.bin", le(&out));
 }
 
+/// matvec_affine.comp: rows 6, cols 512, one weight file per layout in `AFFINE`
+/// (`matvec_affine.<bits>_<group>_<head>.w.in.bin`, rows of Affine blocks with a
+/// sensible scale and bias), shared `matvec_affine.x.in.bin` (512 f32), and
+/// `matvec_affine.<...>.out.bin` (6 f32) from `dot_dequant`.
+const AFFINE: [(usize, usize, usize); 6] = [(4, 64, 1), (6, 64, 0), (3, 32, 2), (8, 128, 1), (2, 32, 0), (5, 128, 0)];
+
+#[test]
+fn matvec_affine_fixture() {
+    use zebra::quant::{dot_dequant, Affine, GgmlType, Head};
+    let x = rand_f32(512, 0x7373_8484);
+    check("matvec_affine.x.in.bin", le(&x));
+    for (i, &(bits, group, head)) in AFFINE.iter().enumerate() {
+        let h = [Head::F16, Head::BF16, Head::F32][head];
+        let a = Affine::new(bits, group, h).unwrap();
+        let (bb, nb) = (a.block_bytes(), 512 / group);
+        let mut w = rand_bytes(6 * nb * bb, 0x1000_0001 + i as u32);
+        let (scale, bias) = (0.06 / (1u32 << bits) as f32, -0.03f32);
+        for blk in 0..6 * nb {
+            let at = blk * bb;
+            match h {
+                Head::F16 => {
+                    w[at..at + 2].copy_from_slice(&zebra::f16::f32_to_f16(scale).to_le_bytes());
+                    w[at + 2..at + 4].copy_from_slice(&zebra::f16::f32_to_f16(bias).to_le_bytes());
+                }
+                Head::BF16 => {
+                    w[at..at + 2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                    w[at + 2..at + 4].copy_from_slice(&((bias.to_bits() >> 16) as u16).to_le_bytes());
+                }
+                Head::F32 => {
+                    w[at..at + 4].copy_from_slice(&scale.to_le_bytes());
+                    w[at + 4..at + 8].copy_from_slice(&bias.to_le_bytes());
+                }
+            }
+        }
+        let rb = nb * bb;
+        let out: Vec<f32> = (0..6).map(|r| dot_dequant(GgmlType::Affine(a), &w[r * rb..(r + 1) * rb], &x)).collect();
+        let name = format!("matvec_affine.{bits}_{group}_{head}");
+        check(&format!("{name}.w.in.bin"), w);
+        check(&format!("{name}.out.bin"), le(&out));
+    }
+}
+
 fn halves(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|h| h.to_le_bytes()).collect()
 }
