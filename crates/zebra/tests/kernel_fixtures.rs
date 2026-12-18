@@ -186,6 +186,24 @@ fn matvec_q6k_fixture() {
     check("matvec_q6k.out.bin", le(&out));
 }
 
+/// matvec_a4.comp: rows 6, cols 512 (8 A4_64 blocks of 36 bytes per row).
+/// `matvec_a4.w.in.bin` (6 x 288 bytes), `matvec_a4.x.in.bin` (512 f32),
+/// `matvec_a4.out.bin` (6 f32), from `dot_dequant`.
+#[test]
+fn matvec_a4_fixture() {
+    use zebra::quant::{dot_dequant, GgmlType};
+    let mut w = rand_bytes(6 * 288, 0x4a4a_6464);
+    for blk in 0..48 {
+        w[blk * 36..blk * 36 + 2].copy_from_slice(&0x1C00u16.to_le_bytes()); // scale ~ 0.0039
+        w[blk * 36 + 2..blk * 36 + 4].copy_from_slice(&0xA7AEu16.to_le_bytes()); // bias ~ -0.03
+    }
+    let x = rand_f32(512, 0x5151_6262);
+    let out: Vec<f32> = (0..6).map(|row| dot_dequant(GgmlType::A4_64, &w[row * 288..(row + 1) * 288], &x)).collect();
+    check("matvec_a4.w.in.bin", w);
+    check("matvec_a4.x.in.bin", le(&x));
+    check("matvec_a4.out.bin", le(&out));
+}
+
 fn halves(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|h| h.to_le_bytes()).collect()
 }
