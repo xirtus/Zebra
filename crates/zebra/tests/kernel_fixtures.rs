@@ -156,3 +156,94 @@ fn matvec_q4k_fixture() {
     check("matvec_q4k.x.in.bin", le(&x));
     check("matvec_q4k.out.bin", le(&out));
 }
+
+fn rand_bytes(n: usize, seed: u32) -> Vec<u8> {
+    let mut r = seed;
+    (0..n)
+        .map(|_| {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r as u8
+        })
+        .collect()
+}
+
+/// matvec_q6k.comp: rows 6, cols 512 (2 blocks per row, 210 bytes each, so rows and
+/// blocks are not word aligned). `matvec_q6k.w.in.bin` (6 x 420 bytes),
+/// `matvec_q6k.x.in.bin` (512 f32), `matvec_q6k.out.bin` (6 f32), from `dot_dequant`.
+#[test]
+fn matvec_q6k_fixture() {
+    use zebra::quant::{dot_dequant, GgmlType};
+    let mut w = rand_bytes(6 * 420, 0xbbbb_cccc);
+    for blk in 0..12 {
+        w[blk * 210 + 208..blk * 210 + 210].copy_from_slice(&0x1C00u16.to_le_bytes()); // d ~ 0.0039
+    }
+    let x = rand_f32(512, 0xdddd_eeee);
+    let out: Vec<f32> = (0..6).map(|row| dot_dequant(GgmlType::Q6_K, &w[row * 420..(row + 1) * 420], &x)).collect();
+    check("matvec_q6k.w.in.bin", w);
+    check("matvec_q6k.x.in.bin", le(&x));
+    check("matvec_q6k.out.bin", le(&out));
+}
+
+fn halves(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|h| h.to_le_bytes()).collect()
+}
+
+/// kv_store.comp: kv_dim 128 at half offset 256 of a 512-half cache (zero elsewhere).
+/// `kv_store.k.in.bin`, `kv_store.v.in.bin` (128 f32 each, some past half range and
+/// some subnormal), `kv_store.kc.exact.bin`, `kv_store.vc.exact.bin` (512 halves each,
+/// rounded to nearest even as `ops::to_f16`). Exact.
+#[test]
+fn kv_store_fixture() {
+    let mut k: Vec<f32> = rand_f32(128, 0x0102_0304).iter().map(|v| v * 4.0).collect();
+    let mut v = rand_f32(128, 0x0506_0708);
+    k[0] = 70000.0;
+    k[1] = -1e-6;
+    v[2] = 3e-5;
+    let mut kc = vec![0u16; 512];
+    let mut vc = vec![0u16; 512];
+    zebra::ops::to_f16(&mut kc[256..384], &k);
+    zebra::ops::to_f16(&mut vc[256..384], &v);
+    check("kv_store.k.in.bin", le(&k));
+    check("kv_store.v.in.bin", le(&v));
+    check("kv_store.kc.exact.bin", halves(&kc));
+    check("kv_store.vc.exact.bin", halves(&vc));
+}
+
+/// attention.comp: heads 4, kv_heads 2 (group 2), head_dim 64, n = 300 positions,
+/// scale 1/8, layer offset 64 halves into the cache, scratch stride 320.
+/// `attention.q.in.bin` (256 f32), `attention.kc.in.bin`, `attention.vc.in.bin`
+/// (64 + 300 * 128 halves), `attention.out.bin` (256 f32) from `ops::attend`.
+#[test]
+fn attention_fixture() {
+    let (heads, group, hd, n, off) = (4usize, 2usize, 64usize, 300usize, 64usize);
+    let kvd = heads / group * hd;
+    let q = rand_f32(heads * hd, 0x1357_2468);
+    let mut kc = vec![0u16; off + n * kvd];
+    let mut vc = vec![0u16; off + n * kvd];
+    zebra::ops::to_f16(&mut kc[off..], &rand_f32(n * kvd, 0x2468_1357));
+    zebra::ops::to_f16(&mut vc[off..], &rand_f32(n * kvd, 0x3141_5926));
+    let mut out = vec![0f32; heads * hd];
+    let mut sc = vec![0f32; n];
+    for h in 0..heads {
+        let ko = off + (h / group) * hd;
+        zebra::ops::attend(&q[h * hd..(h + 1) * hd], &kc[ko..], &vc[ko..], kvd, n, 0.125, &mut sc, &mut out[h * hd..(h + 1) * hd]);
+    }
+    check("attention.q.in.bin", le(&q));
+    check("attention.kc.in.bin", halves(&kc));
+    check("attention.vc.in.bin", halves(&vc));
+    check("attention.out.bin", le(&out));
+}
+
+/// silu_mul.comp: n = 1000. `silu_mul.g.in.bin`, `silu_mul.u.in.bin` (scaled to +-6),
+/// `silu_mul.out.bin` from `ops::silu_mul`.
+#[test]
+fn silu_mul_fixture() {
+    let mut g: Vec<f32> = rand_f32(1000, 0x2718_2818).iter().map(|v| v * 6.0).collect();
+    let u = rand_f32(1000, 0x1618_0339);
+    check("silu_mul.g.in.bin", le(&g));
+    check("silu_mul.u.in.bin", le(&u));
+    zebra::ops::silu_mul(&mut g, &u);
+    check("silu_mul.out.bin", le(&g));
+}
