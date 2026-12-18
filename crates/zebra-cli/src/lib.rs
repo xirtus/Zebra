@@ -235,6 +235,25 @@ pub trait GpuBackend: Send + Sync {
     fn weight_bytes(&self) -> usize;
     /// A sequence of up to `ctx` positions that runs the model's passes.
     fn seq(&self, ctx: usize) -> Result<Box<dyn zebra::model::Accel>, String>;
+    /// The longest context its key/value cache holds; `run` and `serve` stay under it
+    /// so a session lands on the GPU instead of falling back to the CPU.
+    fn max_ctx(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// `ctx` cut to what the GPU's cache holds, saying so when it cuts.
+#[allow(unused_variables)]
+fn gpu_ctx(ctx: usize, gpu: &Gpu) -> usize {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        let max = g.max_ctx();
+        if ctx > max {
+            eprintln!("[zebra] context {ctx} cut to {max}, what the GPU's key/value cache holds (--cpu for more)");
+            return max;
+        }
+    }
+    ctx
 }
 
 /// Puts a model on a plugged-in GPU, or says why not.
@@ -355,7 +374,7 @@ fn run(path: &str, o: Opts) {
     if gpu.is_none() {
         pack(&mut m, &pool, o.pack, &bytes);
     }
-    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    let ctx = gpu_ctx(o.ctx.min(m.cfg.ctx_train.max(16)), &gpu);
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
@@ -690,7 +709,7 @@ fn serve_cmd(path: &str, o: Opts) {
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let family = zebra::chat::Family::detect(template, &m.cfg.arch);
     let model_id = model_id(path, g.get("general.name").and_then(|v| v.as_str()));
-    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    let ctx = gpu_ctx(o.ctx.min(m.cfg.ctx_train.max(16)), &gpu);
     // Several requests at once share each token's pass over the weights on the GPU;
     // on the CPU they would only take turns, so there it stays one.
     let parallel = if gpu.is_some() { o.parallel } else { 1 };
