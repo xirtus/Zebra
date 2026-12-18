@@ -219,11 +219,33 @@ fn pack(m: &mut Model<'_>, pool: &Threads, on: bool, file: &blob::Blob) {
     }
 }
 
+/// A GPU back end that a host program plugs in (Satin on SexOS): it copies the
+/// weights onto its device, then makes one device sequence per session.
+pub trait GpuBackend: Send + Sync {
+    /// What the logs call the device.
+    fn device(&self) -> String;
+    /// Bytes of weights it holds.
+    fn weight_bytes(&self) -> usize;
+    /// A sequence of up to `ctx` positions that runs the model's passes.
+    fn seq(&self, ctx: usize) -> Result<Box<dyn zebra::model::Accel>, String>;
+}
+
+/// Puts a model on a plugged-in GPU, or says why not.
+pub type GpuFactory = fn(&Model<'_>) -> Result<std::sync::Arc<dyn GpuBackend>, String>;
+
+static GPU_FACTORY: std::sync::OnceLock<GpuFactory> = std::sync::OnceLock::new();
+
+/// Plugs in this host's GPU back end (call before [`main`]); `--cpu` and
+/// ZEBRA_GPU=0 still turn it off. Only the first call counts.
+pub fn set_gpu_factory(f: GpuFactory) {
+    let _ = GPU_FACTORY.set(f);
+}
+
 /// The model on this machine's GPU, when there is one that can run it.
 #[cfg(target_os = "macos")]
 type Gpu = Option<std::sync::Arc<zebra_metal::MetalModel>>;
 #[cfg(not(target_os = "macos"))]
-type Gpu = Option<()>;
+type Gpu = Option<std::sync::Arc<dyn GpuBackend>>;
 
 /// Puts the weights on the GPU (Metal on a Mac) unless told not to; the file's copy
 /// of them is then handed back, so they are in memory once. `None`: stay on the CPU.
@@ -246,6 +268,18 @@ fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
             Err(e) => eprintln!("[zebra] GPU not used: {e}"),
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    if let (true, Some(f)) = (on, GPU_FACTORY.get()) {
+        let t = Instant::now();
+        match f(m) {
+            Ok(g) => {
+                let freed = file.release(&m.file_views(true));
+                eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
+                return Some(g);
+            }
+            Err(e) => eprintln!("[zebra] GPU not used: {e}"),
+        }
+    }
     None
 }
 
@@ -256,6 +290,13 @@ fn session<'m, 'a>(m: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize, gpu: &G
     if let Some(g) = gpu {
         match g.seq(ctx) {
             Ok(seq) => return Session::with_state(m, tok, zebra::model::State::with_accel(m, ctx, Box::new(seq))),
+            Err(e) => eprintln!("[zebra] GPU not used for this session: {e}"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        match g.seq(ctx) {
+            Ok(seq) => return Session::with_state(m, tok, zebra::model::State::with_accel(m, ctx, seq)),
             Err(e) => eprintln!("[zebra] GPU not used for this session: {e}"),
         }
     }
@@ -459,6 +500,13 @@ fn moe_bench_state(m: &Model<'_>, ctx: usize, gpu: &Gpu) -> zebra::model::State 
             eprintln!("zebra: GPU sequence: {e}");
             std::process::exit(1)
         })));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        return zebra::model::State::with_accel(m, ctx, g.seq(ctx).unwrap_or_else(|e| {
+            eprintln!("zebra: GPU sequence: {e}");
+            std::process::exit(1)
+        }));
     }
     zebra::model::State::new(m, ctx)
 }
