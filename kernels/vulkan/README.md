@@ -23,6 +23,7 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `kv_store.comp` | one invocation per element | f16 stores (`float16_t`) |
 | `attention.comp` | one workgroup of 256 per query head | loops, shared memory, f16 loads, exp |
 | `silu_mul.comp`, `add.comp` | one invocation per element | straight-line + exp |
+| `copy.comp` | one invocation per word | straight-line (uploads and read-backs) |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
 bytes, read here as 36 little-endian `uint`s. The integer `dotEXT` (Q8_K activations)
