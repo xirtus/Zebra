@@ -13,7 +13,7 @@
 
 pub mod import;
 mod pull;
-mod blob;
+pub mod blob;
 mod cache;
 mod serve;
 pub mod organs;
@@ -177,8 +177,22 @@ fn opts(args: &[String]) -> Opts {
     o
 }
 
-fn load(path: &str) -> blob::Blob {
+/// The model file. `gpu`: a GPU may take the weights, so where the host lets it read them
+/// from the file itself they stay there.
+fn load(path: &str, gpu: bool) -> blob::Blob {
     let t = Instant::now();
+    if let (true, Some(reserve)) = (gpu && GPU_FACTORY.get().is_some(), RESERVE.get()) {
+        match blob::Blob::open_sparse(path, *reserve) {
+            Ok(Some(b)) => {
+                let left = b.absent();
+                eprintln!("[zebra] read {path}: {} MiB in {:.2} s, {} MiB left on the drive for the GPU", (b.len() - left) >> 20, t.elapsed().as_secs_f64(), left >> 20);
+                return b;
+            }
+            Ok(None) => {}
+            // `open` meets the same trouble if it lasts, and says so.
+            Err(e) => eprintln!("[zebra] {path}: {e}; reading all of it"),
+        }
+    }
     let bytes = blob::Blob::open(path).unwrap_or_else(|e| {
         eprintln!("zebra: {path}: {e}");
         std::process::exit(1)
@@ -189,7 +203,7 @@ fn load(path: &str) -> blob::Blob {
 }
 
 fn info(path: &str) {
-    let bytes = load(path);
+    let bytes = load(path, false);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     println!("GGUF v{} · {} tensors · {} metadata keys", g.version, g.tensors.len(), g.kv.len());
     for (k, v) in &g.kv {
@@ -210,7 +224,7 @@ fn info(path: &str) {
     match Model::load(&g) {
         Ok(m) => println!("model: {:?}\nweights viewed: {:.1} MiB", m.cfg, m.weight_bytes() as f64 / 1048576.0),
         Err(e) => println!("model: cannot run yet: {e}"),
-    }
+    };
 }
 
 /// Packs the weights for fast prompt reading unless `--no-pack`.
@@ -257,7 +271,24 @@ fn gpu_ctx(ctx: usize, gpu: &Gpu) -> usize {
 }
 
 /// Puts a model on a plugged-in GPU, or says why not.
-pub type GpuFactory = fn(&Model<'_>) -> Result<std::sync::Arc<dyn GpuBackend>, String>;
+pub type GpuFactory = fn(&Model<'_>, &ModelFile<'_>) -> Result<std::sync::Arc<dyn GpuBackend>, String>;
+
+/// The file behind a model, for a back end that reads the weights from it: a matrix's
+/// place in the file is its place in `bytes`. With `set_reserve`, matrices that are not in
+/// memory read as zeroes until `Model::present`.
+#[derive(Clone, Copy)]
+pub struct ModelFile<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+}
+
+impl ModelFile<'_> {
+    /// Where `data`, a slice of the file, lies in it.
+    pub fn offset(&self, data: &[u8]) -> Option<usize> {
+        let at = (data.as_ptr() as usize).checked_sub(self.bytes.as_ptr() as usize)?;
+        (at.checked_add(data.len())? <= self.bytes.len()).then_some(at)
+    }
+}
 
 static GPU_FACTORY: std::sync::OnceLock<GpuFactory> = std::sync::OnceLock::new();
 
@@ -265,6 +296,15 @@ static GPU_FACTORY: std::sync::OnceLock<GpuFactory> = std::sync::OnceLock::new()
 /// ZEBRA_GPU=0 still turn it off. Only the first call counts.
 pub fn set_gpu_factory(f: GpuFactory) {
     let _ = GPU_FACTORY.set(f);
+}
+
+static RESERVE: std::sync::OnceLock<blob::Reserve> = std::sync::OnceLock::new();
+
+/// Says that the plugged-in GPU reads weights from the model file itself, so `run` and
+/// `serve` leave the big matrices there (see [`blob::Reserve`] for the memory it needs).
+/// Call before [`main`]. Anything that needs them on the CPU after all brings them in.
+pub fn set_reserve(f: blob::Reserve) {
+    let _ = RESERVE.set(f);
 }
 
 /// The model on this machine's GPU, when there is one that can run it.
@@ -276,7 +316,7 @@ type Gpu = Option<std::sync::Arc<dyn GpuBackend>>;
 /// Puts the weights on the GPU (Metal on a Mac) unless told not to; the file's copy
 /// of them is then handed back, so they are in memory once. `None`: stay on the CPU.
 #[allow(unused_variables)]
-fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
+fn gpu(m: &Model<'_>, on: bool, path: &str, file: &blob::Blob) -> Gpu {
     #[cfg(target_os = "macos")]
     if on {
         let t = Instant::now();
@@ -297,7 +337,7 @@ fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
     #[cfg(not(target_os = "macos"))]
     if let (true, Some(f)) = (on, GPU_FACTORY.get()) {
         let t = Instant::now();
-        match f(m) {
+        match f(m, &ModelFile { path, bytes: file }) {
             Ok(g) => {
                 let freed = file.release(&m.file_views(true));
                 eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
@@ -361,12 +401,14 @@ fn fail(e: zebra::Error) -> ! {
 fn run(path: &str, o: Opts) {
     zebra::cpu::force_scalar(o.scalar);
     let t0 = Instant::now();
-    let bytes = load(path);
+    let on = o.gpu && !o.scalar;
+    let bytes = load(path, on);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
+    m.absent = Some(Box::new(|| bytes.fill()));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    let gpu = gpu(&m, o.gpu && !o.scalar, &bytes);
+    let gpu = gpu(&m, on, path, &bytes);
     #[cfg(target_os = "macos")]
     if let (Some(g), true) = (&gpu, o.draft_exact) {
         g.set_exact_drafting(true);
@@ -461,7 +503,7 @@ fn moe_bench(path: &str, args: &[String]) {
             _ => usage(),
         }
     }
-    let bytes = load(path);
+    let bytes = load(path, false);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
     if m.cfg.experts == 0 {
@@ -469,7 +511,7 @@ fn moe_bench(path: &str, args: &[String]) {
         std::process::exit(1)
     }
     let pool = Threads::new(threads);
-    let gpu = gpu(&m, use_gpu && std::env::var("ZEBRA_GPU").as_deref() != Ok("0"), &bytes);
+    let gpu = gpu(&m, use_gpu && std::env::var("ZEBRA_GPU").as_deref() != Ok("0"), path, &bytes);
     if gpu.is_none() {
         pack(&mut m, &pool, true, &bytes);
     }
@@ -691,12 +733,13 @@ fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<st
 
 fn serve_cmd(path: &str, o: Opts) {
     // The server lives for the whole process, so the model is leaked to 'static.
-    let file: &'static blob::Blob = Box::leak(Box::new(load(path)));
+    let file: &'static blob::Blob = Box::leak(Box::new(load(path, o.gpu)));
     let bytes: &'static [u8] = file;
     let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
     let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
+    model.absent = Some(Box::new(|| file.fill()));
     let pool = Threads::new(o.threads);
-    let gpu = gpu(&model, o.gpu, file);
+    let gpu = gpu(&model, o.gpu, path, file);
     #[cfg(target_os = "macos")]
     if let (Some(g), true) = (&gpu, o.draft_exact) {
         g.set_exact_drafting(true);
