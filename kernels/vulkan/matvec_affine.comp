@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// out = W x for `zebra import`'s Affine weights (every MLX affine layout: 2, 3, 4, 5, 6
+// or 8 bits in groups of 32, 64 or 128; a scale and a bias per group in f16, bf16 or
+// f32 ahead of the packed weights, LSB first) and f32 x. Blocks are whole words (a 4 or
+// 8 byte header plus group*bits/8 bytes). One 32-wide subgroup per output row; each
+// lane takes whole blocks, then the subgroup sums.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32, local_size_y = 4) in;                          // 4 rows per workgroup
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+// head: 0 f16, 1 bf16, 2 f32 (zebra::quant::Head).
+layout(push_constant) uniform P { uint cols; uint rows; uint bits; uint group; uint head; } p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;           // 0..31
+    uint nb = p.cols / p.group;
+    uint hw = p.head == 2u ? 2u : 1u;              // header words
+    uint bw = hw + (p.group * p.bits >> 5);        // words per block
+    uint mask = (1u << p.bits) - 1u;
+    float acc = 0.0;
+    for (uint b = lane; b < nb; b += 32u) {
+        uint base = (row * nb + b) * bw;
+        float scale, bias;
+        if (p.head == 2u) {
+            scale = uintBitsToFloat(w[base]);
+            bias = uintBitsToFloat(w[base + 1u]);
+        } else if (p.head == 1u) {
+            scale = uintBitsToFloat(w[base] << 16);
+            bias = uintBitsToFloat(w[base] & 0xffff0000u);
+        } else {
+            vec2 sb = unpackHalf2x16(w[base]);
+            scale = sb.x;
+            bias = sb.y;
+        }
+        uint qs = base + hw, xb = b * p.group;
+        float s = 0.0, sx = 0.0;
+        for (uint e = 0u; e < p.group; ++e) {
+            uint at = e * p.bits, i = at >> 5, sh = at & 31u;
+            uint q = w[qs + i] >> sh;
+            if (sh + p.bits > 32u) q |= w[qs + i + 1u] << (32u - sh);
+            float a = x[xb + e];
+            s += float(q & mask) * a;
+            sx += a;
+        }
+        acc += scale * s + bias * sx;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

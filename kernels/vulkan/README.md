@@ -19,6 +19,13 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `rms_norm.comp` | one workgroup of 256 per vector | loops, shared memory, barrier (V2) |
 | `softmax.comp` | one workgroup of 256 per row | loops, shared memory, barrier (V2) |
 | `matvec_q4k.comp` | one subgroup (32) per output row | loops, `subgroupAdd` (V2 + subgroups) |
+| `matvec_q6k.comp` | one subgroup (32) per output row | as Q4_K, plus unaligned byte reads and int8 scales |
+| `matvec_a4.comp` | one subgroup (32) per output row | A4_64 (`zebra import`, MLX 4-bit): f16 scale + bias per 64 weights; each lane one word of one of four blocks |
+| `matvec_affine.comp` | one subgroup (32) per output row | every `Affine` layout (2-8 bits, groups 32/64/128, f16/bf16/f32 header); push `{cols, rows, bits, group, head}`; each lane whole blocks |
+| `kv_store.comp` | one invocation per element | f16 stores (`float16_t`) |
+| `attention.comp` | one workgroup of 256 per query head | loops, shared memory, f16 loads, exp |
+| `silu_mul.comp`, `add.comp` | one invocation per element | straight-line + exp |
+| `copy.comp` | one invocation per word | straight-line (uploads and read-backs) |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
 bytes, read here as 36 little-endian `uint`s. The integer `dotEXT` (Q8_K activations)

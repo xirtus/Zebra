@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// out = W x for Q6_K weights and f32 x. One 32-wide subgroup per output row. A Q6_K
+// block is 210 bytes (ql[128], qh[64], scales[16] int8, d f16 at 208), so blocks are
+// not word aligned: bytes are read out of the word array. Lane l takes elements
+// l + {0, 32, 64, 96} of both 128-element halves (8 a block), as ggml's dequantiser
+// orders them; then the subgroup sums.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32, local_size_y = 4) in;                          // 4 rows per workgroup
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };    // rows * cols/256 blocks
+layout(set = 0, binding = 1, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint rows; } p;
+
+uint byte_at(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xffu;
+}
+
+float scale_at(uint b) {
+    return float(int(byte_at(b) << 24) >> 24);   // int8
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.rows) return;
+    uint l = gl_SubgroupInvocationID;           // 0..31
+    uint nb = p.cols >> 8;
+    uint is = l >> 4;
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        uint base = (row * nb + b) * 210u;
+        float d = unpackHalf2x16(byte_at(base + 208u) | (byte_at(base + 209u) << 8)).x;
+        for (uint n = 0u; n < 2u; ++n) {
+            uint ql = base + 64u * n, qh = base + 128u + 32u * n, sc = base + 192u + 8u * n;
+            uint xb = b * 256u + 128u * n + l;
+            uint a0 = byte_at(ql + l), a1 = byte_at(ql + l + 32u), h = byte_at(qh + l);
+            float q1 = float(int((a0 & 0xfu) | ((h & 3u) << 4)) - 32);
+            float q2 = float(int((a1 & 0xfu) | (((h >> 2) & 3u) << 4)) - 32);
+            float q3 = float(int((a0 >> 4) | (((h >> 4) & 3u) << 4)) - 32);
+            float q4 = float(int((a1 >> 4) | (((h >> 6) & 3u) << 4)) - 32);
+            acc += d * (scale_at(sc + is) * q1 * x[xb] + scale_at(sc + is + 2u) * q2 * x[xb + 32u]
+                      + scale_at(sc + is + 4u) * q3 * x[xb + 64u] + scale_at(sc + is + 6u) * q4 * x[xb + 96u]);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (l == 0u) o[row] = acc;
+}

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// SwiGLU's gate, as ops::silu_mul: g[i] = g[i] / (1 + exp(-g[i])) * u[i].
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer G { float g[]; };
+layout(set = 0, binding = 1, std430) readonly buffer U { float u[]; };
+layout(push_constant) uniform P { uint n; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float a = g[i];
+    g[i] = a / (1.0 + exp(-a)) * u[i];
+}

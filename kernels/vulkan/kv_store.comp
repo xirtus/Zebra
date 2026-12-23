@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Writes one position's keys and values into a layer's f16 cache, rounded to nearest
+// even like the CPU's to_f16: cache[off + i] = half(src[i]) for i < kv_dim, for both.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer K { float k[]; };
+layout(set = 0, binding = 1, std430) readonly buffer V { float v[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer KC { float16_t kc[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer VC { float16_t vc[]; };
+layout(push_constant) uniform P { uint kv_dim; uint off; } p;   // off: halves into the cache
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.kv_dim) return;
+    kc[p.off + i] = float16_t(k[i]);
+    vc[p.off + i] = float16_t(v[i]);
+}
