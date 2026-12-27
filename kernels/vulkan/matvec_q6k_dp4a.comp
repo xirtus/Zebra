@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// DP4A out = W x for Q6_K weights (210 B unaligned blocks) and block_q8_K activations.
+// 4 subgroups x 2 output rows = 8 rows per workgroup sharing one Q8_K activation
+// block broadcast through shared memory. Branchless SWAR ((q6 + 0x60606060) ^ 0x80808080)
+// shifts four unsigned 6-bit quants (0..63) to signed int8 (-32..31) with zero borrow
+// for dotPacked4x8EXT (OpSDot). Exact i32 subgroup reductions per block match
+// zebra::quant::vec_dot_ref(Q6_K). Fall back to matvec_q6k.comp when unavailable.
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Core SPIR-V 1.6 OpSDot (4450) with PackedVectorFormat4x8Bit (0); capabilities
+// DotProduct (6019) and DotProductInput4x8BitPacked (6018). Matches
+// GL_EXT_integer_dot_product dotPacked4x8EXT(int, int) on stock glslang 15.1.0.
+spirv_instruction(capabilities = [6019, 6018], id = 4450)
+int dotPacked4x8_s32(int a, int b, spirv_literal int packed_format);
+#define dotPacked4x8EXT(a, b) dotPacked4x8_s32((a), (b), 0)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Q8 { uint q8[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint rows; } p;
+
+shared uint sh_q[64];
+shared float sh_d;
+
+uint byte_at(uint addr) {
+    return (w[addr >> 2u] >> ((addr & 3u) * 8u)) & 0xffu;
+}
+
+uint u32_at(uint addr) {
+    uint idx = addr >> 2u;
+    uint sh = (addr & 3u) * 8u;
+    uint lo = w[idx] >> sh;
+    return sh == 0u ? lo : (lo | (w[idx + 1u] << (32u - sh)));
+}
+
+int load_q6_4(uint base, uint n, uint qidx, uint k) {
+    uint ql4 = u32_at(base + 64u * n + (qidx & 1u) * 32u + k);
+    uint qh4 = u32_at(base + 128u + 32u * n + k);
+    uint lo4 = qidx >= 2u ? ((ql4 >> 4u) & 0x0f0f0f0fu) : (ql4 & 0x0f0f0f0fu);
+    uint hi4 = ((qh4 >> (2u * qidx)) & 0x03030303u) << 4u;
+    uint q6_4 = lo4 | hi4;
+    return int((q6_4 + 0x60606060u) ^ 0x80808080u);
+}
+
+void main() {
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_LocalInvocationID.y;
+    uint tid = sg * 32u + gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 8u + sg * 2u;
+    uint nb = p.cols >> 8u;
+    uint qidx = lane >> 3u;
+    uint k = (lane & 7u) * 4u;
+    uint is = k >> 4u;
+
+    float acc[2];
+    acc[0] = 0.0;
+    acc[1] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint qb = b * 73u;
+        if (tid < 64u) {
+            sh_q[tid] = q8[qb + 1u + tid];
+        } else if (tid == 64u) {
+            sh_d = uintBitsToFloat(q8[qb]);
+        }
+        barrier();
+
+        int x0 = int(sh_q[lane]);
+        int x1 = int(sh_q[32u + lane]);
+        float dq8 = sh_d;
+
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = min(row0 + r, p.rows - 1u);
+            uint base = (row * nb + b) * 210u;
+            float d = unpackHalf2x16(byte_at(base + 208u) | (byte_at(base + 209u) << 8u)).x;
+            int sc0 = int(byte_at(base + 192u + is + 2u * qidx) << 24u) >> 24;
+            int sc1 = int(byte_at(base + 200u + is + 2u * qidx) << 24u) >> 24;
+            int sumi = sc0 * dotPacked4x8EXT(load_q6_4(base, 0u, qidx, k), x0)
+                     + sc1 * dotPacked4x8EXT(load_q6_4(base, 1u, qidx, k), x1);
+            int blk_sumi = subgroupAdd(sumi);
+            if (lane == 0u) {
+                acc[r] += dq8 * d * float(blk_sumi);
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        if (row0 < p.rows) o[row0] = acc[0];
+        if (row0 + 1u < p.rows) o[row0 + 1u] = acc[1];
+    }
+}

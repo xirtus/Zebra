@@ -28,14 +28,35 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `copy.comp` | one invocation per word | straight-line (uploads and read-backs) |
 | `argmax.comp` | one workgroup of 256 | loops, shared memory, barrier; lowest-id tie break, writes `tok_cur[0]` and `tok_out[step]` |
 | `embed_row.comp` | one invocation per element | reads `tok_cur[0]`, dequantizes/copies one row (`Q4_K`, `Q6_K`, `A4_64`, `Affine`, `F16`, `F32`) times `scale` |
+| `quantize_q8k.comp` | one workgroup of 256 per 256-elem block | quantizes `f32[]` to `block_q8_K` (73 uints = 292 B: `d`, packed `qs[256]`, packed `bsums[16]`); matches `quant::quantize_q8_k` |
+| `matvec_q4k_dp4a.comp` | 4 subgroups x 2 rows = 8 rows/WG | core SPIR-V 1.6 `OpSDot` (`GL_EXT_spirv_intrinsics` for `glslang 15.1.0`, matching `GL_EXT_integer_dot_product`), shared-mem `Q8_K` broadcast, coalesced 128 B/warp loads, exact `i32` `subgroupAdd` |
+| `matvec_q6k_dp4a.comp` | 4 subgroups x 2 rows = 8 rows/WG | core SPIR-V 1.6 `OpSDot`, shared-mem `Q8_K` broadcast, SWAR branchless `q6 -> i8`, exact `i32` `subgroupAdd` |
+| `gemm_q4k_dp4a.comp` | `ceil(n/8) x ceil(m/8)`, 8 rows x 8 tokens/WG | core SPIR-V 1.6 `OpSDot` tiled prefill GEMM; reads each `Q4_K` weight byte once per 8 tokens, writes `O[tok * stride + row]` |
+| `gemm_q6k_dp4a.comp` | `ceil(n/8) x ceil(m/8)`, 8 rows x 8 tokens/WG | core SPIR-V 1.6 `OpSDot` tiled prefill GEMM; reads/unpacks each `Q6_K` block once per 8 tokens, writes `O[tok * stride + row]` |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
-bytes, read here as 36 little-endian `uint`s. The integer `dotEXT` (Q8_K activations)
-version of the matvec comes after Bobbin has int8 dot product (V5).
+bytes, read here as 36 little-endian `uint`s; Q8_K blocks are 292 bytes (73 `uint`s:
+`d` f32, `qs[256]` i8, `bsums[16]` i16).
+
+Runtime dispatch contract: use `quantize_q8k` + `{matvec,gemm}_{q4k,q6k}_dp4a` when
+`VK_KHR_shader_integer_dot_product` (`shaderIntegerDotProduct` in Vulkan 1.3) and
+32-wide subgroups are advertised; fall back to `matvec_q4k.comp` / `matvec_q6k.comp`
+(scalar f32-activation path, kept intact) whenever the extension is absent.
 
 Each `.spv` next to its `.comp` is the committed build (glslang 15.1.0 from Ubuntu
 24.04, `-V --target-env vulkan1.3`, no optimizer). `scripts/build_kernels.sh` rebuilds
-them; CI runs it with `--check` and fails on any difference.
+and runs `spirv-val --target-env vulkan1.3` when installed; CI runs both in `sexos`.
+
+### DP4A push constants and bindings
+
+| kernel | bindings (set 0) | push constants |
+|---|---|---|
+| `quantize_q8k` | `0: X (f32)`, `1: Q8 (uint)` | `{ uint n_blocks; }` (4 B) |
+| `matvec_q4k_dp4a`, `matvec_q6k_dp4a` | `0: W (uint)`, `1: Q8 (uint)`, `2: O (f32)` | `{ uint cols; uint rows; }` (8 B) |
+| `gemm_q4k_dp4a`, `gemm_q6k_dp4a` | `0: W (uint)`, `1: Q8 (uint)`, `2: O (f32)` | `{ uint cols; uint n; uint m; uint stride; }` (16 B) |
+
+Speculative draft-tree verify (3–4 tok/pass) ABI and bandwidth roadmap:
+[../../docs/SPECULATIVE_TREE_VERIFY.md](../../docs/SPECULATIVE_TREE_VERIFY.md).
 
 `fixtures/` holds expected outputs from the CPU reference (`crates/zebra/src/quant.rs`,
 itself checked against gguf-py), kept current by `crates/zebra/tests/kernel_fixtures.rs`:

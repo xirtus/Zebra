@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Quantizes f32 activations to ggml block_q8_K (73 uint words = 292 B per 256 elements):
+//   word 0       d (f32 bits)
+//   words 1..64  qs[256] (signed int8, 4 packed little-endian per uint)
+//   words 65..72 bsums[16] (signed int16 sums of 16 consecutive qs, 2 LE per uint)
+// Matches zebra::quant::quantize_q8_k identically (lowest-index tie break on |x|).
+// One workgroup of 256 threads per 256-element block, so a single dispatch covers
+// both decode (M = 1) and batched prefill (M * cols / 256 blocks).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Q8 { uint q8[]; };
+layout(push_constant) uniform P { uint n_blocks; } p;
+
+shared float sval[256];
+shared float sabs[256];
+shared uint sidx[256];
+shared int sqs[256];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    if (b >= p.n_blocks) return;
+    uint t = gl_LocalInvocationID.x;
+    float v = x[b * 256u + t];
+    float av = abs(v);
+    sval[t] = v;
+    sabs[t] = av;
+    sidx[t] = t;
+    barrier();
+
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) {
+            if (sabs[t + k] > sabs[t] || (sabs[t + k] == sabs[t] && sidx[t + k] < sidx[t])) {
+                sabs[t] = sabs[t + k];
+                sidx[t] = sidx[t + k];
+            }
+        }
+        barrier();
+    }
+
+    float amax = sabs[0];
+    float maxv = sval[sidx[0]];
+    float iscale = amax == 0.0 ? 0.0 : (-127.0 / maxv);
+    float prod = iscale * v;
+    int qi = amax == 0.0 ? 0 : min(prod >= 0.0 ? int(prod + 0.5) : int(prod - 0.5), 127);
+    sqs[t] = qi;
+    barrier();
+
+    uint base = b * 73u;
+    if (t == 0u) {
+        q8[base] = floatBitsToUint(amax == 0.0 ? 0.0 : (1.0 / iscale));
+    }
+    if (t < 64u) {
+        uint k = t * 4u;
+        q8[base + 1u + t] = (uint(sqs[k]) & 0xffu)
+                          | ((uint(sqs[k + 1u]) & 0xffu) << 8u)
+                          | ((uint(sqs[k + 2u]) & 0xffu) << 16u)
+                          | ((uint(sqs[k + 3u]) & 0xffu) << 24u);
+    }
+    if (t < 8u) {
+        int s0 = 0;
+        int s1 = 0;
+        uint e0 = t * 32u;
+        for (uint k = 0u; k < 16u; ++k) {
+            s0 += sqs[e0 + k];
+            s1 += sqs[e0 + 16u + k];
+        }
+        q8[base + 65u + t] = (uint(s0) & 0xffffu) | ((uint(s1) & 0xffffu) << 16u);
+    }
+}

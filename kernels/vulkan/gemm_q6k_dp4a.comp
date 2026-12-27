@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tiled DP4A prefill GEMM (TILE_M=8 tokens x TILE_N=8 rows) for Q6_K weights (210 B
+// unaligned blocks) and block_q8_K activations. Output O[tok * stride + row] matches
+// zebra::ops::matmat. Each Q6_K weight block is read and SWAR-unpacked once per 8
+// tokens; Q8_K activations are broadcast through shared memory across all 8 rows.
+// Grid: gl_WorkGroupID.x = ceil(n / 8), gl_WorkGroupID.y = ceil(m / 8).
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Core SPIR-V 1.6 OpSDot (4450) with PackedVectorFormat4x8Bit (0); capabilities
+// DotProduct (6019) and DotProductInput4x8BitPacked (6018). Matches
+// GL_EXT_integer_dot_product dotPacked4x8EXT(int, int) on stock glslang 15.1.0.
+spirv_instruction(capabilities = [6019, 6018], id = 4450)
+int dotPacked4x8_s32(int a, int b, spirv_literal int packed_format);
+#define dotPacked4x8EXT(a, b) dotPacked4x8_s32((a), (b), 0)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Q8 { uint q8[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint n; uint m; uint stride; } p;
+
+shared uint sh_q[8][64];
+shared float sh_d[8];
+
+uint byte_at(uint addr) {
+    return (w[addr >> 2u] >> ((addr & 3u) * 8u)) & 0xffu;
+}
+
+uint u32_at(uint addr) {
+    uint idx = addr >> 2u;
+    uint sh = (addr & 3u) * 8u;
+    uint lo = w[idx] >> sh;
+    return sh == 0u ? lo : (lo | (w[idx + 1u] << (32u - sh)));
+}
+
+int load_q6_4(uint base, uint n, uint qidx, uint k) {
+    uint ql4 = u32_at(base + 64u * n + (qidx & 1u) * 32u + k);
+    uint qh4 = u32_at(base + 128u + 32u * n + k);
+    uint lo4 = qidx >= 2u ? ((ql4 >> 4u) & 0x0f0f0f0fu) : (ql4 & 0x0f0f0f0fu);
+    uint hi4 = ((qh4 >> (2u * qidx)) & 0x03030303u) << 4u;
+    uint q6_4 = lo4 | hi4;
+    return int((q6_4 + 0x60606060u) ^ 0x80808080u);
+}
+
+void main() {
+    if (p.n == 0u || p.m == 0u || p.cols == 0u) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_LocalInvocationID.y;
+    uint tid = sg * 32u + gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * 8u + sg * 2u;
+    uint m0 = gl_WorkGroupID.y * 8u;
+    uint nb = p.cols >> 8u;
+    uint qidx = lane >> 3u;
+    uint k = (lane & 7u) * 4u;
+    uint is = k >> 4u;
+
+    float acc[2][8];
+    for (uint r = 0u; r < 2u; ++r) {
+        for (uint tm = 0u; tm < 8u; ++tm) {
+            acc[r][tm] = 0.0;
+        }
+    }
+
+    for (uint b = 0u; b < nb; ++b) {
+        for (uint i = tid; i < 8u * 64u; i += 128u) {
+            uint tm = i >> 6u;
+            uint wi = i & 63u;
+            uint tok = m0 + tm;
+            sh_q[tm][wi] = tok < p.m ? q8[(tok * nb + b) * 73u + 1u + wi] : 0u;
+        }
+        if (tid < 8u) {
+            uint tok = m0 + tid;
+            sh_d[tid] = tok < p.m ? uintBitsToFloat(q8[(tok * nb + b) * 73u]) : 0.0;
+        }
+        barrier();
+
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = min(n0 + r, p.n - 1u);
+            uint base = (row * nb + b) * 210u;
+            float d = unpackHalf2x16(byte_at(base + 208u) | (byte_at(base + 209u) << 8u)).x;
+            int sc0 = int(byte_at(base + 192u + is + 2u * qidx) << 24u) >> 24;
+            int sc1 = int(byte_at(base + 200u + is + 2u * qidx) << 24u) >> 24;
+            int qs4_0 = load_q6_4(base, 0u, qidx, k);
+            int qs4_1 = load_q6_4(base, 1u, qidx, k);
+
+            for (uint tm = 0u; tm < 8u; ++tm) {
+                int x0 = int(sh_q[tm][lane]);
+                int x1 = int(sh_q[tm][32u + lane]);
+                int blk_sumi = subgroupAdd(sc0 * dotPacked4x8EXT(qs4_0, x0)
+                                         + sc1 * dotPacked4x8EXT(qs4_1, x1));
+                if (lane == 0u) {
+                    acc[r][tm] += sh_d[tm] * d * float(blk_sumi);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = n0 + r;
+            if (row < p.n) {
+                for (uint tm = 0u; tm < 8u; ++tm) {
+                    uint tok = m0 + tm;
+                    if (tok < p.m) {
+                        o[tok * p.stride + row] = acc[r][tm];
+                    }
+                }
+            }
+        }
+    }
+}
