@@ -160,6 +160,7 @@ fn run_case(m: &Model<'_>, tok: &Tokenizer<'_>, ctx: usize, max_tokens: usize, b
     });
     let t = s.step_timing();
     let pos = s.state.pos;
+    drop(s);
     let lg = Arc::try_unwrap(log).ok().unwrap().into_inner().unwrap();
     (out, lg, t, pos)
 }
