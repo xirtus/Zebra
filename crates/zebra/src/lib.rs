@@ -43,6 +43,7 @@ pub mod safetensors;
 pub mod sampler;
 pub mod session;
 pub mod tokenizer;
+pub mod vulkan;
 
 #[cfg(feature = "std")]
 pub mod host;

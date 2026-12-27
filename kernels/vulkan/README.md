@@ -33,15 +33,23 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `matvec_q6k_dp4a.comp` | 4 subgroups x 2 rows = 8 rows/WG | core SPIR-V 1.6 `OpSDot`, shared-mem `Q8_K` broadcast, SWAR branchless `q6 -> i8`, exact `i32` `subgroupAdd` |
 | `gemm_q4k_dp4a.comp` | `ceil(n/8) x ceil(m/8)`, 8 rows x 8 tokens/WG | core SPIR-V 1.6 `OpSDot` tiled prefill GEMM; reads each `Q4_K` weight byte once per 8 tokens, writes `O[tok * stride + row]` |
 | `gemm_q6k_dp4a.comp` | `ceil(n/8) x ceil(m/8)`, 8 rows x 8 tokens/WG | core SPIR-V 1.6 `OpSDot` tiled prefill GEMM; reads/unpacks each `Q6_K` block once per 8 tokens, writes `O[tok * stride + row]` |
+| `swiglu_q4k_dp4a.comp` | 4 subgroups x 1 row = 4 rows/WG | fused `silu(Wg . x) * (Wu . x)` in registers (`Q4_K`, `OpSDot`, shared `Q8_K` read once); eliminates intermediate HBM round-trip & `silu_mul` dispatch |
+| `swiglu_q6k_dp4a.comp` | 4 subgroups x 1 row = 4 rows/WG | fused `silu(Wg . x) * (Wu . x)` in registers (`Q6_K`, `OpSDot`, SWAR `q6 -> i8`) |
+| `qkv_q4k_dp4a.comp` | `ceil((q+k+v)/4)`, 4 rows/WG | fused `Q/K/V` projection sharing one `Q8_K` load (`Wq/Wk` `Q4_K`, `Wv` `Q4_K` via `v_ty=0` or `Q6_K` via `v_ty=1`) |
+| `kv_store_int8.comp` | `kv_heads x 2`, 128 threads/WG | symmetric per-head packed `int8` + `f32` scale KV quantizer (`1.94x` smaller vs f16 at `head_dim=128`, `1.88x` at `64`, no f16 overflow/subnormal loss) |
+| `kv_dequant_int8.comp` | `ceil(kv_dim/256) x n_pos`, 64 threads/WG | unpacks `n_pos` positions of packed `int8` + `f32` scale K/V back to `f32` |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
 bytes, read here as 36 little-endian `uint`s; Q8_K blocks are 292 bytes (73 `uint`s:
 `d` f32, `qs[256]` i8, `bsums[16]` i16).
 
-Runtime dispatch contract: use `quantize_q8k` + `{matvec,gemm}_{q4k,q6k}_dp4a` when
-`VK_KHR_shader_integer_dot_product` (`shaderIntegerDotProduct` in Vulkan 1.3) and
-32-wide subgroups are advertised; fall back to `matvec_q4k.comp` / `matvec_q6k.comp`
-(scalar f32-activation path, kept intact) whenever the extension is absent.
+Runtime dispatch contract (implemented in `no_std` `zebra::vulkan`): use
+`quantize_q8k` + `{matvec,gemm}_{q4k,q6k}_dp4a`, `swiglu_{q4k,q6k}_dp4a`, and
+`qkv_q4k_dp4a` when `VK_KHR_shader_integer_dot_product` (`shaderIntegerDotProduct`
+in Vulkan 1.3) and 32-wide subgroups are advertised; fall back to `matvec_q4k.comp` /
+`matvec_q6k.comp` (scalar f32-activation path, kept intact) whenever absent or forced
+scalar via `zebra::vulkan::force_scalar(true)`. `kv_store_int8` / `kv_dequant_int8`
+need no 16-bit storage extension and cut KV bytes nearly 2x vs f16.
 
 Each `.spv` next to its `.comp` is the committed build (glslang 15.1.0 from Ubuntu
 24.04, `-V --target-env vulkan1.3`, no optimizer). `scripts/build_kernels.sh` rebuilds
@@ -54,6 +62,10 @@ and runs `spirv-val --target-env vulkan1.3` when installed; CI runs both in `sex
 | `quantize_q8k` | `0: X (f32)`, `1: Q8 (uint)` | `{ uint n_blocks; }` (4 B) |
 | `matvec_q4k_dp4a`, `matvec_q6k_dp4a` | `0: W (uint)`, `1: Q8 (uint)`, `2: O (f32)` | `{ uint cols; uint rows; }` (8 B) |
 | `gemm_q4k_dp4a`, `gemm_q6k_dp4a` | `0: W (uint)`, `1: Q8 (uint)`, `2: O (f32)` | `{ uint cols; uint n; uint m; uint stride; }` (16 B) |
+| `swiglu_q4k_dp4a`, `swiglu_q6k_dp4a` | `0: Wg (uint)`, `1: Wu (uint)`, `2: Q8 (uint)`, `3: O (f32)` | `{ uint cols; uint rows; }` (8 B) |
+| `qkv_q4k_dp4a` | `0: Wq`, `1: Wk`, `2: Wv`, `3: Q8`, `4: Q`, `5: K`, `6: V` | `{ uint cols; uint q_rows; uint k_rows; uint v_rows; uint v_ty; }` (20 B) |
+| `kv_store_int8` | `0: K`, `1: V`, `2: KC_Q`, `3: KC_S`, `4: VC_Q`, `5: VC_S` | `{ uint head_dim; uint kv_heads; uint q_off; uint s_off; }` (16 B) |
+| `kv_dequant_int8` | `0: KC_Q`, `1: KC_S`, `2: VC_Q`, `3: VC_S`, `4: K_OUT`, `5: V_OUT` | `{ uint head_dim; uint kv_heads; uint n_pos; uint q_off; uint s_off; }` (20 B) |
 
 Speculative draft-tree verify (3–4 tok/pass) ABI and bandwidth roadmap:
 [../../docs/SPECULATIVE_TREE_VERIFY.md](../../docs/SPECULATIVE_TREE_VERIFY.md).
