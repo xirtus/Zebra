@@ -67,7 +67,7 @@ void main() {
     uint sg = gl_LocalInvocationID.y;
     uint tid = sg * 32u + gl_LocalInvocationID.x;
     uint gid = gl_WorkGroupID.x * 4u + sg;
-    bool active = gid < total;
+    bool is_active = gid < total;
 
     uint kind = 0u;
     uint row = 0u;
@@ -77,11 +77,11 @@ void main() {
     } else if (gid < p.q_rows + p.k_rows) {
         kind = 1u;
         row = gid - p.q_rows;
-    } else if (active) {
+    } else if (is_active) {
         kind = 2u;
         row = gid - p.q_rows - p.k_rows;
     }
-    bool is_q6 = active && kind == 2u && p.v_ty == 1u;
+    bool is_q6 = is_active && kind == 2u && p.v_ty == 1u;
 
     uint nb = p.cols >> 8u;
     uint j = lane >> 3u;
@@ -109,7 +109,7 @@ void main() {
         }
         barrier();
 
-        if (active) {
+        if (is_active) {
             float dq8 = sh_d;
             if (is_q6) {
                 int x0 = int(sh_q[lane]);
@@ -162,7 +162,7 @@ void main() {
         barrier();
     }
 
-    if (lane == 0u && active) {
+    if (lane == 0u && is_active) {
         if (kind == 0u) q_out[row] = acc;
         else if (kind == 1u) k_out[row] = acc;
         else v_out[row] = acc;
