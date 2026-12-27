@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Tiled DP4A prefill GEMM (TILE_M=8 tokens x TILE_N=8 rows) for Q4_K weights and
+// block_q8_K activations. Output O[tok * stride + row] matches zebra::ops::matmat.
+// Each weight byte is read and unpacked once per 8-token tile; each Q8_K activation
+// block is broadcast through shared memory across all 8 rows. Grid:
+//   gl_WorkGroupID.x = ceil(n / 8), gl_WorkGroupID.y = ceil(m / 8).
+// Exact i32 per-block reductions ensure M=1..8 and ragged tiles match matvec_q4k_dp4a.
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Core SPIR-V 1.6 OpSDot (4450) with PackedVectorFormat4x8Bit (0); capabilities
+// DotProduct (6019) and DotProductInput4x8BitPacked (6018). Matches
+// GL_EXT_integer_dot_product dotPacked4x8EXT(int, int) on stock glslang 15.1.0.
+spirv_instruction(capabilities = [6019, 6018], id = 4450)
+int dotPacked4x8_s32(int a, int b, spirv_literal int packed_format);
+#define dotPacked4x8EXT(a, b) dotPacked4x8_s32((a), (b), 0)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Q8 { uint q8[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint n; uint m; uint stride; } p;
+
+shared uint sh_q[8][64];
+shared int sh_bs[8][16];
+shared float sh_d[8];
+
+void main() {
+    if (p.n == 0u || p.m == 0u || p.cols == 0u) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_LocalInvocationID.y;
+    uint tid = sg * 32u + gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * 8u + sg * 2u;
+    uint m0 = gl_WorkGroupID.y * 8u;
+    uint nb = p.cols >> 8u;
+    uint j = lane >> 3u;
+    uint off = lane & 7u;
+    uint shift = 16u * (j & 1u);
+    uint qidx_lo = 16u * j + off;
+    uint qidx_hi = qidx_lo + 8u;
+    uint b0 = 4u * j;
+
+    float acc[2][8];
+    for (uint r = 0u; r < 2u; ++r) {
+        for (uint tm = 0u; tm < 8u; ++tm) {
+            acc[r][tm] = 0.0;
+        }
+    }
+
+    for (uint b = 0u; b < nb; ++b) {
+        for (uint i = tid; i < 8u * 64u; i += 128u) {
+            uint tm = i >> 6u;
+            uint wi = i & 63u;
+            uint tok = m0 + tm;
+            sh_q[tm][wi] = tok < p.m ? q8[(tok * nb + b) * 73u + 1u + wi] : 0u;
+        }
+        if (tid < 64u) {
+            uint tm = tid >> 3u;
+            uint bi = tid & 7u;
+            uint tok = m0 + tm;
+            if (tok < p.m) {
+                uint pw = q8[(tok * nb + b) * 73u + 65u + bi];
+                sh_bs[tm][2u * bi] = int(pw << 16u) >> 16;
+                sh_bs[tm][2u * bi + 1u] = int(pw) >> 16;
+            } else {
+                sh_bs[tm][2u * bi] = 0;
+                sh_bs[tm][2u * bi + 1u] = 0;
+            }
+        }
+        if (tid < 8u) {
+            uint tok = m0 + tid;
+            sh_d[tid] = tok < p.m ? uintBitsToFloat(q8[(tok * nb + b) * 73u]) : 0.0;
+        }
+        barrier();
+
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = min(n0 + r, p.n - 1u);
+            uint base = (row * nb + b) * 36u;
+            vec2 dm = unpackHalf2x16(w[base]);
+            uint u0 = w[base + 1u];
+            uint u1 = w[base + 2u];
+            uint u2 = w[base + 3u];
+            uint sc_lo, sc_hi, mn_lo, mn_hi;
+            if (j < 2u) {
+                sc_lo = (u0 >> shift) & 63u;
+                sc_hi = (u0 >> (shift + 8u)) & 63u;
+                mn_lo = (u1 >> shift) & 63u;
+                mn_hi = (u1 >> (shift + 8u)) & 63u;
+            } else {
+                sc_lo = ((u2 >> shift) & 0xfu) | (((u0 >> (shift + 6u)) & 3u) << 4u);
+                sc_hi = ((u2 >> (shift + 8u)) & 0xfu) | (((u0 >> (shift + 14u)) & 3u) << 4u);
+                mn_lo = ((u2 >> (shift + 4u)) & 0xfu) | (((u1 >> (shift + 6u)) & 3u) << 4u);
+                mn_hi = ((u2 >> (shift + 12u)) & 0xfu) | (((u1 >> (shift + 14u)) & 3u) << 4u);
+            }
+            uint qw = w[base + 4u + lane];
+            int lo4 = int(qw & 0x0f0f0f0fu);
+            int hi4 = int((qw >> 4u) & 0x0f0f0f0fu);
+
+            for (uint tm = 0u; tm < 8u; ++tm) {
+                int x_lo = int(sh_q[tm][qidx_lo]);
+                int x_hi = int(sh_q[tm][qidx_hi]);
+                int sumi = int(sc_lo) * dotPacked4x8EXT(lo4, x_lo)
+                         + int(sc_hi) * dotPacked4x8EXT(hi4, x_hi);
+                int summ = off == 0u
+                    ? (int(mn_lo) * (sh_bs[tm][b0] + sh_bs[tm][b0 + 1u])
+                     + int(mn_hi) * (sh_bs[tm][b0 + 2u] + sh_bs[tm][b0 + 3u]))
+                    : 0;
+                int blk_sumi = subgroupAdd(sumi);
+                int blk_summ = subgroupAdd(summ);
+                if (lane == 0u) {
+                    acc[r][tm] += sh_d[tm] * (dm.x * float(blk_sumi) - dm.y * float(blk_summ));
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < 2u; ++r) {
+            uint row = n0 + r;
+            if (row < p.n) {
+                for (uint tm = 0u; tm < 8u; ++tm) {
+                    uint tok = m0 + tm;
+                    if (tok < p.m) {
+                        o[tok * p.stride + row] = acc[r][tm];
+                    }
+                }
+            }
+        }
+    }
+}
