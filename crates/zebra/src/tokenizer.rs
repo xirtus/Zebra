@@ -174,6 +174,11 @@ impl<'a> Tokenizer<'a> {
         self.stops.contains(&id)
     }
 
+    /// All token ids that end generation (EOS and chat turn terminators).
+    pub fn stop_ids(&self) -> &[u32] {
+        &self.stops
+    }
+
     /// Text to ids. `bos` adds the begin-of-sequence token when the model wants one.
     pub fn encode(&self, text: &str, bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
