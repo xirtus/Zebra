@@ -1,0 +1,21 @@
+name: build-spv-tmp
+on:
+  push:
+    branches: [gemini/z3a-argmax-embed]
+jobs:
+  spv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile argmax.spv and embed_row.spv with Ubuntu 24.04 glslang 15.1.0
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q glslang-tools
+          glslangValidator --version
+          mkdir -p out
+          glslangValidator -V --target-env vulkan1.3 -o out/argmax.spv kernels/vulkan/argmax.comp
+          glslangValidator -V --target-env vulkan1.3 -o out/embed_row.spv kernels/vulkan/embed_row.comp
+          ls -la out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: z3a-spv
+          path: out/*.spv
