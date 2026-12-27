@@ -26,6 +26,8 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `attention.comp` | one workgroup of 256 per query head | loops, shared memory, f16 loads, exp |
 | `silu_mul.comp`, `add.comp` | one invocation per element | straight-line + exp |
 | `copy.comp` | one invocation per word | straight-line (uploads and read-backs) |
+| `argmax.comp` | one workgroup of 256 | loops, shared memory, barrier; lowest-id tie break, writes `tok_cur[0]` and `tok_out[step]` |
+| `embed_row.comp` | one invocation per element | reads `tok_cur[0]`, dequantizes/copies one row (`Q4_K`, `Q6_K`, `A4_64`, `Affine`, `F16`, `F32`) times `scale` |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
 bytes, read here as 36 little-endian `uint`s. The integer `dotEXT` (Q8_K activations)

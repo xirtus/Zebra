@@ -316,3 +316,48 @@ fn silu_mul_fixture() {
     zebra::ops::silu_mul(&mut g, &u);
     check("silu_mul.out.bin", le(&g));
 }
+
+/// argmax.comp: vocab 700 with an exact tie for the maximum at indices 123 and 511.
+/// Lowest token id (123) must win, matching `zebra::sampler::Sampler`.
+#[test]
+fn argmax_fixture() {
+    let mut v = rand_f32(700, 0x3141_5927);
+    v[123] = 2.5;
+    v[511] = 2.5;
+    let mut s = zebra::sampler::Sampler::greedy();
+    let pick = s.sample(&v, &[]);
+    assert_eq!(pick, 123);
+    check("argmax.in.bin", le(&v));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/vulkan/fixtures");
+    let out = pick.to_le_bytes().to_vec();
+    if std::env::var("ZEBRA_BLESS").as_deref() == Ok("1") {
+        std::fs::write(dir.join("argmax.out.bin"), &out).unwrap();
+    }
+    assert_eq!(std::fs::read(dir.join("argmax.out.bin")).unwrap(), out, "argmax.out.bin stale: ZEBRA_BLESS=1");
+}
+
+/// embed_row.comp: row 3 (`tok_cur = [3]`) dequantized from the existing 6x512
+/// `matvec_*` weight fixtures for Q4_K (kind 0), Q6_K (kind 1), A4_64 (kind 2),
+/// and Affine 4/64/1 (kind 3). Outputs are bit-exact against `dequant_row`.
+#[test]
+fn embed_row_fixture() {
+    use zebra::quant::{dequant_row, Affine, GgmlType, Head};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/vulkan/fixtures");
+    let cases = [
+        ("matvec_q4k.w.in.bin", "embed_row.q4k.out.bin", GgmlType::Q4_K),
+        ("matvec_q6k.w.in.bin", "embed_row.q6k.out.bin", GgmlType::Q6_K),
+        ("matvec_a4.w.in.bin", "embed_row.a4.out.bin", GgmlType::A4_64),
+        ("matvec_affine.4_64_1.w.in.bin", "embed_row.affine_4_64_1.out.bin", GgmlType::Affine(Affine::new(4, 64, Head::BF16).unwrap())),
+    ];
+    for (src, dst, ty) in cases {
+        let w = std::fs::read(dir.join(src)).unwrap();
+        let rb = ty.row_bytes(512);
+        let mut out = vec![0f32; 512];
+        dequant_row(ty, &w[3 * rb..4 * rb], &mut out);
+        let bytes = le(&out);
+        if std::env::var("ZEBRA_BLESS").as_deref() == Ok("1") {
+            std::fs::write(dir.join(dst), &bytes).unwrap();
+        }
+        assert_eq!(std::fs::read(dir.join(dst)).unwrap(), bytes, "{dst} stale: ZEBRA_BLESS=1");
+    }
+}

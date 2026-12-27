@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Greedy argmax over `vocab` logits, breaking ties toward the lowest token id (matching
+// zebra::sampler::Sampler). One workgroup of 256 threads writes the chosen token id to
+// tok_cur[0] (for the next step's embed_row) and tok_out[step] (for host readback).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer L { float logits[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Cur { uint tok_cur[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uint tok_out[]; };
+layout(push_constant) uniform P { uint vocab; uint step; } p;
+shared float sval[256];
+shared uint sidx[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    float bv = -3.402823466e38;
+    uint bi = 0u;
+    bool have = false;
+    for (uint i = t; i < p.vocab; i += 256u) {
+        float v = logits[i];
+        if (!have || v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+            have = true;
+        }
+    }
+    sval[t] = have ? bv : -3.402823466e38;
+    sidx[t] = have ? bi : 0xffffffffu;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        if (t < k) {
+            float ov = sval[t + k];
+            uint oi = sidx[t + k];
+            if (oi != 0xffffffffu && (sidx[t] == 0xffffffffu || ov > sval[t] || (ov == sval[t] && oi < sidx[t]))) {
+                sval[t] = ov;
+                sidx[t] = oi;
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        uint pick = sidx[0] == 0xffffffffu ? 0u : sidx[0];
+        tok_cur[0] = pick;
+        tok_out[p.step] = pick;
+    }
+}
