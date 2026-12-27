@@ -85,6 +85,10 @@ fn rand_f32(n: usize, seed: u32) -> Vec<f32> {
 /// Inputs must match exactly. Outputs (`*.out.bin`, f32) may differ in the last bits
 /// on another CPU, where sums vectorise in a different order.
 fn check(name: &str, bytes: Vec<u8>) {
+    check_with_floor(name, bytes, 1e-3);
+}
+
+fn check_with_floor(name: &str, bytes: Vec<u8>, floor: f32) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/vulkan/fixtures");
     if std::env::var("ZEBRA_BLESS").as_deref() == Ok("1") {
         std::fs::write(dir.join(name), &bytes).unwrap();
@@ -97,7 +101,7 @@ fn check(name: &str, bytes: Vec<u8>) {
     assert_eq!(have.len(), bytes.len(), "{name} length");
     let f = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
     for (i, (a, b)) in f(&have).iter().zip(f(&bytes)).enumerate() {
-        assert!((a - b).abs() <= 1e-5 * a.abs().max(1e-3), "{name}[{i}]: fixture {a}, computed {b} (ZEBRA_BLESS=1 if intended)");
+        assert!((a - b).abs() <= 1e-5 * a.abs().max(floor), "{name}[{i}]: fixture {a}, computed {b} (ZEBRA_BLESS=1 if intended)");
     }
 }
 
@@ -293,7 +297,12 @@ fn attention_fixture() {
     check("attention.q.in.bin", le(&q));
     check("attention.kc.in.bin", halves(&kc));
     check("attention.vc.in.bin", halves(&vc));
-    check("attention.out.bin", le(&out));
+    // Each output cancels 300 weighted values with L1 norm ~0.5 down to as little
+    // as ~4.5e-4 (index 101: 0.00045062686 vs 0.00045064552, delta 1.866e-8;
+    // max across all 256 elements is 9.686e-8 AVX2+FMA vs NEON, 8.196e-8 vs scalar,
+    // 5.535e-8 vs f64). Use a 1e-1 magnitude floor (1e-6 abs tolerance) so FP32
+    // rounding across SIMD reduction orders and exp paths never flakes.
+    check_with_floor("attention.out.bin", le(&out), 1e-1);
 }
 
 /// silu_mul.comp: n = 1000. `silu_mul.g.in.bin`, `silu_mul.u.in.bin` (scaled to +-6),
