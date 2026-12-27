@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Symmetric per-head int8 KV cache quantizer: writes one position's K and V vectors
+// as 4-byte-packed signed int8 words (head_dim % 4 == 0) plus one f32 scale per head
+// (scale = max(|x|) / 127.0, 0.0 for all-zero heads). Cuts KV memory and HBM bandwidth
+// ~1.94x vs f16 at head_dim=128 (132 B vs 256 B) and ~1.88x at head_dim=64 (68 B vs
+// 128 B) without f16 overflow/subnormal collapse on outlier channels (matching soma
+// LK-M9 findings). Requires no 16-bit storage extension.
+// Grid: gl_WorkGroupID.x = kv_heads, gl_WorkGroupID.y = 2 (0 = K, 1 = V).
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer K { float k_in[]; };
+layout(set = 0, binding = 1, std430) readonly buffer V { float v_in[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer KCQ { uint kc_q[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer KCS { float kc_s[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer VCQ { uint vc_q[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer VCS { float vc_s[]; };
+layout(push_constant) uniform P {
+    uint head_dim;  // multiple of 4
+    uint kv_heads;
+    uint q_off;     // uint offset into KCQ/VCQ for this position
+    uint s_off;     // float offset into KCS/VCS for this position
+} p;
+
+shared float red[128];
+shared int sq[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (p.head_dim == 0u || h >= p.kv_heads) return;
+    bool is_v = gl_WorkGroupID.y != 0u;
+    uint t = gl_LocalInvocationID.x;
+    uint src_base = h * p.head_dim;
+
+    float amax = 0.0;
+    for (uint d = t; d < p.head_dim; d += 128u) {
+        float val = is_v ? v_in[src_base + d] : k_in[src_base + d];
+        amax = max(amax, abs(val));
+    }
+    red[t] = amax;
+    barrier();
+    for (uint k = 64u; k > 0u; k >>= 1u) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    amax = red[0];
+    float scale = amax / 127.0;
+    float inv = amax == 0.0 ? 0.0 : (127.0 / amax);
+    uint head_words = p.head_dim >> 2u;
+
+    for (uint base = 0u; base < p.head_dim; base += 128u) {
+        uint chunk = min(128u, p.head_dim - base);
+        if (t < chunk) {
+            float val = is_v ? v_in[src_base + base + t] : k_in[src_base + base + t];
+            float prod = val * inv;
+            sq[t] = amax == 0.0
+                ? 0
+                : clamp(prod >= 0.0 ? int(prod + 0.5) : int(prod - 0.5), -127, 127);
+        }
+        barrier();
+        uint words = chunk >> 2u;
+        if (t < words) {
+            uint e = t * 4u;
+            uint packed = (uint(sq[e]) & 0xffu)
+                        | ((uint(sq[e + 1u]) & 0xffu) << 8u)
+                        | ((uint(sq[e + 2u]) & 0xffu) << 16u)
+                        | ((uint(sq[e + 3u]) & 0xffu) << 24u);
+            uint dst_idx = p.q_off + h * head_words + (base >> 2u) + t;
+            if (is_v) vc_q[dst_idx] = packed;
+            else kc_q[dst_idx] = packed;
+        }
+        barrier();
+    }
+
+    if (t == 0u) {
+        if (is_v) vc_s[p.s_off + h] = scale;
+        else kc_s[p.s_off + h] = scale;
+    }
+}

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Symmetric per-head int8 KV cache dequantizer: unpacks n_pos positions of packed
+// signed int8 K/V words and f32 per-head scales (written by kv_store_int8.comp) back
+// to f32 buffers for attention or verification. Requires no 16-bit storage extension.
+// Grid: gl_WorkGroupID.x = ceil((kv_heads * head_dim) / 256), gl_WorkGroupID.y = n_pos.
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer KCQ { uint kc_q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KCS { float kc_s[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VCQ { uint vc_q[]; };
+layout(set = 0, binding = 3, std430) readonly buffer VCS { float vc_s[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer KO { float k_out[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer VO { float v_out[]; };
+layout(push_constant) uniform P {
+    uint head_dim;  // multiple of 4
+    uint kv_heads;
+    uint n_pos;
+    uint q_off;     // uint offset into KCQ/VCQ for position 0
+    uint s_off;     // float offset into KCS/VCS for position 0
+} p;
+
+void main() {
+    uint pos = gl_WorkGroupID.y;
+    if (p.head_dim == 0u || p.kv_heads == 0u || pos >= p.n_pos) return;
+    uint head_words = p.head_dim >> 2u;
+    uint kv_words = p.kv_heads * head_words;
+    uint w_idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (w_idx >= kv_words) return;
+
+    uint h = w_idx / head_words;
+    uint q_idx = p.q_off + pos * kv_words + w_idx;
+    uint s_idx = p.s_off + pos * p.kv_heads + h;
+    uint kq = kc_q[q_idx];
+    uint vq = vc_q[q_idx];
+    float ks = kc_s[s_idx];
+    float vs = vc_s[s_idx];
+
+    uint o_base = (pos * kv_words + w_idx) * 4u;
+    k_out[o_base]      = float(int(kq << 24u) >> 24) * ks;
+    k_out[o_base + 1u] = float(int(kq << 16u) >> 24) * ks;
+    k_out[o_base + 2u] = float(int(kq << 8u) >> 24) * ks;
+    k_out[o_base + 3u] = float(int(kq) >> 24) * ks;
+
+    v_out[o_base]      = float(int(vq << 24u) >> 24) * vs;
+    v_out[o_base + 1u] = float(int(vq << 16u) >> 24) * vs;
+    v_out[o_base + 2u] = float(int(vq << 8u) >> 24) * vs;
+    v_out[o_base + 3u] = float(int(vq) >> 24) * vs;
+}
