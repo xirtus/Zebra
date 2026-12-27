@@ -78,6 +78,11 @@ pub struct Model<'a> {
     pub output: Mat<'a>,
     pub layers: Vec<Layer<'a>>,
     pub freqs: Vec<f32>,
+    /// A host that left the big matrices in the file (a GPU reads them there) says here
+    /// how to bring them into memory. Called before anything on the CPU reads them, any
+    /// number of times and from any thread; returns once they are all there. The token
+    /// embedding is always in memory.
+    pub absent: Option<alloc::boxed::Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
 fn key_u(g: &Gguf<'_>, k: &str) -> Result<usize> {
@@ -231,7 +236,14 @@ impl<'a> Model<'a> {
             // q/k norms are not on the residual stream: they would need the plain eps.
             return Err(Error::Key("residual_scale with q/k norms (not supported yet)".into()));
         }
-        Ok(Model { embed, out_norm, output, layers, freqs, cfg })
+        Ok(Model { embed, out_norm, output, layers, freqs, cfg, absent: None })
+    }
+
+    /// Every matrix is in memory from here on (see [`Model::absent`]).
+    pub fn present(&self) {
+        if let Some(bring) = &self.absent {
+            bring();
+        }
     }
 
     /// Rearranges the dense matrices for batched reading (prompts, speculative
@@ -239,6 +251,7 @@ impl<'a> Model<'a> {
     /// copy is then unused (see [`Model::packed_file_views`]); returns the packed size
     /// in bytes.
     pub fn pack(&mut self, pool: &dyn Pool) -> usize {
+        self.present();
         let mut mats: Vec<&mut Mat<'a>> = Vec::new();
         for l in self.layers.iter_mut() {
             mats.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
@@ -679,6 +692,7 @@ impl Model<'_> {
             s.pos += 1;
             return &s.logits;
         }
+        self.present();
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
         let group = c.heads / c.kv_heads;
         let pos = s.pos;
@@ -860,6 +874,7 @@ impl Model<'_> {
             return;
         }
         assert!(s.pos + n <= s.ctx, "context full");
+        self.present();
         let (d, hd) = (c.dim, c.head_dim);
         let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
         let group = c.heads / c.kv_heads;

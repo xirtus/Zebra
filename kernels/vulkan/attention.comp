@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// One token's attention over `n` cached positions of one layer, one workgroup of 256
+// per query head (as ops::attend): sc[j] = scale * q.k_j, softmax, o = sum sc[j] v_j.
+// Keys and values are f16 at cache[j * kv_dim + kv_head * head_dim ..]; query head h
+// reads kv head h / (heads / kv_heads). `sc` is scratch of heads * stride floats.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { float q[]; };       // heads * head_dim
+layout(set = 0, binding = 1, std430) readonly buffer KC { float16_t kc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VC { float16_t vc[]; };
+layout(set = 0, binding = 3, std430) buffer S { float sc[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer O { float o[]; };      // heads * head_dim
+layout(push_constant) uniform P {
+    uint head_dim; uint group; uint kv_dim; uint n; uint stride; float scale; uint off;
+} p;                                    // off: halves to this layer's cache
+shared float red[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x;
+    uint qo = h * p.head_dim, ko = p.off + (h / p.group) * p.head_dim, so = h * p.stride;
+    float m = -3.402823e38;
+    for (uint j = t; j < p.n; j += 256u) {
+        float s = 0.0;
+        uint kj = ko + j * p.kv_dim;
+        for (uint d = 0u; d < p.head_dim; ++d) s += q[qo + d] * float(kc[kj + d]);
+        s *= p.scale;
+        sc[so + j] = s;
+        m = max(m, s);
+    }
+    red[t] = m;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) { if (t < k) red[t] = max(red[t], red[t + k]); barrier(); }
+    m = red[0];
+    barrier();
+    float sum = 0.0;
+    for (uint j = t; j < p.n; j += 256u) { float e = exp(sc[so + j] - m); sc[so + j] = e; sum += e; }
+    red[t] = sum;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) { if (t < k) red[t] += red[t + k]; barrier(); }
+    float inv = 1.0 / red[0];
+    barrier();
+    for (uint d = t; d < p.head_dim; d += 256u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < p.n; ++j) acc += sc[so + j] * float(vc[ko + j * p.kv_dim + d]);
+        o[qo + d] = acc * inv;
+    }
+}
