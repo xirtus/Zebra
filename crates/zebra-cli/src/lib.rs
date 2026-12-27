@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--f32-acts] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--f32-acts] [--timing] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -75,6 +75,8 @@ struct Opts {
     organs: Vec<(String, String)>,
     /// zebra run --schema FILE: the reply must be JSON of this JSON Schema.
     schema: Option<String>,
+    /// zebra run --timing: print per-step decode timing breakdown.
+    timing: bool,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -96,7 +98,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None, timing: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -167,6 +169,11 @@ fn opts(args: &[String]) -> Opts {
             // (no Q8 rounding), what a GPU back end computes; for checking one.
             "--f32-acts" => {
                 zebra::cpu::set_exact(true);
+                i += 1;
+                continue;
+            }
+            "--timing" => {
+                o.timing = true;
                 i += 1;
                 continue;
             }
@@ -420,6 +427,7 @@ fn run(path: &str, o: Opts) {
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
+    session.set_timing(o.timing);
     let mounts = load_crafts(&m, &o.crafts).into_iter().map(|adapter| zebra::lora::Mount { adapter, scale: 1.0 }).collect();
     if let Err(e) = session.mount(mounts) {
         eprintln!("zebra: {e}");
@@ -481,6 +489,40 @@ fn run(path: &str, o: Opts) {
     }
     if o2.cached_tokens > 0 {
         eprintln!("[zebra] {} of the prompt's {} tokens came from the prompt cache", o2.cached_tokens, o2.prompt_tokens);
+    }
+    if o.timing {
+        let bt = session.step_timing();
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let gen_ms = gen_s as f64 * 1e3;
+        let per_tok = if made > 0 { gen_ms / made as f64 } else { 0.0 };
+        eprintln!(
+            "[zebra] timing: prompt {:.2} ms ({} tok) · decode {:.2} ms ({} tok, {:.2} ms/tok)",
+            prompt_s as f64 * 1e3,
+            ids.len(),
+            gen_ms,
+            made,
+            per_tok
+        );
+        if bt.tokens > 0 {
+            let denom = bt.tokens as f64;
+            eprintln!(
+                "[zebra] timing device ({} tokens in {} batches): submit {:.2} ms ({:.3} ms/tok) · kernel {:.2} ms ({:.3} ms/tok) · wait {:.2} ms ({:.3} ms/tok) · sample {:.2} ms ({:.3} ms/tok) · total {:.2} ms ({:.3} ms/tok)",
+                bt.tokens,
+                bt.batches,
+                ms(bt.submit_ns),
+                ms(bt.submit_ns) / denom,
+                ms(bt.kernel_ns),
+                ms(bt.kernel_ns) / denom,
+                ms(bt.wait_ns),
+                ms(bt.wait_ns) / denom,
+                ms(bt.sample_ns),
+                ms(bt.sample_ns) / denom,
+                ms(bt.total_ns()),
+                ms(bt.total_ns()) / denom
+            );
+        } else {
+            eprintln!("[zebra] timing device: backend reported no per-step breakdown");
+        }
     }
 }
 
