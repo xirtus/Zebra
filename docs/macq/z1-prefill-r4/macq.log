@@ -1,0 +1,66 @@
+# Z1 round 4 (2026-12-06T08:43:04Z)
+commit: 5cc5cd8
+machine: Apple M5, 27.0.1, 16 GB
+   Compiling zebra v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra)
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+   Compiling zebra-cli v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-cli)
+    Finished `release` profile [optimized + debuginfo] target(s) in 19.37s
+   Compiling zebra-metal v0.1.0 (/Users/xmacbookm5/Projects/Sex/sexwork/z1-prefill/crates/zebra-metal)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.95s
+
+## Kernel check (prefill.metal must compile; 512-token products)
+```
+```
+
+## Metal tests
+- tile: test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.51s
+- tile64: test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+- nax: test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.71s
+
+mlx: /Users/xmacbookm5/Projects/Sex/sexwork/zebra-lora-venv/bin (mlx 0.32.5 mlx-lm 0.32.2); model: /Users/xmacbookm5/.cache/huggingface/hub/models--mlx-community--Llama-3.2-3B-Instruct-4bit/snapshots/7f0dc925e0d0afb0322d96f9255cfddf2ba5636e/
+
+## Same text: greedy 48 tokens, tile vs tile64 vs nax
+- ~4000: tile64 same text as tile
+- ~4000: nax same text
+- ~14000: tile64 same text as tile
+- ~14000: nax same text
+
+## Pass timeline at ~14k (ZEBRA_PASS_LOG=1, default settings, no profiling)
+```
+```
+
+## GPU profile per kernel class (one prompt pass, -n 1)
+
+### ~4000 tokens, tile
+```
+```
+
+### ~4000 tokens, tile64
+```
+```
+
+### ~4000 tokens, nax
+```
+```
+
+### ~14000 tokens, tile
+```
+```
+
+### ~14000 tokens, tile64
+```
+```
+
+### ~14000 tokens, nax
+```
+```
+
+## Scorecard cells (Zebra vs mlx-lm, medians of 3 each)
+
+### tile-b512
+
+### tile64-b512
+
+### tile-b1024
+
+done 2026-12-06T08:57:00Z

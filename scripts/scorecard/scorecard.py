@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 
-PROMPT_LENGTHS = [50, 150, 300, 600, 2000, 6000, 14000]
+PROMPT_LENGTHS = [50, 150, 300, 600, 2000, 4000, 6000, 14000]
 KINDS = ["summary", "story"]
 SAMPLINGS = ["greedy", "sampled"]
 CHATS = [1, 2, 3, 4]

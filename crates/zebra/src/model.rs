@@ -412,6 +412,10 @@ pub trait Accel: Send {
     /// While greedy chaining is on: whether the next token's pass may be started
     /// ahead (`false` when the caller may check guesses next instead).
     fn chain_next(&mut self, _on: bool) {}
+    /// Positions `0..need` are about to be used (a long prompt and its reply): a device
+    /// that grows its cache as the text gets longer may make room for them at once,
+    /// keeping positions `0..keep`.
+    fn reserve(&mut self, _need: usize, _keep: usize) {}
     /// Most greedy decode steps one [`Accel::run_greedy_batch`] call accepts (`0`
     /// when this device does not support batched greedy decode).
     fn greedy_batch(&self) -> usize {
@@ -518,6 +522,14 @@ impl State {
         }
     }
 
+    /// Tells the device that positions up to `need` (at most the context) are coming.
+    pub fn reserve(&mut self, need: usize) {
+        let (pos, need) = (self.pos, need.min(self.ctx));
+        if let Some(a) = self.accel.as_mut() {
+            a.reserve(need, pos);
+        }
+    }
+
     /// Most greedy decode steps the device runs in one [`State::run_greedy_batch`] submit
     /// (`0` on CPU or when the device does not support it).
     pub fn greedy_batch(&self) -> usize {
@@ -541,7 +553,6 @@ impl State {
     pub fn take_timing(&mut self) -> StepTiming {
         self.accel.as_mut().map_or_else(StepTiming::default, |a| a.take_timing())
     }
-
     /// Prompt tokens read per pass.
     pub fn batch(&self) -> usize {
         // Mixture of experts: longer chunks, so each expert's grouped product (see

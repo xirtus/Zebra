@@ -1,0 +1,34 @@
+==========
+The Sea Voyage
+
+Captain Orion Blackwood stood at the helm of his ship, the "Maverick's Revenge", gazing out at the endless expanse of ocean. His crew of seasoned sailors had been at sea for weeks, and the winds were finally in their favor. The ship cut through the waves with ease, its sails billowing in the breeze.
+
+As the sun began to set, the captain called out to his first mate, a grizzled old sailor named Barnaby. "Barnaby, take a look at the charts and see where we are."
+
+Barnaby consulted the maps, his bushy eyebrows furrowed in concentration. "We're off the coast of Madagascar, Captain. The winds are picking up, and I think we're in for a rough ride."
+
+Orion nodded, his eyes narrowing. "Very well. Let's get the crew ready for the storm. We'll ride it out and make for the island of Réunion."
+
+As the night
+==========
+Prompt: 3438 tokens, 1999.620 tokens-per-sec
+Generation: 200 tokens, 51.853 tokens-per-sec
+Peak memory: 2.808 GB
+       11.02 real         5.73 user         2.74 sys
+          2225831936  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              146673  page reclaims
+                1075  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                3084  voluntary context switches
+               18283  involuntary context switches
+         24357526256  instructions retired
+          9917768388  cycles elapsed
+          3283749144  peak memory footprint

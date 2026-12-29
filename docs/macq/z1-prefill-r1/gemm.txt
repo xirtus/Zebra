@@ -1,0 +1,46 @@
+kernel  N     shape     GPU ms   TFLOPS  max|diff| vs mppw
+mppw    128   q,o         1.016     2.38  0.0000
+mppw    128   k,v         0.375     2.15  0.0000
+mppw    128   gate,up     2.409     2.67  0.0000
+mppw    128   down        2.531     2.55  0.0000
+mppw    128   products of a pass: 283.7 ms -> 451 tok/s ceiling
+s64     128   q,o         0.546     4.43  0.0000
+s64     128   k,v         0.311     2.59  0.0000
+s64     128   gate,up     1.399     4.61  0.0000
+s64     128   down        1.525     4.23  0.0000
+s64     128   products of a pass: 169.0 ms -> 757 tok/s ceiling
+s128    128   q,o         1.005     2.40  0.0000
+s128    128   k,v         0.456     1.76  0.0000
+s128    128   gate,up     3.118     2.07  0.0000
+s128    128   down        1.829     3.52  0.0000
+s128    128   products of a pass: 307.6 ms -> 416 tok/s ceiling
+mppw    512   q,o         2.442     3.96  0.0000
+mppw    512   k,v         0.547     5.89  0.0000
+mppw    512   gate,up     2.975     8.66  0.0000
+mppw    512   down        2.689     9.58  0.0000
+mppw    512   products of a pass: 409.3 ms -> 1251 tok/s ceiling
+s64     512   q,o         0.620    15.60  0.0000
+s64     512   k,v         0.213    15.10  0.0000
+s64     512   gate,up     1.616    15.94  0.0000
+s64     512   down        1.642    15.69  0.0000
+s64     512   products of a pass: 183.1 ms -> 2796 tok/s ceiling
+s128    512   q,o         0.960    10.07  0.0000
+s128    512   k,v         0.354     9.09  0.0000
+s128    512   gate,up     2.460    10.48  0.0000
+s128    512   down        2.560    10.07  0.0000
+s128    512   products of a pass: 283.0 ms -> 1809 tok/s ceiling
+mppw    2048  q,o         3.635    10.63  0.0000
+mppw    2048  k,v         1.114    11.57  0.0000
+mppw    2048  gate,up     8.471    12.17  0.0000
+mppw    2048  down       10.108    10.20  0.0000
+mppw    2048  products of a pass: 1023.3 ms -> 2001 tok/s ceiling
+s64     2048  q,o         2.446    15.80  0.0000
+s64     2048  k,v         0.819    15.73  0.0000
+s64     2048  gate,up     6.783    15.20  0.0000
+s64     2048  down        6.783    15.20  0.0000
+s64     2048  products of a pass: 752.7 ms -> 2721 tok/s ceiling
+s128    2048  q,o         3.670    10.53  0.0000
+s128    2048  k,v         1.284    10.03  0.0000
+s128    2048  gate,up     9.657    10.67  0.0000
+s128    2048  down       10.000    10.31  0.0000
+s128    2048  products of a pass: 1098.2 ms -> 1865 tok/s ceiling

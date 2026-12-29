@@ -1,0 +1,18 @@
+memory: 16 GiB in the machine; 2 cell(s) planned
+llama32-3b / run-story-4000-greedy
+    zebra #1: prompt_tokens=3438, prompt_tok_s=1612.7, gen_tok_s=46.9, first_token_s=2.1318, peak_mem_gib=2.24
+    mlx #1: prompt_tokens=3438, prompt_tok_s=1903.077, gen_tok_s=52.92, first_token_s=1.8065, peak_mem_gib=3.06
+    zebra #2: prompt_tokens=3438, prompt_tok_s=1739.8, gen_tok_s=47.4, first_token_s=1.9761, peak_mem_gib=2.24
+    mlx #2: prompt_tokens=3438, prompt_tok_s=1964.196, gen_tok_s=52.804, first_token_s=1.7503, peak_mem_gib=3.06
+    zebra #3: prompt_tokens=3438, prompt_tok_s=1765.5, gen_tok_s=47.5, first_token_s=1.9473, peak_mem_gib=2.24
+    mlx #3: prompt_tokens=3438, prompt_tok_s=1976.533, gen_tok_s=52.798, first_token_s=1.7394, peak_mem_gib=3.063
+  -> ok
+llama32-3b / run-story-14000-greedy
+    zebra #1: prompt_tokens=11979, prompt_tok_s=1333.0, gen_tok_s=22.3, first_token_s=8.9865, peak_mem_gib=3.167
+    mlx #1: prompt_tokens=11979, prompt_tok_s=1577.698, gen_tok_s=37.5, first_token_s=7.5927, peak_mem_gib=4.672
+    zebra #2: prompt_tokens=11979, prompt_tok_s=1305.3, gen_tok_s=22.3, first_token_s=9.1772, peak_mem_gib=3.167
+    mlx #2: prompt_tokens=11979, prompt_tok_s=1551.915, gen_tok_s=37.299, first_token_s=7.7189, peak_mem_gib=4.671
+    zebra #3: prompt_tokens=11979, prompt_tok_s=1300.7, gen_tok_s=22.3, first_token_s=9.2097, peak_mem_gib=3.167
+    mlx #3: prompt_tokens=11979, prompt_tok_s=1533.112, gen_tok_s=37.434, first_token_s=7.8135, peak_mem_gib=4.671
+  -> ok
+wrote /Users/xmacbookm5/.macq/out/0-20261206-040921-z1-prefill-r7/scorecard-tile/results.jsonl and /Users/xmacbookm5/.macq/out/0-20261206-040921-z1-prefill-r7/scorecard-tile/RESULTS.md
