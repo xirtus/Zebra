@@ -258,7 +258,7 @@ fn moe_per_token() -> bool {
 }
 
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
-const DCH: usize = 64;
+const DCH: usize = 256;
 const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 128;
 /// Tokens a tile of the short-pass kernels (`mpp_*_s`).
@@ -2042,7 +2042,7 @@ impl MetalSeq {
                 // Exact drafting's check pass: each token exactly as a one-token pass at
                 // its position would do it.
                 // Several sequences, every one past one chunk: one dispatch for all.
-                _ if batched.is_some() && !self.members.is_empty() && hd % 32 == 0 && hd <= 256 && self.split && self.members.iter().all(|mb| mb.pos + 1 > DCH) => {
+                _ if batched.is_some() && !self.members.is_empty() && hd % 32 == 0 && hd <= 128 && self.split && self.members.iter().all(|mb| mb.pos + 1 > DCH) => {
                     let p = batched.unwrap();
                     let mut ma = MembersArgs { n: self.members.len() as u32, ..Default::default() };
                     let mut chunks = 0;
@@ -2065,7 +2065,7 @@ impl MetalSeq {
                     e.args(5, &att);
                     e.args(7, &ma);
                     e.pipeline(&p[1]);
-                    e.dispatch((m.heads, chunks, self.members.len()), (256, 1, 1));
+                    e.dispatch((m.kv_heads, chunks, self.members.len()), (256, 1, 1));
                     e.pipeline(&p[2]);
                     e.dispatch((m.heads, 1, self.members.len()), (256, 1, 1));
                 }
@@ -2085,9 +2085,9 @@ impl MetalSeq {
                         e.buf(0, &self.q, t * m.heads * hd * 4);
                         e.buf(4, &self.att, t * m.heads * hd * 4);
                         e.args(5, &a1);
-                        if p + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split {
+                        if p + 1 > DCH && hd % 32 == 0 && hd <= 128 && self.split {
                             e.pipeline(&m.pipes.attend_part);
-                            e.dispatch((m.heads, (p + 1).div_ceil(DCH), 1), (256, 1, 1));
+                            e.dispatch((m.kv_heads, (p + 1).div_ceil(DCH), 1), (256, 1, 1));
                             e.pipeline(&m.pipes.attend_join);
                             e.dispatch((m.heads, 1, 1), (256, 1, 1));
                         } else {
@@ -2101,12 +2101,13 @@ impl MetalSeq {
                     e.pipeline(&p[(hd == 128) as usize]);
                     e.dispatch((m.heads, n.div_ceil(32), 1), (32, 4, 1));
                 }
-                // One token after a long context: chunks of DCH keys on many thread
-                // groups. The parts (heads * chunks * (hd + 2) floats) fit the scores'
-                // scratch (heads * cap). ZEBRA_METAL_SPLIT=0 keeps one group a head.
-                _ if n == 1 && pos + 1 > DCH && hd % 32 == 0 && hd <= 256 && self.split => {
+                // One token after a long context: chunks of DCH keys grouped by KV head
+                // so each key/value is loaded once per query group. The parts
+                // (heads * chunks * (hd + 2) floats) fit the scores' scratch (heads * cap).
+                // ZEBRA_METAL_SPLIT=0 keeps one group a head.
+                _ if n == 1 && pos + 1 > DCH && hd % 32 == 0 && hd <= 128 && self.split => {
                     e.pipeline(&m.pipes.attend_part);
-                    e.dispatch((m.heads, (pos + 1).div_ceil(DCH), 1), (256, 1, 1));
+                    e.dispatch((m.kv_heads, (pos + 1).div_ceil(DCH), 1), (256, 1, 1));
                     e.pipeline(&m.pipes.attend_join);
                     e.dispatch((m.heads, 1, 1), (256, 1, 1));
                 }

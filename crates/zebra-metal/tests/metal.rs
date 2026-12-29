@@ -980,3 +980,112 @@ fn bench_greedy_batch_metal() {
         );
     }
 }
+
+fn fill_f16_zero_mean(seed: &mut u64, rows: usize, cols: usize) -> Vec<u8> {
+    let mut data = vec![0u8; rows * cols * 2];
+    for ch in data.chunks_exact_mut(2) {
+        let v = ((rng(seed) % 2001) as f32 / 1000.0 - 1.0) * 0.08;
+        ch.copy_from_slice(&zebra::f16::f32_to_f16(v).to_le_bytes());
+    }
+    data
+}
+
+/// Verifies GQA-grouped online-softmax `attend_part` / `attend_join` (DCH = 256) and
+/// `attend_part_m` / `attend_join_m` past multiple chunks against the CPU reference
+/// for both `group = 3` (Llama 3.2 3B, `hd = 128`, A4_64) and `group = 7` (Qwen 2.5 7B,
+/// `hd = 64`, F16 so `dim = 448` covers the 2-iteration `g0 = 0, 4` loop).
+#[test]
+fn gqa_split_attention_matches_cpu() {
+    for (label, heads, kv_heads, hd, prompt_len, ty) in [
+        ("llama32-g3-hd128", 6usize, 2usize, 128usize, 530usize, GgmlType::A4_64),
+        ("qwen25-g7-hd64", 7usize, 1usize, 64usize, 300usize, GgmlType::F16),
+    ] {
+        let dim = heads * hd;
+        let (qd, kvd, ff, vocab, ctx) = (dim, kv_heads * hd, 256usize, 128usize, 1024usize);
+        let mut seed = 0x51a7_cafe_1234_5678u64 ^ (dim as u64);
+        let mk = |s: &mut u64, r: usize, c: usize| {
+            if ty == GgmlType::A4_64 { fill_a4_buf(s, r, c) } else { fill_f16_zero_mean(s, r, c) }
+        };
+        let embed = mk(&mut seed, vocab, dim);
+        let wq = mk(&mut seed, qd, dim);
+        let wk = mk(&mut seed, kvd, dim);
+        let wv = mk(&mut seed, kvd, dim);
+        let wo = mk(&mut seed, dim, qd);
+        let gate = mk(&mut seed, ff, dim);
+        let up = mk(&mut seed, ff, dim);
+        let down = mk(&mut seed, dim, ff);
+        fn mat(ty: GgmlType, data: &[u8], r: usize, c: usize) -> Mat<'_> {
+            Mat { ty, data, rows: r, cols: c, pack: None }
+        }
+        let cfg = Config {
+            arch: "llama".into(), dim, layers: 1, heads, kv_heads, head_dim: hd, ff, vocab,
+            ctx_train: ctx, eps: 1e-5, rope_base: 10000.0, rope_dim: hd, rope: RopeKind::Normal,
+            experts: 0, experts_used: 0, expert_ff: 0, expert_norm: false,
+            attn_scale: 1.0 / (hd as f32).sqrt(), embed_scale: 1.0, residual_scale: 1.0, logit_scale: 1.0,
+        };
+        let freqs = zebra::ops::rope_freqs(cfg.rope_dim, cfg.rope_base, None);
+        let m = Model {
+            cfg,
+            embed: mat(ty, &embed, vocab, dim),
+            out_norm: vec![1.0; dim],
+            output: mat(ty, &embed, vocab, dim),
+            layers: vec![Layer {
+                attn_norm: vec![1.0; dim],
+                wq: mat(ty, &wq, qd, dim), wk: mat(ty, &wk, kvd, dim), wv: mat(ty, &wv, kvd, dim), wo: mat(ty, &wo, dim, qd),
+                bq: None, bk: None, bv: None, q_norm: None, k_norm: None,
+                ffn_norm: vec![1.0; dim],
+                ffn: Ffn::Dense { gate: mat(ty, &gate, ff, dim), up: mat(ty, &up, ff, dim), down: mat(ty, &down, dim, ff) },
+            }],
+            freqs,
+            absent: None,
+        };
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => Arc::new(v),
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let pool = zebra::host::Threads::new(1);
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 19 + 3) % vocab as u32).collect();
+
+        let mut cpu = State::new(&m, ctx);
+        let _ = m.prefill(&pool, &mut cpu, &prompt);
+        let want = m.forward(&pool, &mut cpu, 11).to_vec();
+        let want2 = m.forward(&pool, &mut cpu, 23).to_vec();
+
+        // Single-sequence split decode (pos > DCH = 256).
+        let mut gpu = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+        let _ = m.prefill(&pool, &mut gpu, &prompt);
+        let got = m.forward(&pool, &mut gpu, 11).to_vec();
+        let got2 = m.forward(&pool, &mut gpu, 23).to_vec();
+        let peak = want.iter().fold(1.0f32, |a, &b| a.max(b.abs()));
+        let d1 = diff(&got, &want);
+        let d2 = diff(&got2, &want2);
+        eprintln!("{label} split decode (n={prompt_len}): maxdiff={d1:.2e}, step2={d2:.2e} (peak={peak:.2})");
+        assert!(d1 < 5e-3 * peak && d2 < 5e-3 * peak, "{label}: split decode diverged: {d1}, {d2} (peak={peak})");
+
+        // Multi-sequence batched split decode (`attend_part_m` + `attend_join_m`).
+        gm.set_parallel(2);
+        let p2: Vec<u32> = (0..(prompt_len - 13) as u32).map(|i| (i * 31 + 7) % vocab as u32).collect();
+        let mut cpu2 = State::new(&m, ctx);
+        let _ = m.prefill(&pool, &mut cpu2, &p2);
+        let want_b = m.forward(&pool, &mut cpu2, 17).to_vec();
+        let par = std::thread::scope(|sc| {
+            let ha = sc.spawn(|| {
+                let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+                let _ = m.prefill(&pool, &mut s, &prompt);
+                m.forward(&pool, &mut s, 11).to_vec()
+            });
+            let hb = sc.spawn(|| {
+                let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+                let _ = m.prefill(&pool, &mut s, &p2);
+                m.forward(&pool, &mut s, 17).to_vec()
+            });
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        gm.set_parallel(1);
+        let dm_a = diff(&par.0, &want);
+        let dm_b = diff(&par.1, &want_b);
+        eprintln!("{label} batched attend_part_m: maxdiff=({dm_a:.2e}, {dm_b:.2e})");
+        assert!(dm_a < 5e-3 * peak && dm_b < 5e-3 * peak, "{label}: batched split diverged: {dm_a}, {dm_b}");
+    }
+}

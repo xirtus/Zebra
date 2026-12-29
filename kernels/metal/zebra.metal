@@ -1242,103 +1242,106 @@ kernel void attend(const device float* q [[buffer(0)]], const device half* kc [[
     }
 }
 
-// One generated token's attention split over chunks of DCH keys, so that a long
-// context keeps the whole GPU busy (one thread group a head used 24 of them):
-// attend_part takes one (head, chunk), four threads a key for the scores and 4
-// dimensions x 1/8 of the chunk a thread for the values, and leaves the chunk's
-// unnormalised output, its largest score and its sum of exponentials in `part`
-// ([head][chunk][hd], then [head][chunk] maxima, then sums); attend_join adds the
-// chunks of a head. Heads up to 256 wide, a multiple of 32.
-#define DCH 64
+// One generated token's attention split over chunks of DCH keys and grouped by KV
+// head: each thread group takes one (kv_head, chunk), loads every key and value once
+// as coalesced half4 across up to 4 query heads sharing that KV head, and accumulates
+// online softmax in registers (exp2, zero per-key barriers, zero sc[] buffer). Parts
+// stay in the exact [head][chunk][hd], [head][chunk] max, [head][chunk] sum layout;
+// attend_join caches exp(m[c] - mx) once per chunk and reads float4 coalesced.
+// Heads up to 128 wide, a multiple of 32.
+#define DCH 256
+#define ATT_LOG2E 1.4426950408889634f
 
 static inline void attend_part_impl(const device float* q, const device half* kc, const device half* vc,
-                                    device float* part, AttArgs a, uint3 tg, uint tix, uint sgi, uint lid,
-                                    threadgroup float* qs, threadgroup float* sc, threadgroup float* red,
-                                    threadgroup float4* acc) {
-    uint h = tg.x, c = tg.y;
+                                    device float* part, AttArgs a, uint3 tg, uint sgi, uint lid,
+                                    threadgroup float* rm, threadgroup float* rl, threadgroup float4* ro) {
+    uint kvh = tg.x, c = tg.y;
     uint n = a.pos0 + 1;
     uint chunks = (n + DCH - 1) / DCH;
     uint j0 = c * DCH, j1 = min(n, j0 + DCH);
-    uint ko = (h / a.group) * a.hd;
-    for (uint i = tix; i < a.hd; i += 256) {
-        qs[i] = q[h * a.hd + i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Scores: key j0 + tix / 4, a quarter of the dimensions a thread.
-    uint kk = tix >> 2, qq = tix & 3;
-    uint j = j0 + kk;
-    float d = 0.0f;
-    if (j < j1) {
-        uint w = a.hd / 4;
-        const device half* kj = kc + j * a.kvd + ko + qq * w;
-        for (uint i = 0; i < w; i += 4) {
-            d += dot(float4(qs[qq * w + i], qs[qq * w + i + 1], qs[qq * w + i + 2], qs[qq * w + i + 3]), float4(*(const device half4*)(kj + i)));
+    uint ko = kvh * a.hd;
+    bool active = (lid * 4) < a.hd;
+    const float sc2 = a.scale * ATT_LOG2E;
+    for (uint g0 = 0; g0 < a.group; g0 += 4) {
+        uint gn = min(4u, a.group - g0);
+        float4 qr[4], acc[4];
+        float mm[4], ll[4];
+        for (uint g = 0; g < 4; g++) {
+            uint h = kvh * a.group + g0 + g;
+            qr[g] = (active && g < gn) ? (*(const device float4*)(q + h * a.hd + lid * 4)) * sc2 : float4(0.0f);
+            acc[g] = float4(0.0f);
+            mm[g] = -3.0e38f;
+            ll[g] = 0.0f;
         }
-    }
-    d += simd_shuffle_xor(d, 1);
-    d += simd_shuffle_xor(d, 2);
-    float s = j < j1 ? d * a.scale : -3.0e38f;
-    if (qq == 0) {
-        sc[kk] = s;
-    }
-    float mx = simd_max(s);
-    if (lid == 0) {
-        red[sgi] = mx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mx = red[0];
-    for (uint i = 1; i < 8; i++) {
-        mx = max(mx, red[i]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float e = (qq == 0 && j < j1) ? exp(s - mx) : 0.0f;
-    if (qq == 0) {
-        sc[kk] = e;
-    }
-    float sum = simd_sum(e);
-    if (lid == 0) {
-        red[sgi] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    sum = 0.0f;
-    for (uint i = 0; i < 8; i++) {
-        sum += red[i];
-    }
-    // Values: 4 dimensions and every slices-th key of the chunk a thread.
-    uint groups = a.hd / 4, slices = 256 / groups;
-    uint g = tix % groups, k = tix / groups;
-    const device half* vp = vc + ko + g * 4;
-    float4 o = 0.0f;
-    for (uint jj = j0 + k; jj < j1; jj += slices) {
-        o += sc[jj - j0] * float4(*(const device half4*)(vp + jj * a.kvd));
-    }
-    acc[tix] = o;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k == 0) {
-        for (uint i = 1; i < slices; i++) {
-            o += acc[i * groups + g];
+        for (uint j = j0 + sgi; j < j1; j += 8) {
+            uint off = j * a.kvd + ko + lid * 4;
+            float4 kv = active ? float4(*(const device half4*)(kc + off)) : float4(0.0f);
+            float4 vv = active ? float4(*(const device half4*)(vc + off)) : float4(0.0f);
+            if (gn == 3) {
+                float s0 = simd_sum(dot(qr[0], kv));
+                float s1 = simd_sum(dot(qr[1], kv));
+                float s2 = simd_sum(dot(qr[2], kv));
+                float m0 = max(mm[0], s0), p0 = exp2(s0 - m0), a0 = exp2(mm[0] - m0);
+                ll[0] = ll[0] * a0 + p0; acc[0] = acc[0] * a0 + vv * p0; mm[0] = m0;
+                float m1 = max(mm[1], s1), p1 = exp2(s1 - m1), a1 = exp2(mm[1] - m1);
+                ll[1] = ll[1] * a1 + p1; acc[1] = acc[1] * a1 + vv * p1; mm[1] = m1;
+                float m2 = max(mm[2], s2), p2 = exp2(s2 - m2), a2 = exp2(mm[2] - m2);
+                ll[2] = ll[2] * a2 + p2; acc[2] = acc[2] * a2 + vv * p2; mm[2] = m2;
+            } else {
+                for (uint g = 0; g < gn; g++) {
+                    float s = simd_sum(dot(qr[g], kv));
+                    float mn = max(mm[g], s), p = exp2(s - mn), al = exp2(mm[g] - mn);
+                    ll[g] = ll[g] * al + p;
+                    acc[g] = acc[g] * al + vv * p;
+                    mm[g] = mn;
+                }
+            }
         }
-        *(device float4*)(part + (h * chunks + c) * a.hd + g * 4) = o;
-    }
-    if (tix == 0) {
-        part[a.heads * chunks * a.hd + h * chunks + c] = mx;
-        part[a.heads * chunks * (a.hd + 1) + h * chunks + c] = sum;
+        for (uint g = 0; g < gn; g++) {
+            uint h = kvh * a.group + g0 + g;
+            if (lid == 0) {
+                rm[sgi] = mm[g];
+                rl[sgi] = ll[g];
+            }
+            ro[sgi * 32 + lid] = acc[g];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0) {
+                float mx = rm[0];
+                for (uint s = 1; s < 8; s++) {
+                    mx = max(mx, rm[s]);
+                }
+                float sum = 0.0f;
+                float4 o = float4(0.0f);
+                for (uint s = 0; s < 8; s++) {
+                    float w = exp2(rm[s] - mx);
+                    sum += w * rl[s];
+                    o += w * ro[s * 32 + lid];
+                }
+                if (active) {
+                    *(device float4*)(part + (h * chunks + c) * a.hd + lid * 4) = o;
+                }
+                if (lid == 0) {
+                    part[a.heads * chunks * a.hd + h * chunks + c] = mx * (1.0f / ATT_LOG2E);
+                    part[a.heads * chunks * (a.hd + 1) + h * chunks + c] = sum;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
 kernel void attend_part(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
                         const device half* vc [[buffer(2)]], device float* part [[buffer(3)]],
                         constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                        uint sgi [[simdgroup_index_in_threadgroup]],
                         uint lid [[thread_index_in_simdgroup]]) {
-    threadgroup float qs[256];
-    threadgroup float sc[DCH];
-    threadgroup float red[8];
-    threadgroup float4 acc[256];
-    attend_part_impl(q, kc, vc, part, a, tg, tix, sgi, lid, qs, sc, red, acc);
+    threadgroup float rm[8];
+    threadgroup float rl[8];
+    threadgroup float4 ro[256];
+    attend_part_impl(q, kc, vc, part, a, tg, sgi, lid, rm, rl, ro);
 }
 
-// Several sequences' tokens (see Members): thread groups (head, chunk, token).
+// Several sequences' tokens (see Members): thread groups (kv_head, chunk, token).
 kernel void attend_part_m(const device float* q [[buffer(0)]], constant AttArgs& a [[buffer(5)]],
                           constant Members& mb [[buffer(7)]],
                           const device half* kc0 [[buffer(10)]], const device half* kc1 [[buffer(11)]],
@@ -1348,12 +1351,11 @@ kernel void attend_part_m(const device float* q [[buffer(0)]], constant AttArgs&
                           device float* sc0 [[buffer(18)]], device float* sc1 [[buffer(19)]],
                           device float* sc2 [[buffer(20)]], device float* sc3 [[buffer(21)]],
                           uint3 tg [[threadgroup_position_in_grid]],
-                          uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                          uint sgi [[simdgroup_index_in_threadgroup]],
                           uint lid [[thread_index_in_simdgroup]]) {
-    threadgroup float qs[256];
-    threadgroup float sc[DCH];
-    threadgroup float red[8];
-    threadgroup float4 acc[256];
+    threadgroup float rm[8];
+    threadgroup float rl[8];
+    threadgroup float4 ro[256];
     uint t = tg.z;
     AttArgs b = a;
     b.pos0 = mb.pos0[t];
@@ -1362,43 +1364,76 @@ kernel void attend_part_m(const device float* q [[buffer(0)]], constant AttArgs&
         return;
     }
     attend_part_impl(q + t * a.heads * a.hd, PICK(t, kc0, kc1, kc2, kc3), PICK(t, vc0, vc1, vc2, vc3),
-                     PICK(t, sc0, sc1, sc2, sc3), b, tg, tix, sgi, lid, qs, sc, red, acc);
+                     PICK(t, sc0, sc1, sc2, sc3), b, tg, sgi, lid, rm, rl, ro);
 }
 
-static inline void attend_join_impl(const device float* part, device float* out, AttArgs a, uint3 tg, uint tix) {
+static inline void attend_join_impl(const device float* part, device float* out, AttArgs a, uint3 tg,
+                                    uint tix, uint sgi, uint lid, threadgroup float* red, threadgroup float* ws) {
     uint h = tg.x;
     uint n = a.pos0 + 1;
     uint chunks = (n + DCH - 1) / DCH;
     const device float* m = part + a.heads * chunks * a.hd + h * chunks;
     const device float* l = part + a.heads * chunks * (a.hd + 1) + h * chunks;
     float mx = -3.0e38f;
-    for (uint c = 0; c < chunks; c++) {
+    for (uint c = tix; c < chunks; c += 256) {
         mx = max(mx, m[c]);
     }
-    float sum = 0.0f;
-    for (uint c = 0; c < chunks; c++) {
-        sum += exp(m[c] - mx) * l[c];
+    mx = simd_max(mx);
+    if (lid == 0) {
+        red[sgi] = mx;
     }
-    for (uint e = tix; e < a.hd; e += 256) {
-        float o = 0.0f;
-        for (uint c = 0; c < chunks; c++) {
-            o += exp(m[c] - mx) * part[(h * chunks + c) * a.hd + e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (uint i = 1; i < 8; i++) {
+        mx = max(mx, red[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint c = tix; c < chunks; c += 256) {
+        float w = exp(m[c] - mx);
+        if (c < 512) {
+            ws[c] = w;
         }
-        out[h * a.hd + e] = o / sum;
+        sum += w * l[c];
+    }
+    sum = simd_sum(sum);
+    if (lid == 0) {
+        red[sgi] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+    for (uint i = 0; i < 8; i++) {
+        sum += red[i];
+    }
+    float inv = 1.0f / sum;
+    uint g4 = a.hd / 4;
+    if (tix < g4) {
+        float4 o = float4(0.0f);
+        for (uint c = 0; c < chunks; c++) {
+            float w = (c < 512) ? ws[c] : exp(m[c] - mx);
+            o += w * (*(const device float4*)(part + (h * chunks + c) * a.hd + tix * 4));
+        }
+        *(device float4*)(out + h * a.hd + tix * 4) = o * inv;
     }
 }
 
 kernel void attend_join(const device float* part [[buffer(3)]], device float* out [[buffer(4)]],
                         constant AttArgs& a [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
-                        uint tix [[thread_index_in_threadgroup]]) {
-    attend_join_impl(part, out, a, tg, tix);
+                        uint tix [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]],
+                        uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    threadgroup float ws[512];
+    attend_join_impl(part, out, a, tg, tix, sgi, lid, red, ws);
 }
 
 kernel void attend_join_m(device float* out [[buffer(4)]], constant AttArgs& a [[buffer(5)]],
                           constant Members& mb [[buffer(7)]],
                           const device float* sc0 [[buffer(18)]], const device float* sc1 [[buffer(19)]],
                           const device float* sc2 [[buffer(20)]], const device float* sc3 [[buffer(21)]],
-                          uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {
+                          uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]],
+                          uint sgi [[simdgroup_index_in_threadgroup]], uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    threadgroup float ws[512];
     uint t = tg.z;
     if (t >= mb.n) {
         return;
@@ -1406,7 +1441,7 @@ kernel void attend_join_m(device float* out [[buffer(4)]], constant AttArgs& a [
     AttArgs b = a;
     b.pos0 = mb.pos0[t];
     b.ctx = mb.ctx[t];
-    attend_join_impl(PICK(t, sc0, sc1, sc2, sc3), out + t * a.heads * a.hd, b, tg, tix);
+    attend_join_impl(PICK(t, sc0, sc1, sc2, sc3), out + t * a.heads * a.hd, b, tg, tix, sgi, lid, red, ws);
 }
 
 // ---------------------------------------------------------------------------------
