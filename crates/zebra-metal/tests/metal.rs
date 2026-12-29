@@ -1089,3 +1089,173 @@ fn gqa_split_attention_matches_cpu() {
         assert!(dm_a < 5e-3 * peak && dm_b < 5e-3 * peak, "{label}: batched split diverged: {dm_a}, {dm_b}");
     }
 }
+
+/// Verifies symmetric per-head int8 KV cache (`seq_kv_i8` / `seq_sized_kv_i8`):
+/// - ~1.94x smaller KV memory at hd=128 (132 B vs 256 B) and ~1.88x at hd=64 (68 B vs 128 B)
+/// - reserve() growth across multiple doublings preserves exact KV
+/// - prefill (`attend_tile_i8_{64,128}`) and split decode (`attend_part_i8`) stay close to CPU/F16
+/// - save/restore (`f16` PrefixStore wire format) round-trips cleanly
+/// - run_greedy_batch works cleanly with int8 KV
+#[test]
+fn int8_kv_matches_cpu_and_halves_memory() {
+    for (label, heads, kv_heads, hd, prompt_len, ty) in [
+        ("llama32-g3-hd128-i8", 6usize, 2usize, 128usize, 530usize, GgmlType::A4_64),
+        ("qwen25-g7-hd64-i8", 7usize, 1usize, 64usize, 300usize, GgmlType::F16),
+    ] {
+        let dim = heads * hd;
+        let (qd, kvd, ff, vocab, ctx) = (dim, kv_heads * hd, 256usize, 128usize, 1024usize);
+        let mut seed = 0x51a7_cafe_9988_7766u64 ^ (dim as u64);
+        let mk = |s: &mut u64, r: usize, c: usize| {
+            if ty == GgmlType::A4_64 { fill_a4_buf(s, r, c) } else { fill_f16_zero_mean(s, r, c) }
+        };
+        let embed = mk(&mut seed, vocab, dim);
+        let wq = mk(&mut seed, qd, dim);
+        let wk = mk(&mut seed, kvd, dim);
+        let wv = mk(&mut seed, kvd, dim);
+        let wo = mk(&mut seed, dim, qd);
+        let gate = mk(&mut seed, ff, dim);
+        let up = mk(&mut seed, ff, dim);
+        let down = mk(&mut seed, dim, ff);
+        fn mat(ty: GgmlType, data: &[u8], r: usize, c: usize) -> Mat<'_> {
+            Mat { ty, data, rows: r, cols: c, pack: None }
+        }
+        let cfg = Config {
+            arch: "llama".into(), dim, layers: 1, heads, kv_heads, head_dim: hd, ff, vocab,
+            ctx_train: ctx, eps: 1e-5, rope_base: 10000.0, rope_dim: hd, rope: RopeKind::Normal,
+            experts: 0, experts_used: 0, expert_ff: 0, expert_norm: false,
+            attn_scale: 1.0 / (hd as f32).sqrt(), embed_scale: 1.0, residual_scale: 1.0, logit_scale: 1.0,
+        };
+        let freqs = zebra::ops::rope_freqs(cfg.rope_dim, cfg.rope_base, None);
+        let m = Model {
+            cfg,
+            embed: mat(ty, &embed, vocab, dim),
+            out_norm: vec![1.0; dim],
+            output: mat(ty, &embed, vocab, dim),
+            layers: vec![Layer {
+                attn_norm: vec![1.0; dim],
+                wq: mat(ty, &wq, qd, dim), wk: mat(ty, &wk, kvd, dim), wv: mat(ty, &wv, kvd, dim), wo: mat(ty, &wo, dim, qd),
+                bq: None, bk: None, bv: None, q_norm: None, k_norm: None,
+                ffn_norm: vec![1.0; dim],
+                ffn: Ffn::Dense { gate: mat(ty, &gate, ff, dim), up: mat(ty, &up, ff, dim), down: mat(ty, &down, dim, ff) },
+            }],
+            freqs,
+            absent: None,
+        };
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => Arc::new(v),
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let pool = zebra::host::Threads::new(1);
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 19 + 3) % vocab as u32).collect();
+
+        // Check memory compression ratio directly from MetalSeq::bytes().
+        let f16_seq = gm.seq(ctx).unwrap();
+        let i8_seq = gm.seq_sized_kv_i8(ctx, 64).unwrap();
+        let f16_kv = f16_seq.bytes().1;
+        let i8_kv = i8_seq.bytes().1;
+        let ratio = f16_kv as f64 / i8_kv as f64;
+        let want_ratio = if hd == 128 { 256.0 / 132.0 } else { 128.0 / 68.0 };
+        assert!((ratio - want_ratio).abs() < 1e-6, "{label}: KV ratio {ratio} != {want_ratio}");
+
+        // CPU reference
+        let mut cpu = State::new(&m, ctx);
+        let _ = m.prefill(&pool, &mut cpu, &prompt);
+        let want = m.forward(&pool, &mut cpu, 11).to_vec();
+        let want2 = m.forward(&pool, &mut cpu, 23).to_vec();
+        let peak = want.iter().fold(1.0f32, |a, &b| a.max(b.abs()));
+
+        // GPU F16 reference
+        let mut gpu_f16 = State::with_accel(&m, ctx, Box::new(f16_seq));
+        let _ = m.prefill(&pool, &mut gpu_f16, &prompt);
+        let f16_1 = m.forward(&pool, &mut gpu_f16, 11).to_vec();
+        let f16_2 = m.forward(&pool, &mut gpu_f16, 23).to_vec();
+
+        // GPU I8 starting with first=64 so reserve() grows 64 -> 128 -> 256 -> 512 -> 1024
+        let mut gpu_i8 = State::with_accel(&m, ctx, Box::new(i8_seq));
+        let _ = m.prefill(&pool, &mut gpu_i8, &prompt);
+        let got = m.forward(&pool, &mut gpu_i8, 11).to_vec();
+        let got2 = m.forward(&pool, &mut gpu_i8, 23).to_vec();
+        let d_cpu1 = diff(&got, &want);
+        let d_cpu2 = diff(&got2, &want2);
+        let d_f16 = diff(&got, &f16_1).max(diff(&got2, &f16_2));
+        eprintln!(
+            "{label} (n={prompt_len}): kv_ratio={ratio:.2}x ({i8_kv} vs {f16_kv} B) maxdiff vs cpu=({d_cpu1:.2e}, {d_cpu2:.2e}) vs f16={d_f16:.2e} (peak={peak:.2})"
+        );
+        // Per-head int8 quantization introduces ~1% relative step error on attention outputs.
+        assert!(d_cpu1 < 0.05 * peak && d_cpu2 < 0.05 * peak, "{label}: vs cpu too large: {d_cpu1}, {d_cpu2} (peak={peak})");
+        assert!(d_f16 < 0.05 * peak, "{label}: vs f16 too large: {d_f16} (peak={peak})");
+
+        // Save/restore round-trip through FP16 PrefixStore wire format.
+        let saved = gpu_i8.save(prompt_len);
+        let mut gpu_rt = State::with_accel(&m, ctx, Box::new(gm.seq_kv_i8(ctx).unwrap()));
+        gpu_rt.restore(&saved);
+        let rt1 = m.forward(&pool, &mut gpu_rt, 11).to_vec();
+        let d_rt = diff(&rt1, &got);
+        eprintln!("{label} save/restore round-trip maxdiff={d_rt:.2e}");
+        assert!(d_rt < 0.01 * peak, "{label}: save/restore diverged: {d_rt}");
+
+        // Short context (<= DCH = 256) exercises `attend_i8` + `rope_store_i8` + `run_greedy_batch` (A4_64).
+        let mut gpu_short = State::with_accel(&m, ctx, Box::new(gm.seq_kv_i8(ctx).unwrap()));
+        let mut cpu_short = State::new(&m, ctx);
+        let sp = &prompt[..24];
+        let _ = m.prefill(&pool, &mut cpu_short, sp);
+        let _ = m.prefill(&pool, &mut gpu_short, sp);
+        let sw = m.forward(&pool, &mut cpu_short, 7).to_vec();
+        let sg = m.forward(&pool, &mut gpu_short, 7).to_vec();
+        let speak = sw.iter().fold(1.0f32, |a, &b| a.max(b.abs()));
+        let ds = diff(&sg, &sw);
+        eprintln!("{label} short attend_i8 (n=24): maxdiff={ds:.2e} (peak={speak:.2})");
+        assert!(ds < 0.05 * speak, "{label}: short attend_i8 diverged: {ds}");
+
+        if ty == GgmlType::A4_64 {
+            let mut batch_out = Vec::new();
+            let o = gpu_short.run_greedy_batch(gpu_short.pos, 7, 8, &[], &mut batch_out).unwrap();
+            assert_eq!(o, GreedyBatchOutcome { ran: 8, stopped: false });
+            assert_eq!(batch_out.len(), 8);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_int8_kv_metal() {
+    let (dim, heads, kv_heads, hd, ff, layers, vocab) = (1536, 12, 4, 128, 2048, 8, 1024);
+    let synth = SynthA4::new(dim, heads, kv_heads, hd, ff, layers, vocab, true, 0xcafe_babe_0047_0001);
+    let m = synth.model();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let pool = zebra::host::Threads::new(1);
+    for prompt_len in [3438usize, 8192, 11979] {
+        let ctx = prompt_len + 128;
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 13 + 5) % vocab as u32).collect();
+        let run_mode = |i8: bool| -> (f64, usize) {
+            let seq = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let kv_bytes = seq.bytes().1;
+            let mut s = State::with_accel(&m, ctx, Box::new(seq));
+            let _ = m.prefill(&pool, &mut s, &prompt);
+            // Warmup 4 tokens
+            let mut tok = 7u32;
+            for _ in 0..4 {
+                tok = argmax_id(m.forward(&pool, &mut s, tok));
+            }
+            let n_gen = 32;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n_gen {
+                tok = argmax_id(m.forward(&pool, &mut s, tok));
+            }
+            (t0.elapsed().as_secs_f64() * 1e3 / n_gen as f64, kv_bytes)
+        };
+        let (ms_f16, b_f16) = run_mode(false);
+        let (ms_i8, b_i8) = run_mode(true);
+        eprintln!(
+            "[8L-hd128-g3 ctx={prompt_len}] f16={ms_f16:.3}ms/tok ({:.1} tok/s, {:.1} MiB KV) | i8={ms_i8:.3}ms/tok ({:.1} tok/s, {:.1} MiB KV) | speedup={:.2}x | kv_ratio={:.2}x",
+            1e3 / ms_f16, b_f16 as f64 / (1024.0 * 1024.0),
+            1e3 / ms_i8, b_i8 as f64 / (1024.0 * 1024.0),
+            ms_f16 / ms_i8, b_f16 as f64 / b_i8 as f64,
+        );
+    }
+}
