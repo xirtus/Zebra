@@ -14,7 +14,7 @@ use std::time::Instant;
 use std::sync::Arc;
 use zebra::lora::{Adapter, Mount, Target};
 use zebra::model::{Accel, Ffn, GreedyBatchOutcome, Model, StepTiming, GREEDY_BATCH};
-use zebra::ops::{self, Mat, RopeKind};
+use zebra::ops::{Mat, RopeKind};
 
 /// A shared-storage Metal buffer and its CPU address.
 struct Buf {
@@ -309,12 +309,46 @@ impl Pipes {
     }
 }
 
-/// Selectors used on every pass, looked up once.
+/// Selectors used on every pass, looked up once (avoids `CString` allocation and
+/// `sel_registerName` lookups on the hot path).
 struct Sels {
     set_pipeline: Sel,
     set_buffer: Sel,
     set_bytes: Sel,
     dispatch: Sel,
+    cmd_buf_unretained: Sel,
+    compute_enc: Sel,
+    end_enc: Sel,
+    commit: Sel,
+    retain: Sel,
+    wait_completed: Sel,
+    status: Sel,
+    error: Sel,
+    gpu_start: Sel,
+    gpu_end: Sel,
+    use_resource: Sel,
+}
+
+impl Sels {
+    fn new() -> Sels {
+        Sels {
+            set_pipeline: sel("setComputePipelineState:"),
+            set_buffer: sel("setBuffer:offset:atIndex:"),
+            set_bytes: sel("setBytes:length:atIndex:"),
+            dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+            cmd_buf_unretained: sel("commandBufferWithUnretainedReferences"),
+            compute_enc: sel("computeCommandEncoder"),
+            end_enc: sel("endEncoding"),
+            commit: sel("commit"),
+            retain: sel("retain"),
+            wait_completed: sel("waitUntilCompleted"),
+            status: sel("status"),
+            error: sel("error"),
+            gpu_start: sel("GPUStartTime"),
+            gpu_end: sel("GPUEndTime"),
+            use_resource: sel("useResource:usage:"),
+        }
+    }
 }
 
 // SAFETY: selectors are interned, immutable runtime constants.
@@ -590,12 +624,7 @@ impl MetalModel {
                     dev,
                     queue,
                     pipes,
-                    sels: Sels {
-                        set_pipeline: sel("setComputePipelineState:"),
-                        set_buffer: sel("setBuffer:offset:atIndex:"),
-                        set_bytes: sel("setBytes:length:atIndex:"),
-                        dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-                    },
+                    sels: Sels::new(),
                     layers,
                     output,
                     norms,
@@ -1014,15 +1043,33 @@ struct Ahead {
 }
 
 /// Waits for a committed command buffer and checks it ran.
-fn wait(cb: &Obj) {
+fn wait(cb: &Obj, s: &Sels) {
     // SAFETY: a live, committed command buffer.
     unsafe {
-        msg!((); cb.0, sel("waitUntilCompleted"));
-        let status: usize = msg!(usize; cb.0, sel("status"));
+        msg!((); cb.0, s.wait_completed);
+        check_cb_status(cb, s);
+    }
+}
+
+/// Verifies a completed command buffer succeeded (status == 4).
+fn check_cb_status(cb: &Obj, s: &Sels) {
+    // SAFETY: a completed command buffer.
+    unsafe {
+        let status: usize = msg!(usize; cb.0, s.status);
         if status != 4 {
-            let err: Id = msg!(Id; cb.0, sel("error"));
+            let err: Id = msg!(Id; cb.0, s.error);
             panic!("Metal pass failed (status {status}): {}", error_text(err));
         }
+    }
+}
+
+/// GPU execution seconds reported by a completed command buffer.
+fn cb_gpu_secs(cb: &Obj, s: &Sels) -> f64 {
+    // SAFETY: `cb` completed cleanly.
+    unsafe {
+        let start: f64 = msg!(f64; cb.0, s.gpu_start);
+        let end: f64 = msg!(f64; cb.0, s.gpu_end);
+        (end - start).max(0.0)
     }
 }
 
@@ -1037,12 +1084,31 @@ struct Profile {
 
 const CLASSES: [&str; 8] = ["norm", "q/k/v", "rope+store", "attention", "out proj", "gate/up", "down", "logits"];
 
-/// An encoder plus the cached selectors: the handful of calls a pass is made of.
+/// Max buffer/bytes binding slots tracked by `Enc` state deduplication.
+const ENC_SLOTS: usize = 24;
+/// Max inline `setBytes:` payload size deduplicated by `Enc`.
+const ENC_ARG_MAX: usize = 32;
+
+/// An encoder plus cached selectors and per-encoder state deduplication.
+///
+/// Uses `commandBufferWithUnretainedReferences` so Metal skips per-dispatch buffer
+/// retain/release atomics; every caller keeps `MetalModel`, `MetalSeq`, any `Member`
+/// buffers, and mounted `GpuAdapter` buffers alive until the command buffer finishes.
 struct Enc<'a> {
     queue: Id,
     cb: Cell<Id>,
     enc: Cell<Id>,
     s: &'a Sels,
+    /// Pending pipeline requested via `pipeline()`; flushed lazily on `dispatch()` so
+    /// overwritten binds (e.g. `attend` -> `attend_part`) emit zero Metal calls.
+    pending_pipe: Cell<Id>,
+    bound_pipe: Cell<Id>,
+    /// Bitmask of slots holding a valid cached buffer binding or inline `setBytes:` value.
+    buf_mask: Cell<u32>,
+    bufs: std::cell::UnsafeCell<[(Id, usize); ENC_SLOTS]>,
+    arg_mask: Cell<u32>,
+    arg_len: std::cell::UnsafeCell<[u8; ENC_SLOTS]>,
+    args_val: std::cell::UnsafeCell<[[u8; ENC_ARG_MAX]; ENC_SLOTS]>,
     /// When profiling: the class being encoded, when its buffer started, the totals.
     timing: Option<RefCell<(usize, Instant, [f64; CLASSES.len()])>>,
 }
@@ -1050,7 +1116,20 @@ struct Enc<'a> {
 impl<'a> Enc<'a> {
     /// Opens a command buffer on `queue`. Must run inside an autorelease pool.
     fn begin(queue: Id, s: &'a Sels, profile: bool) -> Enc<'a> {
-        let e = Enc { queue, cb: Cell::new(std::ptr::null_mut()), enc: Cell::new(std::ptr::null_mut()), s, timing: profile.then(|| RefCell::new((0, Instant::now(), [0.0; CLASSES.len()]))) };
+        let e = Enc {
+            queue,
+            cb: Cell::new(std::ptr::null_mut()),
+            enc: Cell::new(std::ptr::null_mut()),
+            s,
+            pending_pipe: Cell::new(std::ptr::null_mut()),
+            bound_pipe: Cell::new(std::ptr::null_mut()),
+            buf_mask: Cell::new(0),
+            bufs: std::cell::UnsafeCell::new([(std::ptr::null_mut(), 0); ENC_SLOTS]),
+            arg_mask: Cell::new(0),
+            arg_len: std::cell::UnsafeCell::new([0; ENC_SLOTS]),
+            args_val: std::cell::UnsafeCell::new([[0; ENC_ARG_MAX]; ENC_SLOTS]),
+            timing: profile.then(|| RefCell::new((0, Instant::now(), [0.0; CLASSES.len()]))),
+        };
         e.open();
         e
     }
@@ -1058,12 +1137,16 @@ impl<'a> Enc<'a> {
     fn open(&self) {
         // SAFETY: a live queue; both objects are autoreleased into the caller's pool.
         unsafe {
-            let cb: Id = msg!(Id; self.queue, sel("commandBuffer"));
-            let enc: Id = msg!(Id; cb, sel("computeCommandEncoder"));
+            let cb: Id = msg!(Id; self.queue, self.s.cmd_buf_unretained);
+            let enc: Id = msg!(Id; cb, self.s.compute_enc);
             assert!(!cb.is_null() && !enc.is_null(), "Metal: no command buffer");
             self.cb.set(cb);
             self.enc.set(enc);
         }
+        self.pending_pipe.set(std::ptr::null_mut());
+        self.bound_pipe.set(std::ptr::null_mut());
+        self.buf_mask.set(0);
+        self.arg_mask.set(0);
     }
 
     /// Ends the encoder, runs the buffer and waits for it.
@@ -1072,17 +1155,16 @@ impl<'a> Enc<'a> {
     fn flush(&self) -> f64 {
         // SAFETY: the buffer and encoder opened by `open`.
         unsafe {
-            msg!((); self.enc.get(), sel("endEncoding"));
-            msg!((); self.cb.get(), sel("commit"));
-            msg!((); self.cb.get(), sel("waitUntilCompleted"));
-            // 4 = completed, 5 = error
-            let status: usize = msg!(usize; self.cb.get(), sel("status"));
+            msg!((); self.enc.get(), self.s.end_enc);
+            msg!((); self.cb.get(), self.s.commit);
+            msg!((); self.cb.get(), self.s.wait_completed);
+            let status: usize = msg!(usize; self.cb.get(), self.s.status);
             if status != 4 {
-                let err: Id = msg!(Id; self.cb.get(), sel("error"));
+                let err: Id = msg!(Id; self.cb.get(), self.s.error);
                 panic!("Metal pass failed (status {status}): {}", error_text(err));
             }
-            let start: f64 = msg!(f64; self.cb.get(), sel("GPUStartTime"));
-            let end: f64 = msg!(f64; self.cb.get(), sel("GPUEndTime"));
+            let start: f64 = msg!(f64; self.cb.get(), self.s.gpu_start);
+            let end: f64 = msg!(f64; self.cb.get(), self.s.gpu_end);
             end - start
         }
     }
@@ -1102,14 +1184,13 @@ impl<'a> Enc<'a> {
         }
     }
 
-    /// Runs what is left; returns the per-class seconds when profiling.
     /// Ends and commits the command buffer without waiting; returns it (retained).
     fn commit(self) -> Obj {
         // SAFETY: the buffer and encoder opened by `open`.
         unsafe {
-            msg!((); self.enc.get(), sel("endEncoding"));
-            msg!((); self.cb.get(), sel("commit"));
-            Obj(msg!(Id; self.cb.get(), sel("retain")))
+            msg!((); self.enc.get(), self.s.end_enc);
+            msg!((); self.cb.get(), self.s.commit);
+            Obj(msg!(Id; self.cb.get(), self.s.retain))
         }
     }
 
@@ -1122,31 +1203,72 @@ impl<'a> Enc<'a> {
         })
     }
 
+    #[inline]
     fn pipeline(&self, p: &Obj) {
-        // SAFETY: a live encoder and pipeline state.
-        unsafe { msg!((); self.enc.get(), self.s.set_pipeline, Id: p.0) }
+        self.pending_pipe.set(p.0);
     }
+
+    #[inline]
     fn buf_id(&self, index: usize, obj: Id, offset: usize) {
+        if index < ENC_SLOTS {
+            let bit = 1u32 << index;
+            // SAFETY: `Enc` is `!Sync` and single-threaded; no aliasing refs escape.
+            let slot = unsafe { &mut (*self.bufs.get())[index] };
+            if (self.buf_mask.get() & bit) != 0 && *slot == (obj, offset) {
+                return;
+            }
+            *slot = (obj, offset);
+            self.buf_mask.set(self.buf_mask.get() | bit);
+            self.arg_mask.set(self.arg_mask.get() & !bit);
+        }
         // SAFETY: a live encoder and a buffer kept alive by its owner for this pass.
         unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: obj, usize: offset, usize: index) }
     }
 
+    #[inline]
     fn buf(&self, index: usize, b: &Buf, offset: usize) {
         debug_assert!(offset < b.len && offset % 4 == 0);
-        // SAFETY: a live encoder and buffer; the offset is inside the buffer.
-        unsafe { msg!((); self.enc.get(), self.s.set_buffer, Id: b.obj.0, usize: offset, usize: index) }
+        self.buf_id(index, b.obj.0, offset);
     }
+
     /// Makes a buffer the pass reaches only by address (`lora_mix`) resident.
     fn resident(&self, b: &Buf) {
         // SAFETY: a live encoder and buffer; 1 = MTLResourceUsageRead.
-        unsafe { msg!((); self.enc.get(), sel("useResource:usage:"), Id: b.obj.0, usize: 1) }
+        unsafe { msg!((); self.enc.get(), self.s.use_resource, Id: b.obj.0, usize: 1) }
     }
 
+    #[inline]
     fn args<T>(&self, index: usize, a: &T) {
+        let len = std::mem::size_of::<T>();
+        if index < ENC_SLOTS && len <= ENC_ARG_MAX {
+            let bit = 1u32 << index;
+            // SAFETY: `a` is valid for `len` readable bytes; `Enc` is single-threaded.
+            let bytes = unsafe { std::slice::from_raw_parts(a as *const T as *const u8, len) };
+            let (cur_len, cur_val) = unsafe { (&mut (*self.arg_len.get())[index], &mut (*self.args_val.get())[index]) };
+            if (self.arg_mask.get() & bit) != 0 && *cur_len as usize == len && &cur_val[..len] == bytes {
+                return;
+            }
+            *cur_len = len as u8;
+            cur_val[..len].copy_from_slice(bytes);
+            self.arg_mask.set(self.arg_mask.get() | bit);
+            self.buf_mask.set(self.buf_mask.get() & !bit);
+        } else if index < ENC_SLOTS {
+            let bit = 1u32 << index;
+            self.arg_mask.set(self.arg_mask.get() & !bit);
+            self.buf_mask.set(self.buf_mask.get() & !bit);
+        }
         // SAFETY: Metal copies `size_of::<T>()` bytes before returning.
-        unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: std::mem::size_of::<T>(), usize: index) }
+        unsafe { msg!((); self.enc.get(), self.s.set_bytes, *const c_void: a as *const T as *const c_void, usize: len, usize: index) }
     }
+
+    #[inline]
     fn dispatch(&self, groups: (usize, usize, usize), threads: (usize, usize, usize)) {
+        let pp = self.pending_pipe.get();
+        if pp != self.bound_pipe.get() {
+            // SAFETY: a live encoder and pipeline state.
+            unsafe { msg!((); self.enc.get(), self.s.set_pipeline, Id: pp) }
+            self.bound_pipe.set(pp);
+        }
         let g = MtlSize { w: groups.0, h: groups.1, d: groups.2 };
         let t = MtlSize { w: threads.0, h: threads.1, d: threads.2 };
         // SAFETY: a live encoder with pipeline and buffers set.
@@ -1619,16 +1741,20 @@ impl MetalSeq {
         e.dispatch((n, 1, 1), (256, 1, 1));
     }
 
-    /// (cos, sin) of every rotated pair of the `n` tokens from `pos` into `self.tab`,
-    /// the same numbers the CPU path uses.
+    /// (cos, sin) of every rotated pair of the `n` tokens from `pos` into the active
+    /// rope table, using `f64::sin_cos` (single libm call, matches `ops::sin`/`cos`).
     fn fill_tab(&mut self, pos: usize, n: usize) {
         let (rot, hd, freqs) = (self.m.rot, self.m.hd, &self.m.freqs);
         let tab = if self.set == 0 { self.tab.f32s_mut() } else { self.tab2.f32s_mut() };
+        let stride = hd;
+        let pairs = rot / 2;
         for t in 0..n {
-            for p in 0..rot / 2 {
-                let a = (pos + t) as f32 * freqs[p];
-                tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
-                tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
+            let p_f = (pos + t) as f32;
+            let row = &mut tab[t * stride..t * stride + pairs * 2];
+            for (p, &freq) in freqs[..pairs].iter().enumerate() {
+                let (s, c) = ((p_f * freq) as f64).sin_cos();
+                row[p * 2] = c as f32;
+                row[p * 2 + 1] = s as f32;
             }
         }
     }
@@ -1757,11 +1883,14 @@ impl MetalSeq {
         {
             let (rot, freqs) = (self.m.rot, &self.m.freqs);
             let tab = self.tab.f32s_mut();
+            let pairs = rot / 2;
             for (t, r) in reqs.iter().enumerate() {
-                for p in 0..rot / 2 {
-                    let a = r.pos as f32 * freqs[p];
-                    tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
-                    tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
+                let p_f = r.pos as f32;
+                let row = &mut tab[t * hd..t * hd + pairs * 2];
+                for (p, &freq) in freqs[..pairs].iter().enumerate() {
+                    let (s, c) = ((p_f * freq) as f64).sin_cos();
+                    row[p * 2] = c as f32;
+                    row[p * 2 + 1] = s as f32;
                 }
             }
         }
@@ -1785,7 +1914,7 @@ impl MetalSeq {
             self.encode(&e, reqs[0].pos, k, true, false);
             let t1 = Instant::now();
             let cb = e.commit();
-            wait(&cb);
+            wait(&cb, &m.sels);
             let t2 = Instant::now();
             if top {
                 self.m.steps.prof(|p| {
@@ -1869,7 +1998,7 @@ impl MetalSeq {
     /// Finishes every pass committed ahead.
     fn settle(&self) {
         for a in [self.ahead.take(), self.ahead2.take()].into_iter().flatten() {
-            wait(&a.cb);
+            wait(&a.cb, &self.m.sels);
         }
     }
 
@@ -1890,7 +2019,7 @@ impl MetalSeq {
                     let b = self.launch_ahead(pos + 1);
                     self.ahead2.set(b);
                 }
-                wait(&a.cb);
+                wait(&a.cb, &self.m.sels);
                 if self.emb[p].f32s()[..d] == x[..d] {
                     self.ahead.set(self.ahead2.take());
                     let src = if p == 0 { &self.logits } else { &self.logits2 };
@@ -1898,10 +2027,10 @@ impl MetalSeq {
                     return;
                 }
             } else {
-                wait(&a.cb);
+                wait(&a.cb, &self.m.sels);
             }
             if let Some(b) = self.ahead2.take() {
-                wait(&b.cb);
+                wait(&b.cb, &self.m.sels);
             }
         }
         self.reserve(pos + 1, pos);
@@ -1918,7 +2047,7 @@ impl MetalSeq {
         });
         let next = self.launch_ahead(pos + 1);
         self.ahead.set(next);
-        wait(&cb);
+        wait(&cb, &self.m.sels);
         let src = if p == 0 { &self.logits } else { &self.logits2 };
         last[..vocab].copy_from_slice(&src.f32s()[..vocab]);
         self.set = 0;
@@ -2156,7 +2285,7 @@ impl MetalSeq {
 
 impl Accel for MetalSeq {
     fn run(&mut self, pos: usize, x: &[f32], all: Option<&mut [f32]>, last: Option<&mut [f32]>) {
-        let (d, hd, vocab) = (self.m.dim, self.m.hd, self.m.vocab);
+        let (d, vocab) = (self.m.dim, self.m.vocab);
         let n = x.len() / d;
         assert!(n >= 1 && n <= self.batch && pos + n <= self.ctx, "Metal pass out of range");
         if self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) > 1 && n == 1 && all.is_none() && self.profile.is_none() {
@@ -2180,18 +2309,8 @@ impl Accel for MetalSeq {
             self.logits = Buf::new(self.m.dev.0, self.batch * vocab * 4).expect("Metal: logits buffer");
         }
         self.x.f32s_mut()[..n * d].copy_from_slice(x);
-        // (cos, sin) of every rotated pair, the same numbers the CPU path uses.
-        {
-            let (rot, freqs) = (self.m.rot, &self.m.freqs);
-            let tab = self.tab.f32s_mut();
-            for t in 0..n {
-                for p in 0..rot / 2 {
-                    let a = (pos + t) as f32 * freqs[p];
-                    tab[(t * (hd / 2) + p) * 2] = ops::cos(a);
-                    tab[(t * (hd / 2) + p) * 2 + 1] = ops::sin(a);
-                }
-            }
-        }
+        self.set = 0;
+        self.fill_tab(pos, n);
         let times = objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, self.profile.is_some());
@@ -2260,20 +2379,43 @@ impl Accel for MetalSeq {
         let t_start = self.timing_on.then(Instant::now);
         self.batch_toks.u32s_mut()[0] = first;
         self.fill_tab(pos, steps);
-        let cb = objc::pool(|| {
+        let split_cb = steps > 1 && std::env::var("ZEBRA_METAL_BATCH_SPLIT").as_deref() != Ok("0");
+        let (cb_first, cb_last) = objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, false);
-            for k in 0..steps {
-                self.encode_gather_at(&e, &self.batch_toks, k * 4, 0);
-                self.tab_off = k * m.hd * 4;
-                self.encode(&e, pos + k, 1, false, true);
-                self.encode_argmax_at(&e, &self.batch_toks, (k + 1) * 4);
-            }
+            self.encode_gather_at(&e, &self.batch_toks, 0, 0);
             self.tab_off = 0;
-            e.commit()
+            self.encode(&e, pos, 1, false, true);
+            self.encode_argmax_at(&e, &self.batch_toks, 4);
+            let (cb0, cb1) = if split_cb {
+                // Commit step 0 immediately so the GPU starts working while the CPU
+                // encodes steps 1..steps into the second command buffer (FIFO ordered).
+                let first_cb = e.commit();
+                let e2 = Enc::begin(m.queue.0, &m.sels, false);
+                for k in 1..steps {
+                    self.encode_gather_at(&e2, &self.batch_toks, k * 4, 0);
+                    self.tab_off = k * m.hd * 4;
+                    self.encode(&e2, pos + k, 1, false, true);
+                    self.encode_argmax_at(&e2, &self.batch_toks, (k + 1) * 4);
+                }
+                (Some(first_cb), e2.commit())
+            } else {
+                for k in 1..steps {
+                    self.encode_gather_at(&e, &self.batch_toks, k * 4, 0);
+                    self.tab_off = k * m.hd * 4;
+                    self.encode(&e, pos + k, 1, false, true);
+                    self.encode_argmax_at(&e, &self.batch_toks, (k + 1) * 4);
+                }
+                (None, e.commit())
+            };
+            self.tab_off = 0;
+            (cb0, cb1)
         });
         let t_submitted = self.timing_on.then(Instant::now);
-        wait(&cb);
+        wait(&cb_last, &self.m.sels);
+        if let Some(cb0) = &cb_first {
+            check_cb_status(cb0, &self.m.sels);
+        }
         let t_waited = self.timing_on.then(Instant::now);
         let mut outcome = GreedyBatchOutcome { ran: steps, stopped: false };
         for (k, &tok) in self.batch_toks.u32s()[1..=steps].iter().enumerate() {
@@ -2285,12 +2427,7 @@ impl Accel for MetalSeq {
         }
         if let (Some(t0), Some(t1), Some(t2)) = (t_start, t_submitted, t_waited) {
             let t3 = Instant::now();
-            // SAFETY: `cb` completed cleanly in `wait(&cb)`.
-            let gpu_s: f64 = unsafe {
-                let s: f64 = msg!(f64; cb.0, sel("GPUStartTime"));
-                let e: f64 = msg!(f64; cb.0, sel("GPUEndTime"));
-                (e - s).max(0.0)
-            };
+            let gpu_s = cb_first.as_ref().map_or(0.0, |c| cb_gpu_secs(c, &self.m.sels)) + cb_gpu_secs(&cb_last, &self.m.sels);
             self.timing.add(StepTiming {
                 submit_ns: t1.duration_since(t0).as_nanos() as u64,
                 kernel_ns: (gpu_s * 1e9) as u64,
@@ -2401,12 +2538,7 @@ pub fn probe_mat(ty: zebra::quant::GgmlType, cols: usize, rows: usize, data: &[u
             }
             let y = Buf::new(dev.0, n * rows * 4)?;
             let xh = Buf::new(dev.0, n.next_multiple_of(MPP_TOKENS) * cols * 2)?;
-            let sels = Sels {
-                set_pipeline: sel("setComputePipelineState:"),
-                set_buffer: sel("setBuffer:offset:atIndex:"),
-                set_bytes: sel("setBytes:length:atIndex:"),
-                dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-            };
+            let sels = Sels::new();
             let e = Enc::begin(queue.0, &sels, false);
             let many = n > 1;
             let nt = if many { 4 } else { 1 };
@@ -2463,12 +2595,7 @@ pub fn probe_lora(rank: usize, cols: usize, rows: usize, a: &[f32], b: &[f32], s
             };
             let (ab, bb, xb, yb) = (up(a)?, up(b)?, up(x)?, up(y)?);
             let gb = up(gate.unwrap_or(x))?;
-            let sels = Sels {
-                set_pipeline: sel("setComputePipelineState:"),
-                set_buffer: sel("setBuffer:offset:atIndex:"),
-                set_bytes: sel("setBytes:length:atIndex:"),
-                dispatch: sel("dispatchThreadgroups:threadsPerThreadgroup:"),
-            };
+            let sels = Sels::new();
             let e = Enc::begin(queue.0, &sels, false);
             e.pipeline(&pipes.lora);
             // As in the passes: the silu side first, then its multiplier.

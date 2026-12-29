@@ -225,6 +225,39 @@ fn q3k_scales(s: &[u8]) -> [i8; 16] {
     out
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dequant_a4_64_neon(b: &[u8], y: &mut [f32]) {
+    use core::arch::aarch64::*;
+    debug_assert!(b.len() >= 36 && y.len() >= 64);
+    let vs = vdupq_n_f32(h(b, 0));
+    let vb = vdupq_n_f32(h(b, 2));
+    let mask = vdupq_n_u8(0x0f);
+    let bp = b.as_ptr().add(4);
+    let yp = y.as_mut_ptr();
+    for half in 0..2 {
+        // 16 bytes -> 32 nibbles: byte i holds element 2*i (lo) and 2*i+1 (hi).
+        let raw = vld1q_u8(bp.add(half * 16));
+        let lo = vandq_u8(raw, mask);
+        let hi = vshrq_n_u8::<4>(raw);
+        let q0 = vzip1q_u8(lo, hi); // elems 0..16
+        let q1 = vzip2q_u8(lo, hi); // elems 16..32
+        let base = yp.add(half * 32);
+        for (off, q) in [(0usize, q0), (16usize, q1)] {
+            let u16_lo = vmovl_u8(vget_low_u8(q));
+            let u16_hi = vmovl_high_u8(q);
+            let f0 = vaddq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_lo))), vs), vb);
+            let f1 = vaddq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(u16_lo)), vs), vb);
+            let f2 = vaddq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16_hi))), vs), vb);
+            let f3 = vaddq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(u16_hi)), vs), vb);
+            vst1q_f32(base.add(off), f0);
+            vst1q_f32(base.add(off + 4), f1);
+            vst1q_f32(base.add(off + 8), f2);
+            vst1q_f32(base.add(off + 12), f3);
+        }
+    }
+}
+
 /// Dequantises one block of `ty` (its `block_bytes()` bytes) into `y` (`block_elems()`).
 pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
     use GgmlType::*;
@@ -271,9 +304,20 @@ pub fn dequant_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             }
         }
         A4_64 => {
-            let (scale, bias) = (h(b, 0), h(b, 2));
-            for (e, y) in y.iter_mut().enumerate().take(64) {
-                *y = scale * ((b[4 + e / 2] >> (4 * (e & 1))) & 0xf) as f32 + bias;
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: NEON is mandatory on AArch64; `b` holds 36 bytes (4B header +
+                // 32B nibbles) and `y` holds 64 f32 elements (asserted by callers).
+                unsafe {
+                    dequant_a4_64_neon(b, y);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let (scale, bias) = (h(b, 0), h(b, 2));
+                for (e, y) in y.iter_mut().enumerate().take(64) {
+                    *y = scale * ((b[4 + e / 2] >> (4 * (e & 1))) & 0xf) as f32 + bias;
+                }
             }
         }
         Affine(a) => {
@@ -736,4 +780,47 @@ pub fn dot_dequant(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
         }
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dequant_a4_64_matches_scalar_bits() {
+        let mut seed = 0x51a7_3f92_c4d1_8e6bu64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let mut block = [0u8; 36];
+        for (sc, bi) in [(0.0f32, 0.0f32), (-0.0, 0.0), (0.03125, -0.25), (-1.5, 3.25), (1e-4, -1e-4), (0.125, 0.0)] {
+            block[0..2].copy_from_slice(&f32_to_f16(sc).to_le_bytes());
+            block[2..4].copy_from_slice(&f32_to_f16(bi).to_le_bytes());
+            for byte in &mut block[4..] {
+                *byte = next() as u8;
+            }
+            let mut got = [0f32; 64];
+            dequant_block(GgmlType::A4_64, &block, &mut got);
+            let (scale, bias) = (h(&block, 0), h(&block, 2));
+            for (e, &g) in got.iter().enumerate() {
+                let want = scale * ((block[4 + e / 2] >> (4 * (e & 1))) & 0xf) as f32 + bias;
+                assert_eq!(g.to_bits(), want.to_bits(), "mismatch at elem {e} for scale={sc} bias={bi}: got {g} want {want}");
+            }
+        }
+        // Also cover all 16 nibble values 0..=15 explicitly across both halves.
+        block[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        block[2..4].copy_from_slice(&f32_to_f16(-3.75).to_le_bytes());
+        for (i, byte) in block[4..].iter_mut().enumerate() {
+            let lo = (i * 2) as u8 & 0xf;
+            let hi = (i * 2 + 1) as u8 & 0xf;
+            *byte = lo | (hi << 4);
+        }
+        let mut got = [0f32; 64];
+        dequant_block(GgmlType::A4_64, &block, &mut got);
+        for (e, &g) in got.iter().enumerate() {
+            let want = 0.5f32 * (e & 0xf) as f32 - 3.75f32;
+            assert_eq!(g.to_bits(), want.to_bits(), "nibble elem {e}");
+        }
+    }
 }
