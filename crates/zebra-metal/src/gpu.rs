@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::time::Instant;
 use std::sync::Arc;
 use zebra::lora::{Adapter, Mount, Target};
-use zebra::model::{Accel, Ffn, Model};
+use zebra::model::{Accel, Ffn, GreedyBatchOutcome, Model, StepTiming, GREEDY_BATCH};
 use zebra::ops::{self, Mat, RopeKind};
 
 /// A shared-storage Metal buffer and its CPU address.
@@ -59,6 +59,14 @@ impl Buf {
     fn u16s_mut(&mut self) -> &mut [u16] {
         // SAFETY: as above.
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u16, self.len / 2) }
+    }
+    fn u32s(&self) -> &[u32] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u32, self.len / 4) }
+    }
+    fn u32s_mut(&mut self) -> &mut [u32] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u32, self.len / 4) }
     }
 }
 
@@ -881,6 +889,10 @@ pub struct MetalSeq {
     tab2: Buf,
     logits2: Buf,
     tok: Buf,
+    batch_toks: Buf,
+    greedy_batch_on: bool,
+    timing_on: bool,
+    timing: StepTiming,
     emb: [Buf; 2],
     /// Passes committed ahead, oldest first (at most two).
     ahead: Cell<Option<Ahead>>,
@@ -889,6 +901,8 @@ pub struct MetalSeq {
     /// `logits`, 1 `tab2` and `logits2` (greedy chain: by parity of the position, so
     /// two passes in flight and the logits being read never share one).
     set: usize,
+    /// Byte offset inside the active rope table (used by batched greedy decode).
+    tab_off: usize,
     /// The adapters this sequence runs with (see `Accel::mount`).
     lora: Mounted,
     /// A shared step's adapter table for `lora_mix`: `[layer][target][token][per]`
@@ -1200,10 +1214,15 @@ impl MetalSeq {
             tab2: f(batch * m.hd)?,
             logits2: f(m.vocab)?,
             tok: Buf::new(dev, 16)?,
+            batch_toks: Buf::new(dev, (GREEDY_BATCH + 1) * 4)?,
+            greedy_batch_on: std::env::var("ZEBRA_METAL_GREEDY_BATCH").as_deref() != Ok("0"),
+            timing_on: false,
+            timing: StepTiming::default(),
             emb: [f(d)?, f(d)?],
             ahead: Cell::new(None),
             ahead2: Cell::new(None),
             set: 0,
+            tab_off: 0,
             lora: Vec::new(),
             mix: Buf::new(dev, 16).map_err(|e| format!("Metal: {e}"))?,
             mix_per: 0,
@@ -1614,19 +1633,37 @@ impl MetalSeq {
         }
     }
 
-    /// The first largest logit of `self.logits` into `self.tok`.
-    fn encode_argmax(&self, e: &Enc<'_>) {
+    /// The first largest logit of `self.logits` into `tok_buf` at `tok_off`.
+    fn encode_argmax_at(&self, e: &Enc<'_>, tok_buf: &Buf, tok_off: usize) {
         e.pipeline(&self.m.pipes.argmax);
         e.buf(0, self.logits_now(), 0);
-        e.buf(1, &self.tok, 0);
+        e.buf(1, tok_buf, tok_off);
         e.args(2, &(self.m.vocab as u32));
         e.dispatch((1, 1, 1), (1024, 1, 1));
+    }
+
+    /// The first largest logit of `self.logits` into `self.tok`.
+    fn encode_argmax(&self, e: &Enc<'_>) {
+        self.encode_argmax_at(e, &self.tok, 0);
+    }
+
+    /// Looks up the tied output row for the token in `tok_buf` at `tok_off` into `self.x`
+    /// and `self.emb[emb_slot]`.
+    fn encode_gather_at(&self, e: &Enc<'_>, tok_buf: &Buf, tok_off: usize, emb_slot: usize) {
+        let out = &self.m.output;
+        e.pipeline(if out.kind == Kind::A4 { &self.m.pipes.gather_a4 } else { &self.m.pipes.gather_q6k });
+        e.buf(0, &out.buf, 0);
+        e.buf(1, tok_buf, tok_off);
+        e.buf(2, &self.x, 0);
+        e.buf(3, &self.emb[emb_slot], 0);
+        e.args(4, &GatherArgs { cols: out.cols as u32, row_words: out.kind.row_words(out.cols) as u32 });
+        e.dispatch((1, 1, 1), (256, 1, 1));
     }
 
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.emb[0], &self.emb[1]]
+        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
@@ -1899,14 +1936,7 @@ impl MetalSeq {
         let cb = objc::pool(|| {
             let m = self.m.clone();
             let e = Enc::begin(m.queue.0, &m.sels, false);
-            let out = &m.output;
-            e.pipeline(if out.kind == Kind::A4 { &m.pipes.gather_a4 } else { &m.pipes.gather_q6k });
-            e.buf(0, &out.buf, 0);
-            e.buf(1, &self.tok, 0);
-            e.buf(2, &self.x, 0);
-            e.buf(3, &self.emb[pos % 2], 0);
-            e.args(4, &GatherArgs { cols: out.cols as u32, row_words: out.kind.row_words(out.cols) as u32 });
-            e.dispatch((1, 1, 1), (256, 1, 1));
+            self.encode_gather_at(&e, &self.tok, 0, pos % 2);
             self.encode(&e, pos, 1, false, true);
             self.encode_argmax(&e);
             e.commit()
@@ -1994,7 +2024,7 @@ impl MetalSeq {
             e.buf(2, &self.vt, 0);
             e.buf(3, &self.kc, li * layer_bytes);
             e.buf(4, &self.vc, li * layer_bytes);
-            e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, 0);
+            e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, self.tab_off);
             e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
             e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
             }
@@ -2199,6 +2229,86 @@ impl Accel for MetalSeq {
 
     fn chain_next(&mut self, on: bool) {
         self.chain = on && self.chaining;
+    }
+
+    fn greedy_batch(&self) -> usize {
+        if self.greedy_batch_on
+            && self.m.tied
+            && self.profile.is_none()
+            && self.members.is_empty()
+            && self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) <= 1
+        {
+            GREEDY_BATCH.min(self.batch)
+        } else {
+            0
+        }
+    }
+
+    fn run_greedy_batch(&mut self, pos: usize, first: u32, steps: usize, stop_ids: &[u32], out: &mut Vec<u32>) -> Option<GreedyBatchOutcome> {
+        let cap = self.greedy_batch();
+        if cap == 0 {
+            return None;
+        }
+        let steps = steps.min(cap).min(self.ctx.saturating_sub(pos));
+        if steps == 0 {
+            return Some(GreedyBatchOutcome { ran: 0, stopped: false });
+        }
+        self.settle();
+        self.reserve(pos + steps, pos);
+        self.exact_now = false;
+        self.set = 0;
+        let t_start = self.timing_on.then(Instant::now);
+        self.batch_toks.u32s_mut()[0] = first;
+        self.fill_tab(pos, steps);
+        let cb = objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            for k in 0..steps {
+                self.encode_gather_at(&e, &self.batch_toks, k * 4, 0);
+                self.tab_off = k * m.hd * 4;
+                self.encode(&e, pos + k, 1, false, true);
+                self.encode_argmax_at(&e, &self.batch_toks, (k + 1) * 4);
+            }
+            self.tab_off = 0;
+            e.commit()
+        });
+        let t_submitted = self.timing_on.then(Instant::now);
+        wait(&cb);
+        let t_waited = self.timing_on.then(Instant::now);
+        let mut outcome = GreedyBatchOutcome { ran: steps, stopped: false };
+        for (k, &tok) in self.batch_toks.u32s()[1..=steps].iter().enumerate() {
+            if stop_ids.contains(&tok) {
+                outcome = GreedyBatchOutcome { ran: k + 1, stopped: true };
+                break;
+            }
+            out.push(tok);
+        }
+        if let (Some(t0), Some(t1), Some(t2)) = (t_start, t_submitted, t_waited) {
+            let t3 = Instant::now();
+            // SAFETY: `cb` completed cleanly in `wait(&cb)`.
+            let gpu_s: f64 = unsafe {
+                let s: f64 = msg!(f64; cb.0, sel("GPUStartTime"));
+                let e: f64 = msg!(f64; cb.0, sel("GPUEndTime"));
+                (e - s).max(0.0)
+            };
+            self.timing.add(StepTiming {
+                submit_ns: t1.duration_since(t0).as_nanos() as u64,
+                kernel_ns: (gpu_s * 1e9) as u64,
+                wait_ns: t2.duration_since(t1).as_nanos() as u64,
+                sample_ns: t3.duration_since(t2).as_nanos() as u64,
+                tokens: outcome.ran,
+                batches: 1,
+            });
+        }
+        Some(outcome)
+    }
+
+    fn set_timing(&mut self, on: bool) {
+        self.timing_on = on;
+    }
+
+    fn take_timing(&mut self) -> StepTiming {
+        std::mem::take(&mut self.timing)
     }
 
     /// Passes committed ahead ran with the set before: they are finished and

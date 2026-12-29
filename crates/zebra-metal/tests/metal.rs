@@ -6,7 +6,8 @@
 use std::sync::Arc;
 use zebra::gguf::Gguf;
 use zebra::lora::{Adapter, Delta, Mount, Target};
-use zebra::model::{Model, State};
+use zebra::model::{Config, Ffn, GreedyBatchOutcome, Layer, Model, State, StepTiming, GREEDY_BATCH};
+use zebra::ops::{Mat, RopeKind};
 use zebra::quant::GgmlType;
 use zebra_metal::repack::{self, Kind};
 use zebra_metal::MetalModel;
@@ -692,5 +693,290 @@ fn grouped_experts_match_the_cpu() {
         let d = diff(&every[0], &every[1]);
         eprintln!("{name}: grouped vs per-token GPU check pass over 40 tokens: {d:.2e} (peak {peak:.2})");
         assert!(d < 5e-3 * peak, "{name}: grouped GPU pass differs from per-token GPU pass by {d}");
+    }
+}
+
+fn fill_a4_buf(seed: &mut u64, rows: usize, cols: usize) -> Vec<u8> {
+    let rb = GgmlType::A4_64.row_bytes(cols);
+    let mut data = vec![0u8; rows * rb];
+    for blk in data.chunks_exact_mut(GgmlType::A4_64.block_bytes()) {
+        // Zero-mean signed weights so greedy trajectories visit diverse token rows.
+        let sc_f = 0.015 + ((rng(seed) % 200) as f32) * 0.0001;
+        let sc = zebra::f16::f32_to_f16(sc_f).to_le_bytes();
+        let bi = zebra::f16::f32_to_f16(-7.5 * sc_f).to_le_bytes();
+        blk[0..2].copy_from_slice(&sc);
+        blk[2..4].copy_from_slice(&bi);
+        for byte in &mut blk[4..] {
+            *byte = rng(seed) as u8;
+        }
+    }
+    data
+}
+
+struct SynthA4 {
+    dim: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ff: usize,
+    layers: usize,
+    vocab: usize,
+    embed: Vec<u8>,
+    out_sep: Option<Vec<u8>>,
+    wq: Vec<Vec<u8>>,
+    wk: Vec<Vec<u8>>,
+    wv: Vec<Vec<u8>>,
+    wo: Vec<Vec<u8>>,
+    gate: Vec<Vec<u8>>,
+    up: Vec<Vec<u8>>,
+    down: Vec<Vec<u8>>,
+}
+
+impl SynthA4 {
+    fn new(dim: usize, heads: usize, kv_heads: usize, head_dim: usize, ff: usize, layers: usize, vocab: usize, tied: bool, seed0: u64) -> Self {
+        let mut seed = seed0;
+        let (qd, kvd) = (heads * head_dim, kv_heads * head_dim);
+        let embed = fill_a4_buf(&mut seed, vocab, dim);
+        let out_sep = (!tied).then(|| fill_a4_buf(&mut seed, vocab, dim));
+        let mut mk = |r: usize, c: usize| (0..layers).map(|_| fill_a4_buf(&mut seed, r, c)).collect::<Vec<_>>();
+        Self {
+            dim, heads, kv_heads, head_dim, ff, layers, vocab, embed, out_sep,
+            wq: mk(qd, dim), wk: mk(kvd, dim), wv: mk(kvd, dim), wo: mk(dim, qd),
+            gate: mk(ff, dim), up: mk(ff, dim), down: mk(dim, ff),
+        }
+    }
+
+    fn model(&self) -> Model<'_> {
+        fn mat(data: &[u8], rows: usize, cols: usize) -> Mat<'_> {
+            Mat { ty: GgmlType::A4_64, data, rows, cols, pack: None }
+        }
+        let layers = (0..self.layers)
+            .map(|i| Layer {
+                attn_norm: vec![1.0; self.dim],
+                wq: mat(&self.wq[i], self.heads * self.head_dim, self.dim),
+                wk: mat(&self.wk[i], self.kv_heads * self.head_dim, self.dim),
+                wv: mat(&self.wv[i], self.kv_heads * self.head_dim, self.dim),
+                wo: mat(&self.wo[i], self.dim, self.heads * self.head_dim),
+                bq: None, bk: None, bv: None, q_norm: None, k_norm: None,
+                ffn_norm: vec![1.0; self.dim],
+                ffn: Ffn::Dense {
+                    gate: mat(&self.gate[i], self.ff, self.dim),
+                    up: mat(&self.up[i], self.ff, self.dim),
+                    down: mat(&self.down[i], self.dim, self.ff),
+                },
+            })
+            .collect();
+        let out_buf = self.out_sep.as_deref().unwrap_or(&self.embed);
+        let cfg = Config {
+            arch: "llama".into(),
+            dim: self.dim,
+            layers: self.layers,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            ff: self.ff,
+            vocab: self.vocab,
+            ctx_train: 1024,
+            eps: 1e-5,
+            rope_base: 10000.0,
+            rope_dim: self.head_dim,
+            rope: RopeKind::Normal,
+            experts: 0,
+            experts_used: 0,
+            expert_ff: 0,
+            expert_norm: false,
+            attn_scale: 1.0 / (self.head_dim as f32).sqrt(),
+            embed_scale: 1.0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
+        };
+        let freqs = zebra::ops::rope_freqs(cfg.rope_dim, cfg.rope_base, None);
+        Model {
+            cfg,
+            embed: mat(&self.embed, self.vocab, self.dim),
+            out_norm: vec![1.0; self.dim],
+            output: mat(out_buf, self.vocab, self.dim),
+            layers,
+            freqs,
+            absent: None,
+        }
+    }
+}
+
+fn argmax_id(logits: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > bv {
+            bv = v;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+#[test]
+fn greedy_batch_matches_sequential_on_metal() {
+    let synth = SynthA4::new(256, 4, 2, 64, 512, 2, 256, true, 0x9e37_79b9_7f4a_7c15);
+    let m = synth.model();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => v,
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let pool = zebra::host::Threads::new(1);
+    let prompt = [1u32, 7, 13, 29, 5];
+    let ctx = 64;
+
+    let run_seq = |chained: bool| -> Vec<u32> {
+        let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+        let mut tok = argmax_id(m.prefill(&pool, &mut s, &prompt));
+        s.chain_greedy(chained);
+        let mut out = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let logits = m.forward(&pool, &mut s, tok);
+            tok = argmax_id(logits);
+            out.push(tok);
+        }
+        s.chain_greedy(false);
+        out
+    };
+    let want_plain = run_seq(false);
+    let want_chain = run_seq(true);
+    assert_eq!(want_plain, want_chain, "chain_greedy diverged from unchained greedy");
+    let unique: std::collections::BTreeSet<u32> = want_plain[..GREEDY_BATCH].iter().copied().collect();
+    assert!(unique.len() >= 4, "expected diverse tokens in batch, got {want_plain:?}");
+
+    // Two 16-token batches (32 tokens total) with StepTiming enabled.
+    let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+    assert_eq!(s.greedy_batch(), GREEDY_BATCH);
+    let first = argmax_id(m.prefill(&pool, &mut s, &prompt));
+    s.set_timing(true);
+    let mut got = Vec::new();
+    let mut cur = first;
+    for _ in 0..2 {
+        let base_pos = s.pos;
+        let mut buf = Vec::new();
+        let o = s.run_greedy_batch(base_pos, cur, GREEDY_BATCH, &[], &mut buf).expect("tied A4_64 supports greedy_batch");
+        assert_eq!(o, GreedyBatchOutcome { ran: GREEDY_BATCH, stopped: false });
+        assert_eq!(buf.len(), GREEDY_BATCH);
+        s.pos = base_pos + o.ran;
+        cur = *buf.last().unwrap();
+        got.extend(buf);
+    }
+    assert_eq!(got, want_plain, "Metal 16-step run_greedy_batch diverged from sequential decode");
+    let t = s.take_timing();
+    assert_eq!(t.batches, 2);
+    assert_eq!(t.tokens, 32);
+    assert!(t.total_ns() > 0 && t.kernel_ns > 0, "expected nonzero Metal StepTiming, got {t:?}");
+    assert_eq!(s.take_timing(), StepTiming::default());
+
+    // Early stop_ids mid-batch (first token distinct from earlier ones) and at step 0 (-> ran=1, out=[]).
+    let stop_idx = (1..GREEDY_BATCH)
+        .find(|&i| !want_plain[..i].contains(&want_plain[i]))
+        .expect("synthetic model should emit at least 2 distinct tokens within 16 steps");
+    let mut s_stop = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+    let first_s = argmax_id(m.prefill(&pool, &mut s_stop, &prompt));
+    let mut out_mid = Vec::new();
+    let om = s_stop.run_greedy_batch(s_stop.pos, first_s, GREEDY_BATCH, &[want_plain[stop_idx]], &mut out_mid).unwrap();
+    assert_eq!(om, GreedyBatchOutcome { ran: stop_idx + 1, stopped: true });
+    assert_eq!(out_mid, want_plain[..stop_idx]);
+
+    let mut s_stop0 = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+    let first_0 = argmax_id(m.prefill(&pool, &mut s_stop0, &prompt));
+    let mut out_0 = Vec::new();
+    let o0 = s_stop0.run_greedy_batch(s_stop0.pos, first_0, GREEDY_BATCH, &[want_plain[0]], &mut out_0).unwrap();
+    assert_eq!(o0, GreedyBatchOutcome { ran: 1, stopped: true });
+    assert!(out_0.is_empty());
+
+    // Max-steps cap (< GREEDY_BATCH) and ctx boundary (steps=0).
+    let mut s_cap = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+    let first_c = argmax_id(m.prefill(&pool, &mut s_cap, &prompt));
+    let mut out_c = Vec::new();
+    let oc = s_cap.run_greedy_batch(s_cap.pos, first_c, 7, &[], &mut out_c).unwrap();
+    assert_eq!(oc, GreedyBatchOutcome { ran: 7, stopped: false });
+    assert_eq!(out_c, want_plain[..7]);
+    let mut out_end = Vec::new();
+    let oe = s_cap.run_greedy_batch(ctx, first_c, GREEDY_BATCH, &[], &mut out_end).unwrap();
+    assert_eq!(oe, GreedyBatchOutcome { ran: 0, stopped: false });
+    assert!(out_end.is_empty());
+
+    // Untied model cleanly reports unsupported (0 / None).
+    let untied = SynthA4::new(256, 4, 2, 64, 512, 2, 256, false, 0x1234_5678_9abc_def0);
+    let mu = untied.model();
+    let gmu = MetalModel::new(&mu).unwrap();
+    let mut su = State::with_accel(&mu, ctx, Box::new(gmu.seq(ctx).unwrap()));
+    assert_eq!(su.greedy_batch(), 0);
+    let mut unused = Vec::new();
+    assert!(su.run_greedy_batch(0, 1, 4, &[], &mut unused).is_none());
+}
+
+#[test]
+#[ignore]
+fn bench_greedy_batch_metal() {
+    for (label, dim, heads, kv, hd, ff, layers, vocab, n_toks) in [
+        ("tiny-2L", 256, 4, 2, 64, 512, 2, 256, 256),
+        ("mid-8L-1024", 1024, 8, 4, 128, 2816, 8, 8192, 256),
+    ] {
+        let synth = SynthA4::new(dim, heads, kv, hd, ff, layers, vocab, true, 0xdead_beef_cafe_babe);
+        let m = synth.model();
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => v,
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let pool = zebra::host::Threads::new(1);
+        let ctx = 512;
+        let prompt = [1u32, 2, 3, 4, 5];
+
+        let bench_seq = |chained: bool| -> (f64, Vec<u32>) {
+            let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+            let mut tok = argmax_id(m.prefill(&pool, &mut s, &prompt));
+            s.chain_greedy(chained);
+            let t0 = std::time::Instant::now();
+            let mut out = Vec::with_capacity(n_toks);
+            for _ in 0..n_toks {
+                tok = argmax_id(m.forward(&pool, &mut s, tok));
+                out.push(tok);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            s.chain_greedy(false);
+            (dt, out)
+        };
+
+        // Warmup once
+        let _ = bench_seq(false);
+        let (dt_seq, out_seq) = bench_seq(false);
+        let (dt_chain, out_chain) = bench_seq(true);
+
+        let mut s = State::with_accel(&m, ctx, Box::new(gm.seq(ctx).unwrap()));
+        let mut cur = argmax_id(m.prefill(&pool, &mut s, &prompt));
+        s.set_timing(true);
+        let t0 = std::time::Instant::now();
+        let mut out_bat = Vec::with_capacity(n_toks);
+        let mut left = n_toks;
+        while left > 0 {
+            let step = left.min(GREEDY_BATCH);
+            let bp = s.pos;
+            let mut chunk = Vec::with_capacity(step);
+            let o = s.run_greedy_batch(bp, cur, step, &[], &mut chunk).unwrap();
+            s.pos = bp + o.ran;
+            cur = *chunk.last().unwrap();
+            out_bat.extend(chunk);
+            left -= o.ran;
+        }
+        let dt_bat = t0.elapsed().as_secs_f64();
+        let st = s.take_timing();
+        assert_eq!(out_bat, out_seq, "{label}: batch != seq");
+        assert_eq!(out_chain, out_seq, "{label}: chain != seq");
+        eprintln!(
+            "[{label}] seq={:.1} tok/s ({:.3} ms/tok) | chain={:.1} tok/s ({:.3} ms/tok) | batch16={:.1} tok/s ({:.3} ms/tok) | speedup vs seq={:.2}x vs chain={:.2}x | timing submit={:.2}ms gpu={:.2}ms wait={:.2}ms sample={:.2}ms",
+            n_toks as f64 / dt_seq, 1e3 * dt_seq / n_toks as f64,
+            n_toks as f64 / dt_chain, 1e3 * dt_chain / n_toks as f64,
+            n_toks as f64 / dt_bat, 1e3 * dt_bat / n_toks as f64,
+            dt_seq / dt_bat, dt_chain / dt_bat,
+            st.submit_ns as f64 / 1e6, st.kernel_ns as f64 / 1e6,
+            st.wait_ns as f64 / 1e6, st.sample_ns as f64 / 1e6,
+        );
     }
 }
