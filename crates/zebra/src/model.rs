@@ -444,6 +444,14 @@ pub trait Accel: Send {
     fn take_timing(&mut self) -> StepTiming {
         StepTiming::default()
     }
+    /// Verifies up to `nodes.len()` flat topological draft-tree nodes at `pos` in one
+    /// pass (ABI: `docs/SPECULATIVE_TREE_VERIFY.md`). Writes `nodes.len() * vocab`
+    /// logits to `all` and returns `true` when handled by the device.
+    fn verify_tree(&mut self, _pos: usize, _nodes: &[crate::tree::TreeNode], _all: &mut [f32]) -> bool {
+        false
+    }
+    /// Compacts accepted draft-tree KV scratch rows `pos + path[t] -> pos + t`.
+    fn kv_compact_tree(&mut self, _pos: usize, _path: &[usize]) {}
     /// Runs the passes that follow with `set` of adapters (empty: the bare model):
     /// after every corrected matrix's product the device adds
     /// `adapter.scale * mount.scale * B (A x)`, as the CPU passes do. The keys and
@@ -540,6 +548,19 @@ impl State {
     /// Returns and clears accumulated per-step device timings.
     pub fn take_timing(&mut self) -> StepTiming {
         self.accel.as_mut().map_or_else(StepTiming::default, |a| a.take_timing())
+    }
+
+    /// Compacts accepted draft-tree KV scratch slots `base_pos + path[t] -> base_pos + t`
+    /// and sets `self.pos = base_pos + path.len()`.
+    pub fn compact_tree(&mut self, base_pos: usize, path: &[usize]) {
+        assert!(base_pos + path.len() <= self.ctx, "compact_tree out of bounds");
+        if let Some(a) = self.accel.as_mut() {
+            a.kv_compact_tree(base_pos, path);
+        } else {
+            let (layers, kvd) = self.kv_shape();
+            crate::tree::compact_kv_rows(&mut self.kc, &mut self.vc, layers, self.ctx, kvd, base_pos, path);
+        }
+        self.pos = base_pos + path.len();
     }
 
     /// Prompt tokens read per pass.
@@ -929,6 +950,28 @@ impl Model<'_> {
         all
     }
 
+    /// Verifies a flat topological draft tree (`docs/SPECULATIVE_TREE_VERIFY.md`) in
+    /// one batched weight pass, returning `nodes.len() * vocab` logits (row `i`
+    /// predicts the token following `nodes[i]`). Caller commits the accepted path via
+    /// [`State::compact_tree`].
+    pub fn verify_tree(&self, pool: &dyn Pool, s: &mut State, nodes: &[crate::tree::TreeNode]) -> Vec<f32> {
+        crate::tree::validate_tree(nodes).expect("invalid draft tree");
+        let n = nodes.len();
+        assert!(s.pos + n <= s.ctx, "context full");
+        let mut all = vec![0f32; n * self.cfg.vocab];
+        if let Some(a) = s.accel.as_mut() {
+            if a.verify_tree(s.pos, nodes, &mut all) {
+                s.logits.copy_from_slice(&all[(n - 1) * self.cfg.vocab..]);
+                s.pos += n;
+                return all;
+            }
+            panic!("verify_tree is not implemented on this accelerator backend yet");
+        }
+        let tokens: Vec<u32> = nodes.iter().map(|node| node.token).collect();
+        self.chunk_inner(pool, s, &tokens, Some(nodes), Some(&mut all), true, None);
+        all
+    }
+
     /// Runs `tokens` like `prefill` and returns what the last layer leaves for every
     /// one of them, after the output norm (`tokens.len() * dim`): the vectors text
     /// embeddings are pooled from. The output layer is not run, so `s.logits` keeps
@@ -953,6 +996,10 @@ impl Model<'_> {
     /// One pass over `tokens`. `all`: every token's logits; `logits`: the last
     /// token's, in `s.logits`; `hidden`: every token's normed last-layer vector (CPU).
     fn chunk(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], all: Option<&mut [f32]>, logits: bool, hidden: Option<&mut [f32]>) {
+        self.chunk_inner(pool, s, tokens, None, all, logits, hidden);
+    }
+
+    fn chunk_inner(&self, pool: &dyn Pool, s: &mut State, tokens: &[u32], tree: Option<&[crate::tree::TreeNode]>, all: Option<&mut [f32]>, logits: bool, hidden: Option<&mut [f32]>) {
         let c = &self.cfg;
         let n = tokens.len();
         if let Some(a) = s.accel.as_mut() {
@@ -972,7 +1019,7 @@ impl Model<'_> {
             s.pos += n;
             return;
         }
-        if n == 1 && hidden.is_none() {
+        if n == 1 && tree.is_none() && hidden.is_none() {
             self.forward(pool, s, tokens[0]);
             if let Some(all) = all {
                 all.copy_from_slice(&s.logits);
@@ -1039,8 +1086,9 @@ impl Model<'_> {
                     if let Some(w) = &l.k_norm {
                         kt.chunks_exact_mut(hd).for_each(|h| ops::rmsnorm_in_place(h, w, c.eps));
                     }
-                    ops::rope(qt, c.heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
-                    ops::rope(kt, c.kv_heads, hd, c.rope_dim, p0 + t, &self.freqs, c.rope);
+                    let rope_pos = tree.map_or(p0 + t, |nodes| p0 + nodes[t].depth as usize);
+                    ops::rope(qt, c.heads, hd, c.rope_dim, rope_pos, &self.freqs, c.rope);
+                    ops::rope(kt, c.kv_heads, hd, c.rope_dim, rope_pos, &self.freqs, c.rope);
                     let at = base + (p0 + t) * kvd;
                     unsafe {
                         ops::to_f16(core::slice::from_raw_parts_mut(kcp.0.add(at), kvd), kt);
@@ -1062,7 +1110,12 @@ impl Model<'_> {
                     let ko = (h / group) * hd;
                     // SAFETY: head `h` alone writes att[t*qd + h*hd .. +hd] for every t,
                     // all inside att (n*qd floats).
-                    unsafe { ops::attend_many_raw(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, n, p0, hd, scale, sc, op.0.add(h * hd), qd) };
+                    unsafe {
+                        match tree {
+                            Some(nodes) => crate::tree::attend_tree_raw(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, nodes, p0, hd, scale, sc, op.0.add(h * hd), qd),
+                            None => ops::attend_many_raw(&q[h * hd..], qd, &kc[ko..], &vc[ko..], kvd, n, p0, hd, scale, sc, op.0.add(h * hd), qd),
+                        }
+                    };
                 };
                 if pool.threads() > 1 { pool.for_each(c.heads, &head) } else { (0..c.heads).for_each(head) }
             }
