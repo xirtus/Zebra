@@ -196,6 +196,14 @@ fn fixed_size(ty: u32) -> Option<usize> {
 
 impl<'a> Gguf<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Gguf<'a>> {
+        Self::parse_head(bytes, bytes.len())
+    }
+
+    /// The tables of a file of `len` bytes from its first bytes alone, to see where the
+    /// tensors lie before reading them (`data` works only for what `head` holds).
+    /// `Format("truncated")`: the tables go on past `head`.
+    pub fn parse_head(head: &'a [u8], len: usize) -> Result<Gguf<'a>> {
+        let bytes = head;
         let mut c = Cursor { b: bytes, at: 0 };
         if c.take(4)? != MAGIC {
             return Err(Error::Format("bad magic"));
@@ -206,16 +214,17 @@ impl<'a> Gguf<'a> {
         }
         let n_tensors = c.u64()? as usize;
         let n_kv = c.u64()? as usize;
-        if n_tensors > bytes.len() || n_kv > bytes.len() {
+        if n_tensors > len || n_kv > len {
             return Err(Error::Format("counts larger than the file"));
         }
-        let mut kv = Vec::with_capacity(n_kv);
+        // The counts are the file's word: room for them only as entries really come.
+        let mut kv = Vec::with_capacity(n_kv.min(1 << 12));
         for _ in 0..n_kv {
             let k = c.str()?;
             let ty = c.u32()?;
             kv.push((k, c.value(ty)?));
         }
-        let mut raw = Vec::with_capacity(n_tensors);
+        let mut raw = Vec::with_capacity(n_tensors.min(1 << 12));
         for _ in 0..n_tensors {
             let name = c.str()?;
             let n_dims = c.u32()? as usize;
@@ -244,13 +253,13 @@ impl<'a> Gguf<'a> {
             if dims[0] % ty.block_elems() as u64 != 0 {
                 return Err(Error::Format("row length not a whole number of blocks"));
             }
-            let len = elems / ty.block_elems() as u64 * ty.block_bytes() as u64;
+            let size = elems / ty.block_elems() as u64 * ty.block_bytes() as u64;
             let start = data_start + off;
-            let end = start.checked_add(len).ok_or(Error::Format("tensor overflow"))?;
-            if end > bytes.len() as u64 {
+            let end = start.checked_add(size).ok_or(Error::Format("tensor overflow"))?;
+            if end > len as u64 {
                 return Err(Error::Format("tensor data past the end of the file"));
             }
-            tensors.push(TensorInfo { name, dims, n_dims, ty, start: start as usize, len: len as usize });
+            tensors.push(TensorInfo { name, dims, n_dims, ty, start: start as usize, len: size as usize });
         }
         Ok(Gguf { bytes, version, kv, tensors, data_start: data_start as usize })
     }

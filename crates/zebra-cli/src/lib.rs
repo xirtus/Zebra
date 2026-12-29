@@ -13,7 +13,7 @@
 
 pub mod import;
 mod pull;
-mod blob;
+pub mod blob;
 mod cache;
 mod serve;
 pub mod organs;
@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf] | zebra organ ORGAN.gguf [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--f32-acts] [--timing] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -69,10 +69,14 @@ struct Opts {
     /// LoRA adapters to load, as (id, folder): `--craft ID=DIR`, and every folder
     /// in a `--crafts DIR` under its own name.
     crafts: Vec<(String, std::path::PathBuf)>,
+    /// zebra serve: every `--crafts DIR`. A running server loads more crafts only from inside these.
+    craft_roots: Vec<std::path::PathBuf>,
     /// zebra serve: EGM organs to load (`--organ ID=FILE`).
     organs: Vec<(String, String)>,
     /// zebra run --schema FILE: the reply must be JSON of this JSON Schema.
     schema: Option<String>,
+    /// zebra run --timing: print per-step decode timing breakdown.
+    timing: bool,
 }
 
 /// Worker threads when `-t` is not given. Every matrix product waits for its slowest
@@ -94,7 +98,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None, timing: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -121,7 +125,10 @@ fn opts(args: &[String]) -> Opts {
                 None if !v.is_empty() => (v.clone(), 1.0),
                 None => usage(),
             }),
-            "--crafts" => o.crafts.extend(craft_dirs(std::path::Path::new(&v))),
+            "--crafts" => {
+                o.crafts.extend(craft_dirs(std::path::Path::new(&v)));
+                o.craft_roots.push(std::path::PathBuf::from(&v));
+            }
             "--cache" => o.cache = Some(v),
             "--organ" => match v.split_once('=') {
                 Some((id, file)) if !id.is_empty() => o.organs.push((id.into(), file.into())),
@@ -158,6 +165,18 @@ fn opts(args: &[String]) -> Opts {
                 i += 1;
                 continue;
             }
+            // The CPU's float reference: every dot product against the f32 activation
+            // (no Q8 rounding), what a GPU back end computes; for checking one.
+            "--f32-acts" => {
+                zebra::cpu::set_exact(true);
+                i += 1;
+                continue;
+            }
+            "--timing" => {
+                o.timing = true;
+                i += 1;
+                continue;
+            }
             _ => usage(),
         }
         i += 2;
@@ -165,8 +184,22 @@ fn opts(args: &[String]) -> Opts {
     o
 }
 
-fn load(path: &str) -> blob::Blob {
+/// The model file. `gpu`: a GPU may take the weights, so where the host lets it read them
+/// from the file itself they stay there.
+fn load(path: &str, gpu: bool) -> blob::Blob {
     let t = Instant::now();
+    if let (true, Some(reserve)) = (gpu && GPU_FACTORY.get().is_some(), RESERVE.get()) {
+        match blob::Blob::open_sparse(path, *reserve) {
+            Ok(Some(b)) => {
+                let left = b.absent();
+                eprintln!("[zebra] read {path}: {} MiB in {:.2} s, {} MiB left on the drive for the GPU", (b.len() - left) >> 20, t.elapsed().as_secs_f64(), left >> 20);
+                return b;
+            }
+            Ok(None) => {}
+            // `open` meets the same trouble if it lasts, and says so.
+            Err(e) => eprintln!("[zebra] {path}: {e}; reading all of it"),
+        }
+    }
     let bytes = blob::Blob::open(path).unwrap_or_else(|e| {
         eprintln!("zebra: {path}: {e}");
         std::process::exit(1)
@@ -177,7 +210,7 @@ fn load(path: &str) -> blob::Blob {
 }
 
 fn info(path: &str) {
-    let bytes = load(path);
+    let bytes = load(path, false);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     println!("GGUF v{} · {} tensors · {} metadata keys", g.version, g.tensors.len(), g.kv.len());
     for (k, v) in &g.kv {
@@ -198,7 +231,7 @@ fn info(path: &str) {
     match Model::load(&g) {
         Ok(m) => println!("model: {:?}\nweights viewed: {:.1} MiB", m.cfg, m.weight_bytes() as f64 / 1048576.0),
         Err(e) => println!("model: cannot run yet: {e}"),
-    }
+    };
 }
 
 /// Packs the weights for fast prompt reading unless `--no-pack`.
@@ -214,16 +247,83 @@ fn pack(m: &mut Model<'_>, pool: &Threads, on: bool, file: &blob::Blob) {
     }
 }
 
+/// A GPU back end that a host program plugs in (Satin on SexOS): it copies the
+/// weights onto its device, then makes one device sequence per session.
+pub trait GpuBackend: Send + Sync {
+    /// What the logs call the device.
+    fn device(&self) -> String;
+    /// Bytes of weights it holds.
+    fn weight_bytes(&self) -> usize;
+    /// A sequence of up to `ctx` positions that runs the model's passes.
+    fn seq(&self, ctx: usize) -> Result<Box<dyn zebra::model::Accel>, String>;
+    /// The longest context its key/value cache holds; `run` and `serve` stay under it
+    /// so a session lands on the GPU instead of falling back to the CPU.
+    fn max_ctx(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// `ctx` cut to what the GPU's cache holds, saying so when it cuts.
+#[allow(unused_variables)]
+fn gpu_ctx(ctx: usize, gpu: &Gpu) -> usize {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        let max = g.max_ctx();
+        if ctx > max {
+            eprintln!("[zebra] context {ctx} cut to {max}, what the GPU's key/value cache holds (--cpu for more)");
+            return max;
+        }
+    }
+    ctx
+}
+
+/// Puts a model on a plugged-in GPU, or says why not.
+pub type GpuFactory = fn(&Model<'_>, &ModelFile<'_>) -> Result<std::sync::Arc<dyn GpuBackend>, String>;
+
+/// The file behind a model, for a back end that reads the weights from it: a matrix's
+/// place in the file is its place in `bytes`. With `set_reserve`, matrices that are not in
+/// memory read as zeroes until `Model::present`.
+#[derive(Clone, Copy)]
+pub struct ModelFile<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+}
+
+impl ModelFile<'_> {
+    /// Where `data`, a slice of the file, lies in it.
+    pub fn offset(&self, data: &[u8]) -> Option<usize> {
+        let at = (data.as_ptr() as usize).checked_sub(self.bytes.as_ptr() as usize)?;
+        (at.checked_add(data.len())? <= self.bytes.len()).then_some(at)
+    }
+}
+
+static GPU_FACTORY: std::sync::OnceLock<GpuFactory> = std::sync::OnceLock::new();
+
+/// Plugs in this host's GPU back end (call before [`main`]); `--cpu` and
+/// ZEBRA_GPU=0 still turn it off. Only the first call counts.
+pub fn set_gpu_factory(f: GpuFactory) {
+    let _ = GPU_FACTORY.set(f);
+}
+
+static RESERVE: std::sync::OnceLock<blob::Reserve> = std::sync::OnceLock::new();
+
+/// Says that the plugged-in GPU reads weights from the model file itself, so `run` and
+/// `serve` leave the big matrices there (see [`blob::Reserve`] for the memory it needs).
+/// Call before [`main`]. Anything that needs them on the CPU after all brings them in.
+pub fn set_reserve(f: blob::Reserve) {
+    let _ = RESERVE.set(f);
+}
+
 /// The model on this machine's GPU, when there is one that can run it.
 #[cfg(target_os = "macos")]
 type Gpu = Option<std::sync::Arc<zebra_metal::MetalModel>>;
 #[cfg(not(target_os = "macos"))]
-type Gpu = Option<()>;
+type Gpu = Option<std::sync::Arc<dyn GpuBackend>>;
 
 /// Puts the weights on the GPU (Metal on a Mac) unless told not to; the file's copy
 /// of them is then handed back, so they are in memory once. `None`: stay on the CPU.
 #[allow(unused_variables)]
-fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
+fn gpu(m: &Model<'_>, on: bool, path: &str, file: &blob::Blob) -> Gpu {
     #[cfg(target_os = "macos")]
     if on {
         let t = Instant::now();
@@ -241,6 +341,18 @@ fn gpu(m: &Model<'_>, on: bool, file: &blob::Blob) -> Gpu {
             Err(e) => eprintln!("[zebra] GPU not used: {e}"),
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    if let (true, Some(f)) = (on, GPU_FACTORY.get()) {
+        let t = Instant::now();
+        match f(m, &ModelFile { path, bytes: file }) {
+            Ok(g) => {
+                let freed = file.release(&m.file_views(true));
+                eprintln!("[zebra] GPU: {} · {} MiB of weights uploaded in {:.2}s; {} MiB of the file handed back", g.device(), g.weight_bytes() >> 20, t.elapsed().as_secs_f32(), freed >> 20);
+                return Some(g);
+            }
+            Err(e) => eprintln!("[zebra] GPU not used: {e}"),
+        }
+    }
     None
 }
 
@@ -251,6 +363,13 @@ fn session<'m, 'a>(m: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize, gpu: &G
     if let Some(g) = gpu {
         match g.seq(ctx) {
             Ok(seq) => return Session::with_state(m, tok, zebra::model::State::with_accel(m, ctx, Box::new(seq))),
+            Err(e) => eprintln!("[zebra] GPU not used for this session: {e}"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        match g.seq(ctx) {
+            Ok(seq) => return Session::with_state(m, tok, zebra::model::State::with_accel(m, ctx, seq)),
             Err(e) => eprintln!("[zebra] GPU not used for this session: {e}"),
         }
     }
@@ -289,12 +408,14 @@ fn fail(e: zebra::Error) -> ! {
 fn run(path: &str, o: Opts) {
     zebra::cpu::force_scalar(o.scalar);
     let t0 = Instant::now();
-    let bytes = load(path);
+    let on = o.gpu && !o.scalar;
+    let bytes = load(path, on);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
+    m.absent = Some(Box::new(|| bytes.fill()));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| fail(e));
     let pool = Threads::new(o.threads);
-    let gpu = gpu(&m, o.gpu && !o.scalar, &bytes);
+    let gpu = gpu(&m, on, path, &bytes);
     #[cfg(target_os = "macos")]
     if let (Some(g), true) = (&gpu, o.draft_exact) {
         g.set_exact_drafting(true);
@@ -302,10 +423,11 @@ fn run(path: &str, o: Opts) {
     if gpu.is_none() {
         pack(&mut m, &pool, o.pack, &bytes);
     }
-    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    let ctx = gpu_ctx(o.ctx.min(m.cfg.ctx_train.max(16)), &gpu);
     eprintln!("[zebra] {} · {} layers · dim {} · {} threads · cpu {:?} · loaded in {:.2}s", m.cfg.arch, m.cfg.layers, m.cfg.dim, pool.threads(), zebra::cpu::features(), t0.elapsed().as_secs_f32());
     let ids = tok.encode(&o.prompt, true);
     let mut session = session(&m, &tok, ctx, &gpu);
+    session.set_timing(o.timing);
     let mounts = load_crafts(&m, &o.crafts).into_iter().map(|adapter| zebra::lora::Mount { adapter, scale: 1.0 }).collect();
     if let Err(e) = session.mount(mounts) {
         eprintln!("zebra: {e}");
@@ -369,6 +491,40 @@ fn run(path: &str, o: Opts) {
     if o2.cached_tokens > 0 {
         eprintln!("[zebra] {} of the prompt's {} tokens came from the prompt cache", o2.cached_tokens, o2.prompt_tokens);
     }
+    if o.timing {
+        let bt = session.step_timing();
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let gen_ms = gen_s as f64 * 1e3;
+        let per_tok = if made > 0 { gen_ms / made as f64 } else { 0.0 };
+        eprintln!(
+            "[zebra] timing: prompt {:.2} ms ({} tok) · decode {:.2} ms ({} tok, {:.2} ms/tok)",
+            prompt_s as f64 * 1e3,
+            ids.len(),
+            gen_ms,
+            made,
+            per_tok
+        );
+        if bt.tokens > 0 {
+            let denom = bt.tokens as f64;
+            eprintln!(
+                "[zebra] timing device ({} tokens in {} batches): submit {:.2} ms ({:.3} ms/tok) · kernel {:.2} ms ({:.3} ms/tok) · wait {:.2} ms ({:.3} ms/tok) · sample {:.2} ms ({:.3} ms/tok) · total {:.2} ms ({:.3} ms/tok)",
+                bt.tokens,
+                bt.batches,
+                ms(bt.submit_ns),
+                ms(bt.submit_ns) / denom,
+                ms(bt.kernel_ns),
+                ms(bt.kernel_ns) / denom,
+                ms(bt.wait_ns),
+                ms(bt.wait_ns) / denom,
+                ms(bt.sample_ns),
+                ms(bt.sample_ns) / denom,
+                ms(bt.total_ns()),
+                ms(bt.total_ns()) / denom
+            );
+        } else {
+            eprintln!("[zebra] timing device: backend reported no per-step breakdown");
+        }
+    }
 }
 
 /// Prompt speed of a mixture-of-experts model with its routed experts grouped by
@@ -390,7 +546,7 @@ fn moe_bench(path: &str, args: &[String]) {
             _ => usage(),
         }
     }
-    let bytes = load(path);
+    let bytes = load(path, false);
     let g = Gguf::parse(&bytes).unwrap_or_else(|e| fail(e));
     let mut m = Model::load(&g).unwrap_or_else(|e| fail(e));
     if m.cfg.experts == 0 {
@@ -398,7 +554,7 @@ fn moe_bench(path: &str, args: &[String]) {
         std::process::exit(1)
     }
     let pool = Threads::new(threads);
-    let gpu = gpu(&m, use_gpu && std::env::var("ZEBRA_GPU").as_deref() != Ok("0"), &bytes);
+    let gpu = gpu(&m, use_gpu && std::env::var("ZEBRA_GPU").as_deref() != Ok("0"), path, &bytes);
     if gpu.is_none() {
         pack(&mut m, &pool, true, &bytes);
     }
@@ -455,6 +611,13 @@ fn moe_bench_state(m: &Model<'_>, ctx: usize, gpu: &Gpu) -> zebra::model::State 
             eprintln!("zebra: GPU sequence: {e}");
             std::process::exit(1)
         })));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(g) = gpu {
+        return zebra::model::State::with_accel(m, ctx, g.seq(ctx).unwrap_or_else(|e| {
+            eprintln!("zebra: GPU sequence: {e}");
+            std::process::exit(1)
+        }));
     }
     zebra::model::State::new(m, ctx)
 }
@@ -585,6 +748,16 @@ fn craft_dirs(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
     out
 }
 
+/// Reads one craft folder's adapter for `m`.
+pub(crate) fn read_craft(m: &Model<'_>, id: &str, dir: &std::path::Path) -> Result<zebra::lora::Adapter, String> {
+    let file = adapter_file(dir).ok_or("no adapters.safetensors")?;
+    let weights = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let config = std::fs::read_to_string(file.with_file_name("adapter_config.json")).ok();
+    let a = zebra::lora::Adapter::from_mlx(id, &weights, config.as_deref(), m)?;
+    eprintln!("[zebra] craft {id}: {} matrices, scale {}, {} KiB", a.deltas(), a.scale, a.bytes() >> 10);
+    Ok(a)
+}
+
 /// Reads the adapters for `m`; any that does not fit the model stops the program.
 fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<std::sync::Arc<zebra::lora::Adapter>> {
     let mut out: Vec<std::sync::Arc<zebra::lora::Adapter>> = Vec::new();
@@ -596,24 +769,20 @@ fn load_crafts(m: &Model<'_>, crafts: &[(String, std::path::PathBuf)]) -> Vec<st
         if out.iter().any(|a| &a.id == id) {
             die("the id is given twice".into());
         }
-        let Some(file) = adapter_file(dir) else { die("no adapters.safetensors".into()) };
-        let weights = std::fs::read(&file).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
-        let config = std::fs::read_to_string(file.with_file_name("adapter_config.json")).ok();
-        let a = zebra::lora::Adapter::from_mlx(id, &weights, config.as_deref(), m).unwrap_or_else(|e| die(e));
-        eprintln!("[zebra] craft {id}: {} matrices, scale {}, {} KiB", a.deltas(), a.scale, a.bytes() >> 10);
-        out.push(std::sync::Arc::new(a));
+        out.push(std::sync::Arc::new(read_craft(m, id, dir).unwrap_or_else(|e| die(e))));
     }
     out
 }
 
 fn serve_cmd(path: &str, o: Opts) {
     // The server lives for the whole process, so the model is leaked to 'static.
-    let file: &'static blob::Blob = Box::leak(Box::new(load(path)));
+    let file: &'static blob::Blob = Box::leak(Box::new(load(path, o.gpu)));
     let bytes: &'static [u8] = file;
     let g: &'static Gguf<'static> = Box::leak(Box::new(Gguf::parse(bytes).unwrap_or_else(|e| fail(e))));
     let mut model = Model::load(g).unwrap_or_else(|e| fail(e));
+    model.absent = Some(Box::new(|| file.fill()));
     let pool = Threads::new(o.threads);
-    let gpu = gpu(&model, o.gpu, file);
+    let gpu = gpu(&model, o.gpu, path, file);
     #[cfg(target_os = "macos")]
     if let (Some(g), true) = (&gpu, o.draft_exact) {
         g.set_exact_drafting(true);
@@ -626,7 +795,7 @@ fn serve_cmd(path: &str, o: Opts) {
     let template = g.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let family = zebra::chat::Family::detect(template, &m.cfg.arch);
     let model_id = model_id(path, g.get("general.name").and_then(|v| v.as_str()));
-    let ctx = o.ctx.min(m.cfg.ctx_train.max(16));
+    let ctx = gpu_ctx(o.ctx.min(m.cfg.ctx_train.max(16)), &gpu);
     // Several requests at once share each token's pass over the weights on the GPU;
     // on the CPU they would only take turns, so there it stays one.
     let parallel = if gpu.is_some() { o.parallel } else { 1 };
@@ -688,7 +857,8 @@ fn serve_cmd(path: &str, o: Opts) {
         tok,
         embed: std::sync::Mutex::new(None),
         vocab: std::sync::OnceLock::new(),
-        crafts,
+        crafts: std::sync::RwLock::new(crafts),
+        craft_roots: o.craft_roots.iter().filter_map(|d| d.canonicalize().ok()).collect(),
         mount_default,
         organs,
     }));

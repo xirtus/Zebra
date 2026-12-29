@@ -29,8 +29,8 @@ pub struct Organ {
 
 pub fn load(id: &str, path: &str) -> Result<Organ, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let g = zebra::gguf::Gguf::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    let organ = StructOrgan::from_gguf(&g).map_err(|e| format!("{path}: {e}"))?;
+    // GGUF or .egm.safetensors (the trainable master file), by the first bytes.
+    let organ = StructOrgan::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok(Organ { id: id.into(), path: path.into(), organ })
 }
 

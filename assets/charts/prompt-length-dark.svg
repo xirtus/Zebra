@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Prompt reading speed by prompt length, Zebra and MLX</title><desc>Zebra reads short prompts faster than MLX; MLX reads prompts longer than about 400 tokens faster.</desc>
+<text x="0.0" y="20.0" font-size="16" fill="#e6edf3" text-anchor="start" font-weight="600">Reading the prompt: Zebra leads on chat-sized prompts, MLX on long ones</text>
+<text x="0.0" y="40.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">Tokens per second by prompt length. Apple M5 GPU, Llama 3.2 3B, the same MLX 4-bit weights in both engines.</text>
+<rect x="0.0" y="54.0" width="12" height="12" rx="2" fill="#338ced"/>
+<text x="18.0" y="64.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">Zebra</text>
+<rect x="65.0" y="54.0" width="12" height="12" rx="2" fill="#e76624"/>
+<text x="83.0" y="64.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">MLX (mlx-lm 0.32.2)</text>
+<line x1="56.0" y1="336.0" x2="710.0" y2="336.0" stroke="#3d444d" stroke-width="1"/>
+<text x="48.0" y="340.0" font-size="11.5" fill="#9198a1" text-anchor="end" font-weight="400">0</text>
+<line x1="56.0" y1="273.0" x2="710.0" y2="273.0" stroke="#3d444d" stroke-width="1"/>
+<text x="48.0" y="277.0" font-size="11.5" fill="#9198a1" text-anchor="end" font-weight="400">500</text>
+<line x1="56.0" y1="210.0" x2="710.0" y2="210.0" stroke="#3d444d" stroke-width="1"/>
+<text x="48.0" y="214.0" font-size="11.5" fill="#9198a1" text-anchor="end" font-weight="400">1,000</text>
+<line x1="56.0" y1="147.0" x2="710.0" y2="147.0" stroke="#3d444d" stroke-width="1"/>
+<text x="48.0" y="151.0" font-size="11.5" fill="#9198a1" text-anchor="end" font-weight="400">1,500</text>
+<line x1="56.0" y1="84.0" x2="710.0" y2="84.0" stroke="#3d444d" stroke-width="1"/>
+<text x="48.0" y="88.0" font-size="11.5" fill="#9198a1" text-anchor="end" font-weight="400">2,000</text>
+<text x="90.8" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">55</text>
+<text x="195.1" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">143</text>
+<text x="270.7" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">286</text>
+<text x="351.6" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">600</text>
+<text x="542.2" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">3,438</text>
+<text x="678.4" y="354.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">11,979</text>
+<text x="383.0" y="374.0" font-size="11.5" fill="#9198a1" text-anchor="middle" font-weight="400">prompt length in tokens (log scale)</text>
+<polyline points="90.8,291.2 195.1,240.1 270.7,204.5 351.6,133.9 542.2,88.5 678.4,140.4" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="90.8" y1="298.3" x2="90.8" y2="284.1" stroke="#e76624" stroke-width="2"/>
+<circle cx="90.8" cy="291.2" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="195.1" y1="244.1" x2="195.1" y2="236.0" stroke="#e76624" stroke-width="2"/>
+<circle cx="195.1" cy="240.1" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="270.7" y1="206.5" x2="270.7" y2="202.6" stroke="#e76624" stroke-width="2"/>
+<circle cx="270.7" cy="204.5" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<line x1="351.6" y1="157.0" x2="351.6" y2="110.8" stroke="#e76624" stroke-width="2"/>
+<circle cx="351.6" cy="133.9" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<circle cx="542.2" cy="88.5" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<circle cx="678.4" cy="140.4" r="4.5" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="690.4" y="144.4" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">MLX  1,552</text>
+<polyline points="90.8,213.2 195.1,189.5 270.7,180.9 351.6,156.0 542.2,116.8 678.4,171.6" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="90.8" y1="218.2" x2="90.8" y2="208.2" stroke="#338ced" stroke-width="2"/>
+<circle cx="90.8" cy="213.2" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<line x1="195.1" y1="191.6" x2="195.1" y2="187.4" stroke="#338ced" stroke-width="2"/>
+<circle cx="195.1" cy="189.5" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<line x1="270.7" y1="183.4" x2="270.7" y2="178.4" stroke="#338ced" stroke-width="2"/>
+<circle cx="270.7" cy="180.9" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<line x1="351.6" y1="166.5" x2="351.6" y2="145.5" stroke="#338ced" stroke-width="2"/>
+<circle cx="351.6" cy="156.0" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="542.2" cy="116.8" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="678.4" cy="171.6" r="4.5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="690.4" y="175.6" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">Zebra  1,305</text>
+<text x="100.8" y="229.2" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">975</text>
+<text x="100.8" y="295.2" font-size="12.5" fill="#e6edf3" text-anchor="start" font-weight="600">356</text>
+<text x="0.0" y="396.0" font-size="11.5" fill="#9198a1" text-anchor="start" font-weight="400">Vertical strokes are the measured range over three rounds. The two longest prompts are from pull request 38's work branch (not yet merged).</text>
+</svg>

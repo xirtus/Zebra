@@ -78,6 +78,11 @@ pub struct Model<'a> {
     pub output: Mat<'a>,
     pub layers: Vec<Layer<'a>>,
     pub freqs: Vec<f32>,
+    /// A host that left the big matrices in the file (a GPU reads them there) says here
+    /// how to bring them into memory. Called before anything on the CPU reads them, any
+    /// number of times and from any thread; returns once they are all there. The token
+    /// embedding is always in memory.
+    pub absent: Option<alloc::boxed::Box<dyn Fn() + Send + Sync + 'a>>,
 }
 
 fn key_u(g: &Gguf<'_>, k: &str) -> Result<usize> {
@@ -231,7 +236,14 @@ impl<'a> Model<'a> {
             // q/k norms are not on the residual stream: they would need the plain eps.
             return Err(Error::Key("residual_scale with q/k norms (not supported yet)".into()));
         }
-        Ok(Model { embed, out_norm, output, layers, freqs, cfg })
+        Ok(Model { embed, out_norm, output, layers, freqs, cfg, absent: None })
+    }
+
+    /// Every matrix is in memory from here on (see [`Model::absent`]).
+    pub fn present(&self) {
+        if let Some(bring) = &self.absent {
+            bring();
+        }
     }
 
     /// Rearranges the dense matrices for batched reading (prompts, speculative
@@ -239,6 +251,7 @@ impl<'a> Model<'a> {
     /// copy is then unused (see [`Model::packed_file_views`]); returns the packed size
     /// in bytes.
     pub fn pack(&mut self, pool: &dyn Pool) -> usize {
+        self.present();
         let mut mats: Vec<&mut Mat<'a>> = Vec::new();
         for l in self.layers.iter_mut() {
             mats.extend([&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo]);
@@ -320,6 +333,56 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Default number of greedy decode steps handed to [`Accel::run_greedy_batch`] at once.
+pub const GREEDY_BATCH: usize = 16;
+
+/// Outcome of [`Accel::run_greedy_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GreedyBatchOutcome {
+    /// Forward steps executed (`first` plus the generated tokens that were fed back).
+    /// Equals `out.len()` when `!stopped`, and `out.len() + 1` when `stopped`.
+    pub ran: usize,
+    /// `true` when a token in `stop_ids` ended the batch early (that stop token is
+    /// not pushed into `out`).
+    pub stopped: bool,
+}
+
+/// Nanosecond breakdown of device decode steps (all zero when timing is off or a
+/// backend does not report timings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepTiming {
+    /// Host-side command encoding and submission time (ns).
+    pub submit_ns: u64,
+    /// Device kernel dispatch / execution time (ns).
+    pub kernel_ns: u64,
+    /// Time waiting for device completion / fence (ns).
+    pub wait_ns: u64,
+    /// Logit readback and token selection time (ns).
+    pub sample_ns: u64,
+    /// Decode steps / tokens accounted for.
+    pub tokens: usize,
+    /// Device submissions / batches accounted for.
+    pub batches: usize,
+}
+
+impl StepTiming {
+    pub fn total_ns(&self) -> u64 {
+        self.submit_ns
+            .saturating_add(self.kernel_ns)
+            .saturating_add(self.wait_ns)
+            .saturating_add(self.sample_ns)
+    }
+
+    pub fn add(&mut self, other: StepTiming) {
+        self.submit_ns = self.submit_ns.saturating_add(other.submit_ns);
+        self.kernel_ns = self.kernel_ns.saturating_add(other.kernel_ns);
+        self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
+        self.sample_ns = self.sample_ns.saturating_add(other.sample_ns);
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.batches = self.batches.saturating_add(other.batches);
+    }
+}
+
 /// A device that runs the model's passes in place of the CPU code: a GPU back end
 /// (Metal on a Mac, Satin on SexOS). It owns the keys and values of its sequence
 /// and hands out and takes back a prompt's start in the form [`Saved`] keeps.
@@ -353,6 +416,38 @@ pub trait Accel: Send {
     /// that grows its cache as the text gets longer may make room for them at once,
     /// keeping positions `0..keep`.
     fn reserve(&mut self, _need: usize, _keep: usize) {}
+    /// Most greedy decode steps one [`Accel::run_greedy_batch`] call accepts (`0`
+    /// when this device does not support batched greedy decode).
+    fn greedy_batch(&self) -> usize {
+        0
+    }
+    /// Runs up to `steps` plain greedy decode steps starting at `pos` with token
+    /// `first`, choosing each next token by argmax (lowest id on ties, matching
+    /// [`crate::sampler::Sampler`]) on the device without returning logits between
+    /// steps.
+    ///
+    /// For step `k` in `0..steps`:
+    /// - Runs `first` (for `k == 0`) or `out[k - 1]` (for `k > 0`) at position `pos + k`.
+    /// - Picks `tok = argmax(logits)` (lowest id on ties).
+    /// - If `stop_ids.contains(&tok)`, returns `Some(GreedyBatchOutcome { ran: k + 1, stopped: true })`
+    ///   without pushing `tok` to `out`.
+    /// - Otherwise pushes `tok` to `out`.
+    ///
+    /// When all `steps` finish without hitting a stop token, returns
+    /// `Some(GreedyBatchOutcome { ran: steps, stopped: false })` with `out.len() == steps`
+    /// (`first` and `out[..steps - 1]` executed at `pos..pos + steps`; `out[steps - 1]`
+    /// is ready to be passed as `first` to the next batch).
+    ///
+    /// Returns `None` when unsupported; the caller falls back to single-token `run`.
+    fn run_greedy_batch(&mut self, _pos: usize, _first: u32, _steps: usize, _stop_ids: &[u32], _out: &mut Vec<u32>) -> Option<GreedyBatchOutcome> {
+        None
+    }
+    /// Enables or disables per-step timing collection on this device.
+    fn set_timing(&mut self, _on: bool) {}
+    /// Returns and clears accumulated per-step device timings.
+    fn take_timing(&mut self) -> StepTiming {
+        StepTiming::default()
+    }
     /// Runs the passes that follow with `set` of adapters (empty: the bare model):
     /// after every corrected matrix's product the device adds
     /// `adapter.scale * mount.scale * B (A x)`, as the CPU passes do. The keys and
@@ -435,6 +530,29 @@ impl State {
         }
     }
 
+    /// Most greedy decode steps the device runs in one [`State::run_greedy_batch`] submit
+    /// (`0` on CPU or when the device does not support it).
+    pub fn greedy_batch(&self) -> usize {
+        self.accel.as_ref().map_or(0, |a| a.greedy_batch())
+    }
+
+    /// Runs up to `steps` plain greedy decode steps on the device without CPU round-trips
+    /// between tokens (see [`Accel::run_greedy_batch`]).
+    pub fn run_greedy_batch(&mut self, pos: usize, first: u32, steps: usize, stop_ids: &[u32], out: &mut Vec<u32>) -> Option<GreedyBatchOutcome> {
+        self.accel.as_mut()?.run_greedy_batch(pos, first, steps, stop_ids, out)
+    }
+
+    /// Enables or disables per-step device timing collection.
+    pub fn set_timing(&mut self, on: bool) {
+        if let Some(a) = self.accel.as_mut() {
+            a.set_timing(on);
+        }
+    }
+
+    /// Returns and clears accumulated per-step device timings.
+    pub fn take_timing(&mut self) -> StepTiming {
+        self.accel.as_mut().map_or_else(StepTiming::default, |a| a.take_timing())
+    }
     /// Prompt tokens read per pass.
     pub fn batch(&self) -> usize {
         // Mixture of experts: longer chunks, so each expert's grouped product (see
@@ -691,6 +809,7 @@ impl Model<'_> {
             s.pos += 1;
             return &s.logits;
         }
+        self.present();
         let (hd, kvd) = (c.head_dim, c.kv_heads * c.head_dim);
         let group = c.heads / c.kv_heads;
         let pos = s.pos;
@@ -872,6 +991,7 @@ impl Model<'_> {
             return;
         }
         assert!(s.pos + n <= s.ctx, "context full");
+        self.present();
         let (d, hd) = (c.dim, c.head_dim);
         let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
         let group = c.heads / c.kv_heads;

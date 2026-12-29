@@ -20,8 +20,9 @@ use crate::json::Json;
 use crate::model::{Ffn, Model};
 use crate::ops::{self, Pool, RopeKind};
 use crate::quant::Act;
+use crate::safetensors::Tensor;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -149,7 +150,7 @@ impl Adapter {
                 scale = s as f32;
             }
         }
-        let tensors = safetensors(weights)?;
+        let tensors = crate::safetensors::parse(weights)?.tensors;
         let cfg = &model.cfg;
         let mut ad = Adapter::empty(id, scale, cfg.layers);
         // (layer, target) -> its two factors as they come.
@@ -283,52 +284,3 @@ fn place(module: &str) -> Option<(usize, Target)> {
     Some((n.parse().ok()?, target))
 }
 
-struct Tensor<'a> {
-    name: String,
-    dtype: String,
-    shape: Vec<usize>,
-    data: &'a [u8],
-}
-
-impl Tensor<'_> {
-    fn f32s(&self) -> Result<Vec<f32>, String> {
-        let n: usize = self.shape.iter().product();
-        let width = match self.dtype.as_str() {
-            "F32" => 4,
-            "F16" | "BF16" => 2,
-            other => return Err(format!("{}: dtype {other} is not supported (F32, F16, BF16)", self.name)),
-        };
-        if self.data.len() != n * width {
-            return Err(format!("{}: {} bytes for shape {:?}", self.name, self.data.len(), self.shape));
-        }
-        Ok(match self.dtype.as_str() {
-            "F32" => self.data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
-            "F16" => self.data.chunks_exact(2).map(|b| crate::f16::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
-            _ => self.data.chunks_exact(2).map(|b| crate::f16::bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
-        })
-    }
-}
-
-/// The tensors of a safetensors file: an 8-byte header length, a JSON header of
-/// `name: {dtype, shape, data_offsets}`, then the data.
-fn safetensors(bytes: &[u8]) -> Result<Vec<Tensor<'_>>, String> {
-    let bad = || String::from("not a safetensors file");
-    let len = u64::from_le_bytes(bytes.get(..8).ok_or_else(bad)?.try_into().unwrap()) as usize;
-    let head = bytes.get(8..8usize.checked_add(len).ok_or_else(bad)?).ok_or_else(bad)?;
-    let data = &bytes[8 + len..];
-    let head = Json::parse(core::str::from_utf8(head).map_err(|_| bad())?).map_err(|_| bad())?;
-    let Json::Obj(entries) = head else { return Err(bad()) };
-    let mut out = Vec::new();
-    for (name, t) in &entries {
-        if name == "__metadata__" {
-            continue;
-        }
-        let dtype = t.get("dtype").and_then(|v| v.str()).ok_or_else(bad)?;
-        let shape: Vec<usize> = t.get("shape").and_then(|v| v.arr()).ok_or_else(bad)?.iter().map(|v| v.num().unwrap_or(0.0) as usize).collect();
-        let off = t.get("data_offsets").and_then(|v| v.arr()).ok_or_else(bad)?;
-        let (s, e) = (off.first().and_then(|v| v.num()).ok_or_else(bad)? as usize, off.get(1).and_then(|v| v.num()).ok_or_else(bad)? as usize);
-        let d = data.get(s..e).ok_or_else(|| format!("{name}: data runs past the end of the file"))?;
-        out.push(Tensor { name: name.to_string(), dtype: dtype.into(), shape, data: d });
-    }
-    Ok(out)
-}

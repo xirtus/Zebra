@@ -8,7 +8,7 @@
 use crate::grammar::{Constraint, Live};
 use crate::logprob::{self, TokenLogprob};
 use crate::lora::{self, Mount};
-use crate::model::{Model, Saved, State};
+use crate::model::{Model, Saved, State, StepTiming};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -99,6 +99,9 @@ pub struct Session<'m, 'a> {
     /// The request's log-probabilities so far, and how many are the prompt's.
     lps: Vec<TokenLogprob>,
     echoed: usize,
+    /// Opt-in device timing breakdown for the last `complete` call.
+    timing: bool,
+    last_timing: StepTiming,
 }
 
 /// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
@@ -121,7 +124,18 @@ pub trait PrefixStore {
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0 }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0, timing: false, last_timing: StepTiming::default() }
+    }
+
+    /// Enables or disables opt-in per-step device timing collection for subsequent calls.
+    pub fn set_timing(&mut self, on: bool) {
+        self.timing = on;
+        self.state.set_timing(on);
+    }
+
+    /// Per-step device timing breakdown from the last `complete` call.
+    pub fn step_timing(&self) -> StepTiming {
+        self.last_timing
     }
 
     /// A session over a state made elsewhere (one that runs on a GPU, say).
@@ -211,6 +225,8 @@ impl<'m, 'a> Session<'m, 'a> {
         let prompt_tokens = ids.len();
         self.lps.clear();
         self.echoed = 0;
+        self.last_timing = StepTiming::default();
+        self.state.set_timing(self.timing);
         // Scoring the prompt needs the logits after every one of its tokens.
         let scoring = p.echo && p.logprobs.is_some();
         // Reuse the cached prefix; always recompute at least the last prompt token.
@@ -334,6 +350,19 @@ impl<'m, 'a> Session<'m, 'a> {
         // A constrained reply picks every token on the host, after the mask.
         self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && live.is_none());
         self.state.chain_next(p.draft == 0);
+        // When a device supports batched greedy decode, hand it up to `greedy_batch()`
+        // tokens per submit without CPU round-trips between steps.
+        let greedy_batch_cap = if p.draft == 0
+            && p.temperature <= 0.0
+            && p.repeat_penalty == 1.0
+            && live.is_none()
+            && want_lp.is_none()
+            && p.stop.is_empty()
+        {
+            self.state.greedy_batch()
+        } else {
+            0
+        };
         'gen: while made < p.max_tokens && self.state.pos < ctx {
             // Asked every step, so a cancel lands even while the emitter holds text back.
             if !alive() {
@@ -369,6 +398,70 @@ impl<'m, 'a> Session<'m, 'a> {
             if live.as_ref().is_some_and(|g| g.finished()) {
                 finish = Finish::Stop;
                 break;
+            }
+            if greedy_batch_cap > 0 {
+                if made >= p.max_tokens {
+                    break;
+                }
+                let steps = greedy_batch_cap.min(ctx - self.state.pos).min(p.max_tokens - made);
+                if steps > 0 {
+                    let base_pos = self.state.pos;
+                    let base_hist = self.history.len();
+                    let mut batch_out = Vec::with_capacity(steps);
+                    if let Some(res) = self.state.run_greedy_batch(base_pos, next, steps, self.tok.stop_ids(), &mut batch_out) {
+                        self.history.push(next);
+                        if res.stopped {
+                            debug_assert_eq!(res.ran, batch_out.len() + 1);
+                            self.history.extend_from_slice(&batch_out);
+                            self.state.pos = base_pos + res.ran;
+                            for (i, &t) in batch_out.iter().enumerate() {
+                                made += 1;
+                                match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
+                                    Emit::Go => {}
+                                    Emit::Stop(text) => {
+                                        self.history.truncate(base_hist + 1 + i);
+                                        self.state.pos = base_pos + 1 + i;
+                                        stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                                        return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                                    }
+                                    Emit::Cancel => {
+                                        self.history.truncate(base_hist + 1 + i);
+                                        self.state.pos = base_pos + 1 + i;
+                                        finish = Finish::Cancelled;
+                                        break 'gen;
+                                    }
+                                }
+                            }
+                            finish = Finish::Stop;
+                            break 'gen;
+                        }
+                        debug_assert_eq!(res.ran, steps);
+                        debug_assert_eq!(batch_out.len(), steps);
+                        let ran_tail = &batch_out[..res.ran - 1];
+                        self.history.extend_from_slice(ran_tail);
+                        self.state.pos = base_pos + res.ran;
+                        for (i, &t) in ran_tail.iter().enumerate() {
+                            made += 1;
+                            match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
+                                Emit::Go => {}
+                                Emit::Stop(text) => {
+                                    self.history.truncate(base_hist + 1 + i);
+                                    self.state.pos = base_pos + 1 + i;
+                                    stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                                    return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                                }
+                                Emit::Cancel => {
+                                    self.history.truncate(base_hist + 1 + i);
+                                    self.state.pos = base_pos + 1 + i;
+                                    finish = Finish::Cancelled;
+                                    break 'gen;
+                                }
+                            }
+                        }
+                        pending = Some((batch_out[res.ran - 1], None));
+                        continue 'gen;
+                    }
+                }
             }
             // Room left for guessed tokens: context, and the tokens still allowed.
             let room = (ctx - self.state.pos - 1).min(p.max_tokens - made).min(want);
@@ -477,6 +570,7 @@ impl<'m, 'a> Session<'m, 'a> {
 
     fn done(&mut self, text: String, finish: Finish, prompt_tokens: usize, cached: usize, made: usize, stats: SpecStats) -> Outcome {
         self.state.chain_greedy(false);
+        self.last_timing = if self.timing { self.state.take_timing() } else { StepTiming::default() };
         self.last_spec = stats;
         // The prompt's positions are as they were read; the reply only came after them.
         let toks = core::mem::take(&mut self.to_offer);

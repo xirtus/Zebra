@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// out = W x for A4_64 weights (MLX 4-bit, as `zebra import` writes them: per 64 weights
+// an f16 scale, an f16 bias, then 32 bytes of nibbles, low nibble first) and f32 x.
+// One 32-wide subgroup per output row; each lane takes one word (8 weights) of one of
+// four blocks at a time, then the subgroup sums.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 32, local_size_y = 4) in;                          // 4 rows per workgroup
+layout(set = 0, binding = 0, std430) readonly buffer Wt { uint w[]; };    // rows * cols/64 blocks of 9 words
+layout(set = 0, binding = 1, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint rows; } p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;           // 0..31
+    uint nb = p.cols >> 6;
+    uint sub = lane >> 3, k = lane & 7u;           // block within the four, word within the block
+    float acc = 0.0;
+    for (uint b = sub; b < nb; b += 4u) {
+        uint base = (row * nb + b) * 9u;
+        vec2 sb = unpackHalf2x16(w[base]);
+        uint q = w[base + 1u + k];
+        uint xb = b * 64u + k * 8u;
+        float s = 0.0, sx = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            float a = x[xb + i];
+            s += float((q >> (4u * i)) & 0xfu) * a;
+            sx += a;
+        }
+        acc += sb.x * s + sb.y * sx;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) o[row] = acc;
+}

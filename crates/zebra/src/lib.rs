@@ -39,9 +39,11 @@ pub mod organ;
 pub mod ops;
 pub mod pack;
 pub mod quant;
+pub mod safetensors;
 pub mod sampler;
 pub mod session;
 pub mod tokenizer;
+pub mod vulkan;
 
 #[cfg(feature = "std")]
 pub mod host;

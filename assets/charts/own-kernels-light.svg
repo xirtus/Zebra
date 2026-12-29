@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 250" width="860" height="250" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>What Zebra's own kernels changed</title><desc>Before and after for three Zebra techniques, in tokens per second.</desc>
+<text x="0.0" y="20.0" font-size="16" fill="#1f2328" text-anchor="start" font-weight="600">What Zebra's own kernels changed</text>
+<text x="0.0" y="40.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">Tokens per second before and after, same model and machine. Each panel has its own scale.</text>
+<rect x="0.0" y="54.0" width="12" height="12" rx="2" fill="#8c959f"/>
+<text x="18.0" y="64.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">Before</text>
+<rect x="72.0" y="54.0" width="12" height="12" rx="2" fill="#257de0"/>
+<text x="90.0" y="64.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">After</text>
+<text x="0.0" y="98.0" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600">Mixture-of-experts prompts</text>
+<text x="0.0" y="115.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">Granite 3.1 1B-A400M, Apple M5 GPU</text>
+<text x="0.0" y="136.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">one token at a time</text>
+<path d="M0.0,142.0 H37.8 Q41.8,142.0 41.8,146.0 V156.0 Q41.8,160.0 37.8,160.0 H0.0 Z" fill="#8c959f"/>
+<text x="47.8" y="156.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">838</text>
+<text x="0.0" y="180.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">tokens grouped by expert</text>
+<path d="M0.0,186.0 H194.0 Q198.0,186.0 198.0,190.0 V200.0 Q198.0,204.0 194.0,204.0 H0.0 Z" fill="#257de0"/>
+<text x="204.0" y="200.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">3,969</text>
+<text x="0.0" y="234.0" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">4.7× faster</text>
+<text x="296.0" y="98.0" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600">Apple SME2 matrix unit</text>
+<text x="296.0" y="115.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">Llama 3.2 3B prompt, Apple M5 CPU</text>
+<text x="296.0" y="136.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">NEON only</text>
+<path d="M296.0,142.0 H349.8 Q353.8,142.0 353.8,146.0 V156.0 Q353.8,160.0 349.8,160.0 H296.0 Z" fill="#8c959f"/>
+<text x="359.8" y="156.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">49</text>
+<text x="296.0" y="180.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">SME2</text>
+<path d="M296.0,186.0 H490.0 Q494.0,186.0 494.0,190.0 V200.0 Q494.0,204.0 490.0,204.0 H296.0 Z" fill="#257de0"/>
+<text x="500.0" y="200.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">168</text>
+<text x="296.0" y="234.0" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">3.4× faster</text>
+<text x="592.0" y="98.0" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="600">Speculative decoding</text>
+<text x="592.0" y="115.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">generation on text that repeats, x86 CPU</text>
+<text x="592.0" y="136.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">off</text>
+<path d="M592.0,142.0 H670.6 Q674.6,142.0 674.6,146.0 V156.0 Q674.6,160.0 670.6,160.0 H592.0 Z" fill="#8c959f"/>
+<text x="680.6" y="156.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">39</text>
+<text x="592.0" y="180.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">on</text>
+<path d="M592.0,186.0 H786.0 Q790.0,186.0 790.0,190.0 V200.0 Q790.0,204.0 786.0,204.0 H592.0 Z" fill="#257de0"/>
+<text x="796.0" y="200.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">94</text>
+<text x="592.0" y="234.0" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">2.4× faster</text>
+</svg>

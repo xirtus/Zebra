@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Fused DP4A SwiGLU MLP gate+up: O[r] = silu(Wg[r] . x) * (Wu[r] . x) for Q4_K weights
+// and block_q8_K activations (73 uints/block). Reads and broadcasts each Q8_K block
+// through shared memory once for both gate and up projections, and fuses silu(gate)*up
+// in registers — cutting the intermediate gate/up HBM round-trip and eliminating the
+// standalone silu_mul dispatch per MLP layer.
+// 4 subgroups x 1 output row = 4 rows/WG (2 matvec rows of work per subgroup).
+// Fall back to matvec_q4k.comp (x2) + silu_mul.comp when shaderIntegerDotProduct is absent.
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Core SPIR-V 1.6 OpSDot (4450) with PackedVectorFormat4x8Bit (0); capabilities
+// DotProduct (6019) and DotProductInput4x8BitPacked (6018). Matches
+// GL_EXT_integer_dot_product dotPacked4x8EXT(int, int) on stock glslang 15.1.0.
+spirv_instruction(capabilities = [6019, 6018], id = 4450)
+int dotPacked4x8_s32(int a, int b, spirv_literal int packed_format);
+#define dotPacked4x8EXT(a, b) dotPacked4x8_s32((a), (b), 0)
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(set = 0, binding = 0, std430) readonly buffer Wg { uint wg[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Wu { uint wu[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Q8 { uint q8[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint cols; uint rows; } p;
+
+shared uint sh_q[64];
+shared int sh_bs[16];
+shared float sh_d;
+
+uint w_load(uint which, uint idx) {
+    return which == 0u ? wg[idx] : wu[idx];
+}
+
+void main() {
+    if (p.rows == 0u || p.cols == 0u) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_LocalInvocationID.y;
+    uint tid = sg * 32u + gl_LocalInvocationID.x;
+    uint row_raw = gl_WorkGroupID.x * 4u + sg;
+    uint row = min(row_raw, p.rows - 1u);
+    uint nb = p.cols >> 8u;
+    uint j = lane >> 3u;
+    uint off = lane & 7u;
+    uint shift = 16u * (j & 1u);
+    uint qidx_lo = 16u * j + off;
+    uint qidx_hi = qidx_lo + 8u;
+    uint b0 = 4u * j;
+
+    float acc[2];
+    acc[0] = 0.0;
+    acc[1] = 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint qb = b * 73u;
+        if (tid < 64u) {
+            sh_q[tid] = q8[qb + 1u + tid];
+        } else if (tid < 72u) {
+            uint bi = tid - 64u;
+            uint pw = q8[qb + 65u + bi];
+            sh_bs[2u * bi] = int(pw << 16u) >> 16;
+            sh_bs[2u * bi + 1u] = int(pw) >> 16;
+        } else if (tid == 72u) {
+            sh_d = uintBitsToFloat(q8[qb]);
+        }
+        barrier();
+
+        int x_lo = int(sh_q[qidx_lo]);
+        int x_hi = int(sh_q[qidx_hi]);
+        int bs_lo = sh_bs[b0] + sh_bs[b0 + 1u];
+        int bs_hi = sh_bs[b0 + 2u] + sh_bs[b0 + 3u];
+        float dq8 = sh_d;
+        uint base = (row * nb + b) * 36u;
+
+        for (uint which = 0u; which < 2u; ++which) {
+            vec2 dm = unpackHalf2x16(w_load(which, base));
+            uint u0 = w_load(which, base + 1u);
+            uint u1 = w_load(which, base + 2u);
+            uint u2 = w_load(which, base + 3u);
+            uint sc_lo, sc_hi, mn_lo, mn_hi;
+            if (j < 2u) {
+                sc_lo = (u0 >> shift) & 63u;
+                sc_hi = (u0 >> (shift + 8u)) & 63u;
+                mn_lo = (u1 >> shift) & 63u;
+                mn_hi = (u1 >> (shift + 8u)) & 63u;
+            } else {
+                sc_lo = ((u2 >> shift) & 0xfu) | (((u0 >> (shift + 6u)) & 3u) << 4u);
+                sc_hi = ((u2 >> (shift + 8u)) & 0xfu) | (((u0 >> (shift + 14u)) & 3u) << 4u);
+                mn_lo = ((u2 >> (shift + 4u)) & 0xfu) | (((u1 >> (shift + 6u)) & 3u) << 4u);
+                mn_hi = ((u2 >> (shift + 12u)) & 0xfu) | (((u1 >> (shift + 14u)) & 3u) << 4u);
+            }
+            uint qw = w_load(which, base + 4u + lane);
+            int lo4 = int(qw & 0x0f0f0f0fu);
+            int hi4 = int((qw >> 4u) & 0x0f0f0f0fu);
+            int sumi = int(sc_lo) * dotPacked4x8EXT(lo4, x_lo)
+                     + int(sc_hi) * dotPacked4x8EXT(hi4, x_hi);
+            int summ = off == 0u ? (int(mn_lo) * bs_lo + int(mn_hi) * bs_hi) : 0;
+            int blk_sumi = subgroupAdd(sumi);
+            int blk_summ = subgroupAdd(summ);
+            if (lane == 0u) {
+                acc[which] += dq8 * (dm.x * float(blk_sumi) - dm.y * float(blk_summ));
+            }
+        }
+        barrier();
+    }
+
+    if (lane == 0u && row_raw < p.rows) {
+        float g = acc[0];
+        o[row_raw] = (g / (1.0 + exp(-g))) * acc[1];
+    }
+}

@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 640" width="860" height="640" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Zebra's speed relative to MLX and llama.cpp</title><desc>Bars start at 1x (same speed). Blue bars to the right: Zebra is faster. Orange bars to the left: Zebra is slower.</desc>
+<text x="0.0" y="20.0" font-size="16" fill="#1f2328" text-anchor="start" font-weight="600">Zebra's speed relative to the other engine</text>
+<text x="0.0" y="40.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">1× is the same speed. Each row is one measured comparison on the same machine (ranges at their midpoint).</text>
+<rect x="0.0" y="54.0" width="12" height="12" rx="2" fill="#257de0"/>
+<text x="18.0" y="64.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">Zebra faster</text>
+<rect x="114.0" y="54.0" width="12" height="12" rx="2" fill="#f47230"/>
+<text x="132.0" y="64.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">Zebra slower</text>
+<line x1="280.0" y1="124.0" x2="280.0" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="371.3" y1="124.0" x2="371.3" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="436.1" y1="124.0" x2="436.1" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="527.4" y1="124.0" x2="527.4" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="592.2" y1="124.0" x2="592.2" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="683.5" y1="124.0" x2="683.5" y2="454.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="280.0" y1="494.0" x2="280.0" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="371.3" y1="494.0" x2="371.3" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="436.1" y1="494.0" x2="436.1" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="527.4" y1="494.0" x2="527.4" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="592.2" y1="494.0" x2="592.2" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="683.5" y1="494.0" x2="683.5" y2="584.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="0.0" y="110.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">Against MLX on an Apple M5 GPU, same 4-bit weights (Llama 3.2 3B)</text>
+<text x="268.0" y="143.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 55-token chat turn</text>
+<path d="M436.1,131.0 H659.2 Q663.2,131.0 663.2,135.0 V143.0 Q663.2,147.0 659.2,147.0 H436.1 Z" fill="#257de0"/>
+<text x="669.2" y="143.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">2.7×</text>
+<text x="860.0" y="143.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">974 vs 356 tok/s</text>
+<line x1="436.1" y1="126.0" x2="436.1" y2="152.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="173.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 143-token prompt</text>
+<path d="M436.1,161.0 H527.3 Q531.3,161.0 531.3,165.0 V173.0 Q531.3,177.0 527.3,177.0 H436.1 Z" fill="#257de0"/>
+<text x="537.3" y="173.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">1.5×</text>
+<text x="860.0" y="173.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">1,162 vs 762 tok/s</text>
+<line x1="436.1" y1="156.0" x2="436.1" y2="182.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="203.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">One chat through the server</text>
+<path d="M436.1,191.0 H470.9 Q474.9,191.0 474.9,195.0 V203.0 Q474.9,207.0 470.9,207.0 H436.1 Z" fill="#257de0"/>
+<text x="480.9" y="203.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">1.2×</text>
+<text x="860.0" y="203.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">60 vs 50.5 tok/s</text>
+<line x1="436.1" y1="186.0" x2="436.1" y2="212.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="233.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 286-token prompt</text>
+<path d="M436.1,221.0 H469.3 Q473.3,221.0 473.3,225.0 V233.0 Q473.3,237.0 469.3,237.0 H436.1 Z" fill="#257de0"/>
+<text x="479.3" y="233.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">1.2×</text>
+<text x="860.0" y="233.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">1,231 vs 1,044 tok/s</text>
+<line x1="436.1" y1="216.0" x2="436.1" y2="242.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="263.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Plain generation</text>
+<path d="M436.1,251.0 H433.5 Q429.5,251.0 429.5,255.0 V263.0 Q429.5,267.0 433.5,267.0 H436.1 Z" fill="#f47230"/>
+<text x="423.5" y="263.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.97×</text>
+<text x="860.0" y="263.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">59.5 vs 61.2 tok/s</text>
+<line x1="436.1" y1="246.0" x2="436.1" y2="272.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="293.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Two chats at once</text>
+<path d="M436.1,281.0 H422.5 Q418.5,281.0 418.5,285.0 V293.0 Q418.5,297.0 422.5,297.0 H436.1 Z" fill="#f47230"/>
+<text x="412.5" y="293.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.92×</text>
+<text x="860.0" y="293.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">104 vs 113 tok/s</text>
+<line x1="436.1" y1="276.0" x2="436.1" y2="302.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="323.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 600-token prompt</text>
+<path d="M436.1,311.0 H414.0 Q410.0,311.0 410.0,315.0 V323.0 Q410.0,327.0 414.0,327.0 H436.1 Z" fill="#f47230"/>
+<text x="404.0" y="323.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.89×</text>
+<text x="860.0" y="323.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">1,428 vs 1,604 tok/s</text>
+<line x1="436.1" y1="306.0" x2="436.1" y2="332.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="353.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 3,400-token prompt *</text>
+<path d="M436.1,341.0 H412.8 Q408.8,341.0 408.8,345.0 V353.0 Q408.8,357.0 412.8,357.0 H436.1 Z" fill="#f47230"/>
+<text x="402.8" y="353.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.89×</text>
+<text x="860.0" y="353.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">1,740 vs 1,964 tok/s</text>
+<line x1="436.1" y1="336.0" x2="436.1" y2="362.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="383.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a 12,000-token prompt *</text>
+<path d="M436.1,371.0 H401.0 Q397.0,371.0 397.0,375.0 V383.0 Q397.0,387.0 401.0,387.0 H436.1 Z" fill="#f47230"/>
+<text x="391.0" y="383.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.84×</text>
+<text x="860.0" y="383.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">1,305 vs 1,552 tok/s</text>
+<line x1="436.1" y1="366.0" x2="436.1" y2="392.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="413.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Four chats at once</text>
+<path d="M436.1,401.0 H378.7 Q374.7,401.0 374.7,405.0 V413.0 Q374.7,417.0 378.7,417.0 H436.1 Z" fill="#f47230"/>
+<text x="368.7" y="413.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.76×</text>
+<text x="860.0" y="413.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">144 vs 188 tok/s</text>
+<line x1="436.1" y1="396.0" x2="436.1" y2="422.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="443.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Generation after 12,000 tokens *</text>
+<path d="M436.1,431.0 H323.6 Q319.6,431.0 319.6,435.0 V443.0 Q319.6,447.0 323.6,447.0 H436.1 Z" fill="#f47230"/>
+<text x="313.6" y="443.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.60×</text>
+<text x="860.0" y="443.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">22.3 vs 37.4 tok/s</text>
+<line x1="436.1" y1="426.0" x2="436.1" y2="452.0" stroke="#1f2328" stroke-width="1"/>
+<text x="0.0" y="480.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">Against llama.cpp on the CPU, same Q4_K_M file</text>
+<text x="268.0" y="513.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a prompt, Apple M5 (SME2)</text>
+<path d="M436.1,501.0 H528.5 Q532.5,501.0 532.5,505.0 V513.0 Q532.5,517.0 528.5,517.0 H436.1 Z" fill="#257de0"/>
+<text x="538.5" y="513.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">1.5×</text>
+<text x="860.0" y="513.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">168 vs 110 tok/s</text>
+<line x1="436.1" y1="496.0" x2="436.1" y2="522.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="543.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Reading a prompt, x86 AVX-512</text>
+<path d="M436.1,531.0 H472.5 Q476.5,531.0 476.5,535.0 V543.0 Q476.5,547.0 472.5,547.0 H436.1 Z" fill="#257de0"/>
+<text x="482.5" y="543.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="600">1.2×</text>
+<text x="860.0" y="543.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">265 vs 222 tok/s</text>
+<line x1="436.1" y1="526.0" x2="436.1" y2="552.0" stroke="#1f2328" stroke-width="1"/>
+<text x="268.0" y="573.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">Generation, Apple M5</text>
+<path d="M436.1,561.0 H429.6 Q425.6,561.0 425.6,565.0 V573.0 Q425.6,577.0 429.6,577.0 H436.1 Z" fill="#f47230"/>
+<text x="419.6" y="573.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="600">0.95×</text>
+<text x="860.0" y="573.0" font-size="11.5" fill="#59636e" text-anchor="end" font-weight="400">31.5 vs 33 tok/s</text>
+<line x1="436.1" y1="556.0" x2="436.1" y2="582.0" stroke="#1f2328" stroke-width="1"/>
+<text x="280.0" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">0.5×</text>
+<text x="371.3" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">0.75×</text>
+<text x="436.1" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">1×</text>
+<text x="527.4" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">1.5×</text>
+<text x="592.2" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">2×</text>
+<text x="683.5" y="600.0" font-size="11.5" fill="#59636e" text-anchor="middle" font-weight="400">3×</text>
+<text x="0.0" y="624.0" font-size="11.5" fill="#59636e" text-anchor="start" font-weight="400">* Long prompts: measured on the work branch of pull request 38, which is narrowing this gap. Not yet merged.</text>
+</svg>
