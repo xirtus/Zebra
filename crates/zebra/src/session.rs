@@ -529,11 +529,16 @@ impl<'m, 'a> Session<'m, 'a> {
                         continue 'gen;
                     }
                 }
-                if acc.stopped {
-                    finish = Finish::Stop;
-                    break 'gen;
-                }
-                if take < acc.tokens.len() {
+                if let Some(end) = tree_finish_after_accept(
+                    acc.stopped,
+                    take,
+                    acc.tokens.len(),
+                    made,
+                    p.max_tokens,
+                    self.state.pos,
+                    ctx,
+                ) {
+                    finish = end;
                     break 'gen;
                 }
                 match acc.bonus {
@@ -857,6 +862,27 @@ fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Termination decision after accepting a speculative draft-tree path.
+/// Token/context exhaustion must win over `acc.stopped` so tree decoding matches
+/// plain decoding, which exits before predicting a stop token past the budget.
+fn tree_finish_after_accept(
+    acc_stopped: bool,
+    take: usize,
+    acc_len: usize,
+    made: usize,
+    max_tokens: usize,
+    pos: usize,
+    ctx: usize,
+) -> Option<Finish> {
+    if take < acc_len || made >= max_tokens || pos >= ctx {
+        return Some(Finish::Length);
+    }
+    if acc_stopped {
+        return Some(Finish::Stop);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +923,15 @@ mod tests {
         let (got, text) = stream(&[b"hi <", b"/s", b"> more"], &["</s>"]);
         assert_eq!(got.concat(), "hi ");
         assert_eq!(text, "hi ");
+    }
+
+    #[test]
+    fn tree_accept_budget_exhaustion_beats_stop_flag() {
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 3, 4, 16, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 1, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 3, 4, 7, 16), Some(Finish::Stop));
+        assert_eq!(tree_finish_after_accept(false, 2, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(false, 2, 2, 3, 4, 7, 16), None);
     }
 }
