@@ -2731,6 +2731,20 @@ impl Accel for MetalSeq {
         std::mem::take(&mut self.timing)
     }
 
+    fn tree_batch(&self) -> usize {
+        if self.m.has_tied_embed
+            && self.m.hd % 4 == 0
+            && self.m.hd <= 128
+            && self.profile.is_none()
+            && self.members.is_empty()
+            && self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) <= 1
+        {
+            MAX_TREE_NODES.min(self.batch)
+        } else {
+            0
+        }
+    }
+
     fn verify_tree(&mut self, pos: usize, nodes: &[TreeNode], all: &mut [f32]) -> bool {
         let n = nodes.len();
         if !self.m.has_tied_embed

@@ -535,6 +535,24 @@ fn lossless_exact_parity_across_prompt_classes() {
         );
         assert_eq!(got, want, "random seed {seed} diverged");
     }
+
+    // Also verify `Model::verify_tree_into` matches `verify_tree` and reuses capacity.
+    let mut s_a = State::new(&m, 160);
+    let mut s_b = State::new(&m, 160);
+    let p_in = [1u32, 2, 3, 4];
+    m.prefill(&pool, &mut s_a, &p_in);
+    m.prefill(&pool, &mut s_b, &p_in);
+    let mut d = SuffixTreeDrafter::with_defaults();
+    d.extend(&p_in);
+    let tree = d.build(1, 8, 4);
+    let want_v = m.verify_tree(&pool, &mut s_a, &tree.nodes);
+    let mut buf = Vec::with_capacity(tree.len() * m.cfg.vocab);
+    let cap_before = buf.capacity();
+    let ptr_before = buf.as_ptr();
+    m.verify_tree_into(&pool, &mut s_b, &tree.nodes, &mut buf);
+    assert_eq!(buf, want_v);
+    assert_eq!(buf.capacity(), cap_before);
+    assert_eq!(buf.as_ptr(), ptr_before);
 }
 
 #[test]
