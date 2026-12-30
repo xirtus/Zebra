@@ -29,7 +29,7 @@ use zebra::session::{Params, Session};
 use zebra::tokenizer::Tokenizer;
 
 fn usage() -> ! {
-    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--exact] [--f32-acts] [--timing] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
+    eprintln!("usage: zebra info MODEL.gguf | zebra run MODEL.gguf [-p PROMPT] [-n N] [-t THREADS] [--temp T] [--seed S] [-c CTX] [--draft N] [--draft-tree] [--exact] [--f32-acts] [--timing] [--no-pack] [--cpu] [--cache DIR] [--craft ID=DIR]... [--schema SCHEMA.json] | zebra serve MODEL.gguf [--host H] [--port P] [-c CTX] [-t THREADS] [--timeout SECS] [--keep N] [--parallel N] [--exact] [--cpu] [--cache DIR] [--cache-size GIB] [--no-cache] [--no-think] [--craft ID=DIR]... [--crafts DIR] [--mount ID[=SCALE]]... [--organ ID=ORGAN.gguf|ORGAN.egm.safetensors] | zebra organ ORGAN.gguf|ORGAN.egm.safetensors [REQUEST.json] | zebra bench [-t THREADS] | zebra moe-bench MODEL.gguf [--tokens N,N..] [-t THREADS] [--reps R] [--cpu] [--min-speedup X] | zebra pull http://HOST/PATH FILE | zebra import MLX_FOLDER OUT.gguf");
     std::process::exit(2)
 }
 
@@ -46,6 +46,8 @@ struct Opts {
     /// Tokens guessed ahead per check pass. Not given: 8, except on a Mac's CPU,
     /// where the check pass measured slower than it saves (M5: 16.7 against 25.5 tok/s).
     draft: Option<usize>,
+    /// Use multi-branch `SuffixTreeDrafter` + `Accel::verify_tree` when greedy on GPU.
+    draft_tree: bool,
     pack: bool,
     timeout: u64,
     keep: usize,
@@ -98,7 +100,7 @@ fn default_threads() -> usize {
 }
 
 fn opts(args: &[String]) -> Opts {
-    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None, timing: false };
+    let mut o = Opts { prompt: "Once upon a time".into(), n: 64, threads: default_threads(), temp: 0.0, seed: 42, ctx: 16384, scalar: false, host: "127.0.0.1".into(), port: 8080, draft: None, draft_tree: false, pack: true, timeout: 600, keep: 64, gpu: std::env::var("ZEBRA_GPU").map_or(true, |v| v != "0"), draft_exact: false, parallel: 1, cache: None, cache_gib: 4.0, no_cache: false, crafts: Vec::new(), craft_roots: Vec::new(), organs: Vec::new(), no_think: false, mount: Vec::new(), schema: None, timing: false };
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -113,6 +115,11 @@ fn opts(args: &[String]) -> Opts {
             "--schema" => o.schema = Some(v),
             "--port" => o.port = v.parse().unwrap_or_else(|_| usage()),
             "--draft" => o.draft = Some(v.parse().unwrap_or_else(|_| usage())),
+            "--draft-tree" | "--tree" => {
+                o.draft_tree = true;
+                i += 1;
+                continue;
+            }
             "--timeout" => o.timeout = v.parse().unwrap_or_else(|_| usage()),
             "--keep" => o.keep = v.parse().unwrap_or_else(|_| usage()),
             "--parallel" => o.parallel = v.parse::<usize>().unwrap_or_else(|_| usage()).clamp(1, 4),
@@ -437,7 +444,7 @@ fn run(path: &str, o: Opts) {
         session.store = Some(Box::new(cache::Shared::new(store)));
         session.store_min = 32;
     }
-    let mut p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), ..Params::default() };
+    let mut p = Params { max_tokens: o.n, temperature: o.temp, seed: o.seed, draft: o.draft.unwrap_or(if o.draft_tree { 16 } else if gpu.is_some() || !cfg!(target_os = "macos") { 8 } else { 0 }), draft_tree: o.draft_tree, ..Params::default() };
     if let Some(file) = &o.schema {
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
             eprintln!("zebra: {file}: {e}");

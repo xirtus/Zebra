@@ -907,6 +907,7 @@ fn greedy_batch_matches_sequential_on_metal() {
     let gmu = MetalModel::new(&mu).unwrap();
     let mut su = State::with_accel(&mu, ctx, Box::new(gmu.seq(ctx).unwrap()));
     assert_eq!(su.greedy_batch(), 0);
+    assert_eq!(su.tree_batch(), 0);
     let mut unused = Vec::new();
     assert!(su.run_greedy_batch(0, 1, 4, &[], &mut unused).is_none());
 }
@@ -1316,6 +1317,7 @@ fn verify_tree_matches_cpu_f16_and_i8() {
             gm.set_exact_drafting(true);
             let seq = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
             let mut gpu = State::with_accel(&m, ctx, Box::new(seq));
+            assert!(gpu.tree_batch() >= tree.len());
             let _ = m.prefill(&pool, &mut gpu, &prompt);
             let base_pos = gpu.pos;
             let got_all = m.verify_tree(&pool, &mut gpu, &tree.nodes);

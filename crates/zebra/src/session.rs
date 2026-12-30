@@ -5,6 +5,7 @@
 //! The KV cache is kept between requests: a new prompt that starts with the tokens
 //! of the last one (the usual chat case) only prefills what is new.
 
+use crate::draft_tree::SuffixTreeDrafter;
 use crate::grammar::{Constraint, Live};
 use crate::logprob::{self, TokenLogprob};
 use crate::lora::{self, Mount};
@@ -12,6 +13,7 @@ use crate::model::{Model, Saved, State, StepTiming};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
+use crate::tree::{accept_greedy_tree, TreeNode, MAX_TREE_NODES};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,6 +32,9 @@ pub struct Params {
     /// Speculative decoding: the most guessed tokens checked per pass (0 turns it
     /// off). The reply is the same either way; only the speed changes.
     pub draft: usize,
+    /// Opt-in multi-branch draft-tree verification using [`SuffixTreeDrafter`] when
+    /// running plain greedy decode on a device that supports `tree_batch() > 0`.
+    pub draft_tree: bool,
     /// Report every reply token's log-probability, with this many of the most
     /// likely tokens at its place (0: the chosen token's only). They are the
     /// model's own distribution, before the sampling settings reshape it.
@@ -45,7 +50,7 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Params {
-        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8, logprobs: None, echo: false, constraint: None }
+        Params { max_tokens: 512, temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, seed: 0x5eed, stop: Vec::new(), draft: 8, draft_tree: false, logprobs: None, echo: false, constraint: None }
     }
 }
 
@@ -102,6 +107,10 @@ pub struct Session<'m, 'a> {
     /// Opt-in device timing breakdown for the last `complete` call.
     timing: bool,
     last_timing: StepTiming,
+    /// Lazily allocated suffix-tree drafter and reusable verify scratch buffers.
+    drafter: Option<SuffixTreeDrafter>,
+    tree_nodes: Vec<TreeNode>,
+    tree_logits: Vec<f32>,
 }
 
 /// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
@@ -124,7 +133,7 @@ pub trait PrefixStore {
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0, timing: false, last_timing: StepTiming::default() }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0, timing: false, last_timing: StepTiming::default(), drafter: None, tree_nodes: Vec::new(), tree_logits: Vec::new() }
     }
 
     /// Enables or disables opt-in per-step device timing collection for subsequent calls.
@@ -333,9 +342,27 @@ impl<'m, 'a> Session<'m, 'a> {
         // A constrained reply picks every token on the host, after the mask.
         self.state.chain_greedy(p.temperature <= 0.0 && p.repeat_penalty == 1.0 && live.is_none());
         self.state.chain_next(p.draft == 0);
+        // Opt-in multi-branch draft-tree verification via `SuffixTreeDrafter`.
+        let tree_cap = if p.draft_tree
+            && p.draft > 0
+            && p.temperature <= 0.0
+            && p.repeat_penalty == 1.0
+            && live.is_none()
+            && want_lp.is_none()
+        {
+            self.state.tree_batch()
+        } else {
+            0
+        };
+        if tree_cap > 0 {
+            let d = self.drafter.get_or_insert_with(SuffixTreeDrafter::with_defaults);
+            d.clear();
+            d.extend(&self.history);
+        }
         // When a device supports batched greedy decode, hand it up to `greedy_batch()`
         // tokens per submit without CPU round-trips between steps.
-        let greedy_batch_cap = if p.draft == 0
+        let greedy_batch_cap = if tree_cap == 0
+            && p.draft == 0
             && p.temperature <= 0.0
             && p.repeat_penalty == 1.0
             && live.is_none()
@@ -444,6 +471,82 @@ impl<'m, 'a> Session<'m, 'a> {
                         pending = Some((batch_out[res.ran - 1], None));
                         continue 'gen;
                     }
+                }
+            }
+            if tree_cap > 0 {
+                let drafter = self.drafter.as_mut().expect("drafter initialized");
+                let room_nodes = p.draft.clamp(1, 16).min(tree_cap).min(ctx - self.state.pos).min(MAX_TREE_NODES);
+                let room_depth = (p.max_tokens - made).min(ctx - self.state.pos - 1).min(MAX_TREE_NODES - 1);
+                drafter.build_adaptive_into(next, room_nodes, room_depth, &mut self.tree_nodes);
+                if self.tree_nodes.len() == 1 {
+                    self.state.chain_next(drafter.in_cooldown());
+                    logits = self.model.forward(pool, &mut self.state, next).to_vec();
+                    drafter.observe(0, 0);
+                    drafter.push(next);
+                    self.history.push(next);
+                    continue 'gen;
+                }
+                let base_pos = self.state.pos;
+                let base_hist = self.history.len();
+                let offered = self.tree_nodes.len() - 1;
+                self.model.verify_tree_into(pool, &mut self.state, &self.tree_nodes, &mut self.tree_logits);
+                let near_tie = if guard { NEAR_TIE } else { 0.0 };
+                let acc = accept_greedy_tree(&self.tree_nodes, &self.tree_logits, vocab, self.tok.stop_ids(), near_tie);
+                self.state.compact_tree(base_pos, &acc.path);
+                self.history.push(next);
+                drafter.push(next);
+                let take = acc.tokens.len().min(p.max_tokens - made);
+                self.history.extend_from_slice(&acc.tokens[..take]);
+                drafter.extend(&acc.tokens[..take]);
+                stats.checks += 1;
+                stats.drafted += offered;
+                stats.accepted += take;
+                drafter.observe(offered, take);
+                for (i, &t) in acc.tokens[..take].iter().enumerate() {
+                    made += 1;
+                    match out.push(&self.tok.piece(t), &p.stop, &mut on_text) {
+                        Emit::Go => {}
+                        Emit::Stop(text) => {
+                            self.history.truncate(base_hist + 1 + i);
+                            self.state.pos = base_pos + 1 + i;
+                            stats.masks = live.as_ref().map_or(0, |g| g.masks);
+                            return self.done(text, Finish::Stop, prompt_tokens, same, made, stats);
+                        }
+                        Emit::Cancel => {
+                            self.history.truncate(base_hist + 1 + i);
+                            self.state.pos = base_pos + 1 + i;
+                            finish = Finish::Cancelled;
+                            break 'gen;
+                        }
+                    }
+                }
+                if let Some(recheck_t) = acc.recheck_at {
+                    if recheck_t == acc.path.len() - 1 && take == acc.tokens.len() && made < p.max_tokens {
+                        let last_tok = self.tree_nodes[acc.path[recheck_t]].token;
+                        self.state.pos -= 1;
+                        logits = self.model.forward(pool, &mut self.state, last_tok).to_vec();
+                        stats.rechecks += 1;
+                        continue 'gen;
+                    }
+                }
+                if let Some(end) = tree_finish_after_accept(
+                    acc.stopped,
+                    take,
+                    acc.tokens.len(),
+                    made,
+                    p.max_tokens,
+                    self.state.pos,
+                    ctx,
+                ) {
+                    finish = end;
+                    break 'gen;
+                }
+                match acc.bonus {
+                    Some(tok) => {
+                        pending = Some((tok, None));
+                        continue 'gen;
+                    }
+                    None => break 'gen,
                 }
             }
             // Room left for guessed tokens: context, and the tokens still allowed.
@@ -759,6 +862,27 @@ fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Termination decision after accepting a speculative draft-tree path.
+/// Token/context exhaustion must win over `acc.stopped` so tree decoding matches
+/// plain decoding, which exits before predicting a stop token past the budget.
+fn tree_finish_after_accept(
+    acc_stopped: bool,
+    take: usize,
+    acc_len: usize,
+    made: usize,
+    max_tokens: usize,
+    pos: usize,
+    ctx: usize,
+) -> Option<Finish> {
+    if take < acc_len || made >= max_tokens || pos >= ctx {
+        return Some(Finish::Length);
+    }
+    if acc_stopped {
+        return Some(Finish::Stop);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +923,15 @@ mod tests {
         let (got, text) = stream(&[b"hi <", b"/s", b"> more"], &["</s>"]);
         assert_eq!(got.concat(), "hi ");
         assert_eq!(text, "hi ");
+    }
+
+    #[test]
+    fn tree_accept_budget_exhaustion_beats_stop_flag() {
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 3, 4, 16, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 1, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(true, 2, 2, 3, 4, 7, 16), Some(Finish::Stop));
+        assert_eq!(tree_finish_after_accept(false, 2, 2, 4, 4, 7, 16), Some(Finish::Length));
+        assert_eq!(tree_finish_after_accept(false, 2, 2, 3, 4, 7, 16), None);
     }
 }

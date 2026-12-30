@@ -444,6 +444,10 @@ pub trait Accel: Send {
     fn take_timing(&mut self) -> StepTiming {
         StepTiming::default()
     }
+    /// Most draft-tree nodes one [`Accel::verify_tree`] call accepts (`0` when unsupported).
+    fn tree_batch(&self) -> usize {
+        0
+    }
     /// Verifies up to `nodes.len()` flat topological draft-tree nodes at `pos` in one
     /// pass (ABI: `docs/SPECULATIVE_TREE_VERIFY.md`). Writes `nodes.len() * vocab`
     /// logits to `all` and returns `true` when handled by the device.
@@ -548,6 +552,11 @@ impl State {
     /// Returns and clears accumulated per-step device timings.
     pub fn take_timing(&mut self) -> StepTiming {
         self.accel.as_mut().map_or_else(StepTiming::default, |a| a.take_timing())
+    }
+
+    /// Most draft-tree nodes one [`State::verify_tree_into`] call accepts (`0` when unsupported).
+    pub fn tree_batch(&self) -> usize {
+        self.accel.as_ref().map_or(0, |a| a.tree_batch())
     }
 
     /// Compacts accepted draft-tree KV scratch slots `base_pos + path[t] -> base_pos + t`
@@ -955,21 +964,32 @@ impl Model<'_> {
     /// predicts the token following `nodes[i]`). Caller commits the accepted path via
     /// [`State::compact_tree`].
     pub fn verify_tree(&self, pool: &dyn Pool, s: &mut State, nodes: &[crate::tree::TreeNode]) -> Vec<f32> {
+        let mut all = Vec::new();
+        self.verify_tree_into(pool, s, nodes, &mut all);
+        all
+    }
+
+    /// Like [`Model::verify_tree`], reusing `all` to avoid per-step allocation and
+    /// zero-fill of `nodes.len() * vocab` logits (8.2 MiB/pass at `K=16, V=128k`).
+    pub fn verify_tree_into(&self, pool: &dyn Pool, s: &mut State, nodes: &[crate::tree::TreeNode], all: &mut Vec<f32>) {
         crate::tree::validate_tree(nodes).expect("invalid draft tree");
         let n = nodes.len();
         assert!(s.pos + n <= s.ctx, "context full");
-        let mut all = vec![0f32; n * self.cfg.vocab];
+        let need = n * self.cfg.vocab;
+        all.clear();
+        all.reserve(need);
         if let Some(a) = s.accel.as_mut() {
-            if a.verify_tree(s.pos, nodes, &mut all) {
+            all.resize(need, 0.0);
+            if a.verify_tree(s.pos, nodes, all) {
                 s.logits.copy_from_slice(&all[(n - 1) * self.cfg.vocab..]);
                 s.pos += n;
-                return all;
+                return;
             }
             panic!("verify_tree is not implemented on this accelerator backend yet");
         }
+        all.resize(need, 0.0);
         let tokens: Vec<u32> = nodes.iter().map(|node| node.token).collect();
-        self.chunk_inner(pool, s, &tokens, Some(nodes), Some(&mut all), true, None);
-        all
+        self.chunk_inner(pool, s, &tokens, Some(nodes), Some(all), true, None);
     }
 
     /// Runs `tokens` like `prefill` and returns what the last layer leaves for every

@@ -77,5 +77,11 @@ fn greedy_reply_is_unchanged() {
             assert_eq!(n1, n0, "{name}: draft {draft} changed the token count");
             eprintln!("{name} draft {draft}: {st:?}");
         }
+        // `draft_tree: true` must also produce identical greedy text (cleanly falling back on CPU).
+        let mut s_tree = Session::new(&m, &tok, 256);
+        let pt = Params { max_tokens: 96, temperature: 0.0, draft: 16, draft_tree: true, ..Params::default() };
+        let ot = s_tree.complete(&pool, prompt, &pt, |_| true);
+        assert_eq!(ot.text, plain, "{name}: draft_tree changed the reply");
+        assert_eq!(ot.completion_tokens, n0, "{name}: draft_tree changed the token count");
     }
 }
