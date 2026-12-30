@@ -28,6 +28,7 @@ extern crate alloc;
 
 pub mod chat;
 pub mod cpu;
+pub mod draft_tree;
 pub mod f16;
 pub mod gguf;
 pub mod grammar;
