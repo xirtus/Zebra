@@ -52,6 +52,14 @@ impl Buf {
         // SAFETY: as above.
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.len / 4) }
     }
+    fn i8s(&self) -> &[i8] {
+        // SAFETY: Metal buffer storage is page-aligned.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const i8, self.len) }
+    }
+    fn i8s_mut(&mut self) -> &mut [i8] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut i8, self.len) }
+    }
     fn u16s(&self) -> &[u16] {
         // SAFETY: as above.
         unsafe { std::slice::from_raw_parts(self.ptr as *const u16, self.len / 2) }
@@ -176,6 +184,7 @@ struct Pipes {
     mppw: Option<[Obj; 3]>,
     rmsnorm: Obj,
     rope_store: Obj,
+    rope_store_i8: Obj,
     qkv_prep: Obj,
     /// Mixture of experts: routed products per kind, the router's choice, the sum.
     moe: [Obj; 5],
@@ -208,11 +217,16 @@ struct Pipes {
     gather_q6k: Obj,
     gather_a4: Obj,
     attend: Obj,
+    attend_i8: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
+    attend_tile_i8: Option<[Obj; 2]>,
     /// One token's attention in chunks of keys, then the chunks added.
     attend_part: Obj,
+    attend_part_i8: Obj,
+    attend_part_i8_g3: Obj,
     attend_join: Obj,
+    attend_join_i8: Obj,
     /// A shared step's rope and chunked attention for every sequence in one dispatch
     /// each (rope_store_m, attend_part_m, attend_join_m); ZEBRA_STEP_BATCH=0 is off.
     members: Option<[Obj; 3]>,
@@ -259,6 +273,9 @@ fn moe_per_token() -> bool {
 
 /// Keys a thread group of `attend_part` takes (DCH in the kernel source).
 const DCH: usize = 256;
+/// Keys a thread group of `attend_part_i8` takes (`DCH_I8` in the kernel source),
+/// matching `f16` `DCH = 256` bytes per threadgroup.
+const DCH_I8: usize = 512;
 const MPP_ROWS: usize = 32;
 const MPP_TOKENS: usize = 128;
 /// Tokens a tile of the short-pass kernels (`mpp_*_s`).
@@ -731,9 +748,17 @@ impl MetalModel {
         self.adapters.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, g)| g.buf.len).sum()
     }
 
-    /// A sequence with room for `ctx` positions.
+    /// A sequence with room for `ctx` positions (`ZEBRA_METAL_KV=i8` selects
+    /// symmetric per-head int8 KV cache when supported).
     pub fn seq(self: &Arc<Self>, ctx: usize) -> Result<MetalSeq, String> {
-        MetalSeq::new(self.clone(), ctx, 1024)
+        let i8 = std::env::var("ZEBRA_METAL_KV").as_deref() == Ok("i8");
+        MetalSeq::new(self.clone(), ctx, 1024, i8)
+    }
+
+    /// A sequence using symmetric per-head int8 KV cache (`~1.94x` smaller at
+    /// `head_dim=128`, requires `head_dim % 4 == 0 && head_dim <= 128`).
+    pub fn seq_kv_i8(self: &Arc<Self>, ctx: usize) -> Result<MetalSeq, String> {
+        MetalSeq::new(self.clone(), ctx, 1024, true)
     }
 
     /// Runs two throwaway passes (64 tokens, then 1) so that the first real one does
@@ -741,7 +766,7 @@ impl MetalModel {
     /// ramp): on an M5 the first 128-token pass of a prompt took 380-400 ms against
     /// 100-110 ms for the next ones.
     pub fn warm(self: &Arc<Self>) -> Result<(), String> {
-        let mut s = MetalSeq::new(self.clone(), 256, 256)?;
+        let mut s = MetalSeq::new(self.clone(), 256, 256, false)?;
         let mut logits = vec![0f32; self.vocab];
         let n = MPP_TOKENS.min(s.batch);
         s.run(0, &vec![0f32; n * self.dim], None, Some(&mut logits));
@@ -751,7 +776,13 @@ impl MetalModel {
 
     /// Like `seq`, starting with room for `first` positions (it grows from there).
     pub fn seq_sized(self: &Arc<Self>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
-        MetalSeq::new(self.clone(), ctx, first)
+        let i8 = std::env::var("ZEBRA_METAL_KV").as_deref() == Ok("i8");
+        MetalSeq::new(self.clone(), ctx, first, i8)
+    }
+
+    /// Like `seq_sized`, explicitly selecting symmetric per-head int8 KV cache.
+    pub fn seq_sized_kv_i8(self: &Arc<Self>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
+        MetalSeq::new(self.clone(), ctx, first, true)
     }
 }
 
@@ -808,6 +839,7 @@ impl Pipes {
             },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
+            rope_store_i8: pipe("rope_store_i8")?,
             qkv_prep: pipe("qkv_prep")?,
             moe: [pipe("moe_q4k")?, pipe("moe_q6k")?, pipe("moe_a4")?, pipe("moe_f32")?, pipe("moe_f16")?],
             moe_route: pipe("moe_route")?,
@@ -832,8 +864,12 @@ impl Pipes {
             gather_q6k: pipe("gather_q6k")?,
             gather_a4: pipe("gather_a4")?,
             attend: pipe("attend")?,
+            attend_i8: pipe("attend_i8")?,
             attend_part: pipe("attend_part")?,
+            attend_part_i8: pipe("attend_part_i8")?,
+            attend_part_i8_g3: pipe("attend_part_i8_g3")?,
             attend_join: pipe("attend_join")?,
+            attend_join_i8: pipe("attend_join_i8")?,
             members: if std::env::var("ZEBRA_STEP_BATCH").as_deref() == Ok("0") {
                 None
             } else {
@@ -843,7 +879,101 @@ impl Pipes {
                 (true, Ok(a), Ok(b)) => Some([a, b]),
                 _ => None,
             },
+            attend_tile_i8: match (std::env::var("ZEBRA_METAL_ATT_TILE").as_deref() != Ok("0"), pipe("attend_tile_i8_64"), pipe("attend_tile_i8_128")) {
+                (true, Ok(a), Ok(b)) => Some([a, b]),
+                _ => None,
+            },
         })
+    }
+}
+
+/// Key/value cache storage on Metal: either standard FP16 halves or symmetric
+/// per-head int8 values plus one f32 scale per `(pos, kv_head)` (`~1.94x` smaller
+/// at `head_dim = 128`, matching Vulkan's `kv_store_int8.comp` format).
+enum KvCache {
+    F16 { kc: Buf, vc: Buf },
+    I8 { kc_q: Buf, vc_q: Buf, kc_s: Buf, vc_s: Buf },
+}
+
+impl KvCache {
+    fn alloc(dev: Id, layers: usize, cap: usize, kv_heads: usize, hd: usize, i8_kv: bool) -> Result<Self, String> {
+        let kvd = kv_heads * hd;
+        if i8_kv {
+            Ok(KvCache::I8 {
+                kc_q: Buf::new(dev, layers * cap * kvd)?,
+                vc_q: Buf::new(dev, layers * cap * kvd)?,
+                kc_s: Buf::new(dev, layers * cap * kv_heads * 4)?,
+                vc_s: Buf::new(dev, layers * cap * kv_heads * 4)?,
+            })
+        } else {
+            Ok(KvCache::F16 {
+                kc: Buf::new(dev, layers * cap * kvd * 2)?,
+                vc: Buf::new(dev, layers * cap * kvd * 2)?,
+            })
+        }
+    }
+
+    fn bytes_now(&self) -> usize {
+        match self {
+            KvCache::F16 { kc, vc } => kc.len + vc.len,
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => kc_q.len + vc_q.len + kc_s.len + vc_s.len,
+        }
+    }
+
+    fn bytes_for_ctx(&self, layers: usize, ctx: usize, kv_heads: usize, hd: usize) -> usize {
+        let kvd = kv_heads * hd;
+        match self {
+            KvCache::F16 { .. } => layers * ctx * kvd * 2 * 2,
+            KvCache::I8 { .. } => layers * ctx * (kvd + kv_heads * 4) * 2,
+        }
+    }
+
+    fn f16_objs(&self) -> (Id, Id) {
+        match self {
+            KvCache::F16 { kc, vc } => (kc.obj.0, vc.obj.0),
+            KvCache::I8 { .. } => panic!("int8 KV cache is not yet supported with parallel shared steps"),
+        }
+    }
+}
+
+/// Quantizes `n` positions of FP16 `[pos][kv_heads][hd]` into symmetric per-head int8 + f32 scale.
+fn pack_f16_to_i8(src: &[u16], dst_q: &mut [i8], dst_s: &mut [f32], n: usize, kv_heads: usize, hd: usize) {
+    let kvd = kv_heads * hd;
+    for pos in 0..n {
+        for h in 0..kv_heads {
+            let s_off = pos * kvd + h * hd;
+            let mut amax = 0.0f32;
+            for i in 0..hd {
+                amax = amax.max(zebra::f16::f16_to_f32(src[s_off + i]).abs());
+            }
+            let scale = amax / 127.0;
+            let inv = if amax == 0.0 { 0.0 } else { 127.0 / amax };
+            dst_s[pos * kv_heads + h] = scale;
+            for i in 0..hd {
+                let p = zebra::f16::f16_to_f32(src[s_off + i]) * inv;
+                let q = if amax == 0.0 {
+                    0
+                } else {
+                    (if p >= 0.0 { (p + 0.5) as i32 } else { (p - 0.5) as i32 }).clamp(-127, 127)
+                };
+                dst_q[s_off + i] = q as i8;
+            }
+        }
+    }
+}
+
+/// Dequantizes `n` positions of symmetric per-head int8 + f32 scale to FP16 halves.
+fn unpack_i8_to_f16(src_q: &[i8], src_s: &[f32], out: &mut Vec<u16>, n: usize, kv_heads: usize, hd: usize) {
+    let kvd = kv_heads * hd;
+    out.reserve(n * kvd);
+    for pos in 0..n {
+        for h in 0..kv_heads {
+            let scale = src_s[pos * kv_heads + h];
+            let s_off = pos * kvd + h * hd;
+            for i in 0..hd {
+                out.push(zebra::f16::f32_to_f16(src_q[s_off + i] as f32 * scale));
+            }
+        }
     }
 }
 
@@ -906,8 +1036,7 @@ pub struct MetalSeq {
     tab: Buf,
     /// Logits of the last pass (one token's, or every token's when asked for).
     logits: Buf,
-    kc: Buf,
-    vc: Buf,
+    kv: KvCache,
     /// Greedy chain (see `chain_greedy`): on, the spare rope table and logits the
     /// pass after the running one uses, the chosen token, the embedding the GPU
     /// looked up for it, and the pass already committed for the next position.
@@ -1277,9 +1406,13 @@ impl<'a> Enc<'a> {
 }
 
 impl MetalSeq {
-    fn new(m: Arc<MetalModel>, ctx: usize, first: usize) -> Result<MetalSeq, String> {
+    fn new(m: Arc<MetalModel>, ctx: usize, first: usize, want_i8: bool) -> Result<MetalSeq, String> {
         let ctx = ctx.max(1);
         let (d, qd, kvd) = (m.dim, m.heads * m.hd, m.kv_heads * m.hd);
+        let kv_i8 = want_i8
+            && m.hd % 4 == 0
+            && m.hd <= 128
+            && m.parallel.load(std::sync::atomic::Ordering::Relaxed) <= 1;
         // The attention scratch is [token][head][ctx] floats: keep it under 256 MiB.
         let fit = (256usize << 20) / (m.heads * ctx * 4).max(1);
         // Tokens a pass: 128 with the Metal 4 prompt kernels (M5: 716 against 663 tok/s
@@ -1317,8 +1450,7 @@ impl MetalSeq {
             scores: f(batch * m.heads * cap)?,
             tab: f(batch * m.hd)?,
             logits: f(m.vocab)?,
-            kc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
-            vc: Buf::new(dev, m.layers.len() * cap * kvd * 2)?,
+            kv: KvCache::alloc(dev, m.layers.len(), cap, m.kv_heads, m.hd, kv_i8)?,
             ctx,
             cap,
             batch,
@@ -1551,16 +1683,41 @@ impl MetalSeq {
         let kvd = m.kv_heads * m.hd;
         let cap = need.max(self.cap * 2).min(self.ctx);
         let dev = m.dev.0;
-        let mut kc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: key cache");
-        let mut vc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: value cache");
-        let keep = keep.min(self.cap) * kvd;
-        for l in 0..m.layers.len() {
-            let (from, to) = (l * self.cap * kvd, l * cap * kvd);
-            kc.u16s_mut()[to..to + keep].copy_from_slice(&self.kc.u16s()[from..from + keep]);
-            vc.u16s_mut()[to..to + keep].copy_from_slice(&self.vc.u16s()[from..from + keep]);
+        let keep_pos = keep.min(self.cap);
+        match &mut self.kv {
+            KvCache::F16 { kc, vc } => {
+                let mut nkc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: key cache");
+                let mut nvc = Buf::new(dev, m.layers.len() * cap * kvd * 2).expect("Metal: value cache");
+                let keep_elems = keep_pos * kvd;
+                for l in 0..m.layers.len() {
+                    let (from, to) = (l * self.cap * kvd, l * cap * kvd);
+                    nkc.u16s_mut()[to..to + keep_elems].copy_from_slice(&kc.u16s()[from..from + keep_elems]);
+                    nvc.u16s_mut()[to..to + keep_elems].copy_from_slice(&vc.u16s()[from..from + keep_elems]);
+                }
+                *kc = nkc;
+                *vc = nvc;
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                let mut nkc_q = Buf::new(dev, m.layers.len() * cap * kvd).expect("Metal: key int8 cache");
+                let mut nvc_q = Buf::new(dev, m.layers.len() * cap * kvd).expect("Metal: value int8 cache");
+                let mut nkc_s = Buf::new(dev, m.layers.len() * cap * m.kv_heads * 4).expect("Metal: key scale cache");
+                let mut nvc_s = Buf::new(dev, m.layers.len() * cap * m.kv_heads * 4).expect("Metal: value scale cache");
+                let kq = keep_pos * kvd;
+                let ks = keep_pos * m.kv_heads;
+                for l in 0..m.layers.len() {
+                    let (fq, tq) = (l * self.cap * kvd, l * cap * kvd);
+                    let (fs, ts) = (l * self.cap * m.kv_heads, l * cap * m.kv_heads);
+                    nkc_q.i8s_mut()[tq..tq + kq].copy_from_slice(&kc_q.i8s()[fq..fq + kq]);
+                    nvc_q.i8s_mut()[tq..tq + kq].copy_from_slice(&vc_q.i8s()[fq..fq + kq]);
+                    nkc_s.f32s_mut()[ts..ts + ks].copy_from_slice(&kc_s.f32s()[fs..fs + ks]);
+                    nvc_s.f32s_mut()[ts..ts + ks].copy_from_slice(&vc_s.f32s()[fs..fs + ks]);
+                }
+                *kc_q = nkc_q;
+                *vc_q = nvc_q;
+                *kc_s = nkc_s;
+                *vc_s = nvc_s;
+            }
         }
-        self.kc = kc;
-        self.vc = vc;
         self.scores = Buf::new(dev, self.batch * m.heads * cap * 4).expect("Metal: attention scratch");
         self.cap = cap;
     }
@@ -1789,11 +1946,12 @@ impl MetalSeq {
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let now = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.kc, &self.vc, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.emb[0], &self.emb[1]]
+        let base: usize = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
-        (now, self.m.layers.len() * self.ctx * self.m.kv_heads * self.m.hd * 2 * 2)
+        let now = base + self.kv.bytes_now();
+        (now, self.kv.bytes_for_ctx(self.m.layers.len(), self.ctx, self.m.kv_heads, self.m.hd))
     }
 
     /// One token at `pos` in a step shared with the other generating sequences.
@@ -1872,7 +2030,8 @@ impl MetalSeq {
             .map(|r| {
                 // SAFETY: the other requesters are blocked until `done`; `me` is self.
                 let sq: &MetalSeq = if r.seq == me { &*self } else { unsafe { &*r.seq } };
-                Member { kc: sq.kc.obj.0, vc: sq.vc.obj.0, scores: sq.scores.obj.0, cap: sq.cap, pos: r.pos, lora: &sq.lora }
+                let (kc, vc) = sq.kv.f16_objs();
+                Member { kc, vc, scores: sq.scores.obj.0, cap: sq.cap, pos: r.pos, lora: &sq.lora }
             })
             .collect();
         for (t, r) in reqs.iter().enumerate() {
@@ -2105,6 +2264,70 @@ impl MetalSeq {
             }
 
             e.class(2);
+            match &self.kv {
+                KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                    let q_layer_bytes = self.cap * kvd;
+                    let s_layer_bytes = self.cap * m.kv_heads * 4;
+                    e.pipeline(&m.pipes.rope_store_i8);
+                    e.buf(0, &self.q, 0);
+                    e.buf(1, &self.kt, 0);
+                    e.buf(2, &self.vt, 0);
+                    e.buf(3, kc_q, li * q_layer_bytes);
+                    e.buf(4, vc_q, li * q_layer_bytes);
+                    e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, self.tab_off);
+                    e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
+                    e.buf(7, kc_s, li * s_layer_bytes);
+                    e.buf(8, vc_s, li * s_layer_bytes);
+                    e.dispatch((m.heads, n, 1), (32, 1, 1));
+
+                    e.class(3);
+                    e.buf(0, &self.q, 0);
+                    e.buf(1, kc_q, li * q_layer_bytes);
+                    e.buf(2, vc_q, li * q_layer_bytes);
+                    e.buf(3, &self.scores, 0);
+                    e.buf(4, &self.att, 0);
+                    let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: m.attn_scale, ntok: n as u32 };
+                    e.args(5, &att);
+                    e.buf(6, kc_s, li * s_layer_bytes);
+                    e.buf(7, vc_s, li * s_layer_bytes);
+                    match &m.pipes.attend_tile_i8 {
+                        _ if self.exact_now && n > 1 => {
+                            for t in 0..n {
+                                let p = pos + t;
+                                let a1 = AttArgs { pos0: p as u32, ntok: 1, ..att };
+                                e.buf(0, &self.q, t * m.heads * hd * 4);
+                                e.buf(4, &self.att, t * m.heads * hd * 4);
+                                e.args(5, &a1);
+                                if p + 1 > DCH_I8 && hd % 32 == 0 && hd <= 128 && self.split {
+                                    let part_pipe = if m.heads / m.kv_heads == 3 { &m.pipes.attend_part_i8_g3 } else { &m.pipes.attend_part_i8 };
+                                    e.pipeline(part_pipe);
+                                    e.dispatch((m.kv_heads, (p + 1).div_ceil(DCH_I8), 1), (256, 1, 1));
+                                    e.pipeline(&m.pipes.attend_join_i8);
+                                    e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                                } else {
+                                    e.pipeline(&m.pipes.attend_i8);
+                                    e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                                }
+                            }
+                        }
+                        Some(p) if n >= 16 && (hd == 64 || hd == 128) => {
+                            e.pipeline(&p[(hd == 128) as usize]);
+                            e.dispatch((m.heads, n.div_ceil(32), 1), (32, 4, 1));
+                        }
+                        _ if n == 1 && pos + 1 > DCH_I8 && hd % 32 == 0 && hd <= 128 && self.split => {
+                            let part_pipe = if m.heads / m.kv_heads == 3 { &m.pipes.attend_part_i8_g3 } else { &m.pipes.attend_part_i8 };
+                            e.pipeline(part_pipe);
+                            e.dispatch((m.kv_heads, (pos + 1).div_ceil(DCH_I8), 1), (256, 1, 1));
+                            e.pipeline(&m.pipes.attend_join_i8);
+                            e.dispatch((m.heads, 1, 1), (256, 1, 1));
+                        }
+                        _ => {
+                            e.pipeline(&m.pipes.attend_i8);
+                            e.dispatch((m.heads, n, 1), (256, 1, 1));
+                        }
+                    }
+                }
+                KvCache::F16 { kc, vc } => {
             e.pipeline(&m.pipes.rope_store);
             let batched = match &m.pipes.members {
                 Some(p) if self.members.len() <= 4 => Some(p),
@@ -2151,8 +2374,8 @@ impl MetalSeq {
             e.buf(0, &self.q, 0);
             e.buf(1, &self.kt, 0);
             e.buf(2, &self.vt, 0);
-            e.buf(3, &self.kc, li * layer_bytes);
-            e.buf(4, &self.vc, li * layer_bytes);
+            e.buf(3, kc, li * layer_bytes);
+            e.buf(4, vc, li * layer_bytes);
             e.buf(5, if self.set == 0 { &self.tab } else { &self.tab2 }, self.tab_off);
             e.args(6, &RopeArgs { heads: m.heads as u32, kv_heads: m.kv_heads as u32, hd: hd as u32, rot: m.rot as u32, neox: m.neox as u32, pos0: pos as u32, kvd: kvd as u32, pad: 0 });
             e.dispatch(((m.heads * hd / 2).div_ceil(32), n, 1), (32, 1, 1));
@@ -2161,8 +2384,8 @@ impl MetalSeq {
             e.class(3);
             e.pipeline(&m.pipes.attend);
             e.buf(0, &self.q, 0);
-            e.buf(1, &self.kc, li * layer_bytes);
-            e.buf(2, &self.vc, li * layer_bytes);
+            e.buf(1, kc, li * layer_bytes);
+            e.buf(2, vc, li * layer_bytes);
             e.buf(3, &self.scores, 0);
             e.buf(4, &self.att, 0);
             let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: m.attn_scale, ntok: n as u32 };
@@ -2241,6 +2464,8 @@ impl MetalSeq {
                     e.dispatch((m.heads, 1, 1), (256, 1, 1));
                 }
                 _ => e.dispatch((m.heads, n, 1), (256, 1, 1)),
+            }
+                }
             }
 
             e.class(4);
@@ -2463,12 +2688,24 @@ impl Accel for MetalSeq {
 
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
         self.settle();
-        let kvd = self.m.kv_heads * self.m.hd;
+        let (kv_heads, hd) = (self.m.kv_heads, self.m.hd);
+        let kvd = kv_heads * hd;
         let n = n.min(self.cap);
-        for l in 0..self.m.layers.len() {
-            let at = l * self.cap * kvd;
-            k.extend_from_slice(&self.kc.u16s()[at..at + n * kvd]);
-            v.extend_from_slice(&self.vc.u16s()[at..at + n * kvd]);
+        match &self.kv {
+            KvCache::F16 { kc, vc } => {
+                for l in 0..self.m.layers.len() {
+                    let at = l * self.cap * kvd;
+                    k.extend_from_slice(&kc.u16s()[at..at + n * kvd]);
+                    v.extend_from_slice(&vc.u16s()[at..at + n * kvd]);
+                }
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                for l in 0..self.m.layers.len() {
+                    let (aq, as_) = (l * self.cap * kvd, l * self.cap * kv_heads);
+                    unpack_i8_to_f16(&kc_q.i8s()[aq..], &kc_s.f32s()[as_..], k, n, kv_heads, hd);
+                    unpack_i8_to_f16(&vc_q.i8s()[aq..], &vc_s.f32s()[as_..], v, n, kv_heads, hd);
+                }
+            }
         }
     }
 
@@ -2480,15 +2717,26 @@ impl Accel for MetalSeq {
         if l == 0 {
             self.settle();
         }
-        let kvd = self.m.kv_heads * self.m.hd;
+        let (kv_heads, hd) = (self.m.kv_heads, self.m.hd);
+        let kvd = kv_heads * hd;
         let n = n.min(self.cap);
-        let at = l * self.cap * kvd;
-        k.extend_from_slice(&self.kc.u16s()[at..at + n * kvd]);
-        v.extend_from_slice(&self.vc.u16s()[at..at + n * kvd]);
+        match &self.kv {
+            KvCache::F16 { kc, vc } => {
+                let at = l * self.cap * kvd;
+                k.extend_from_slice(&kc.u16s()[at..at + n * kvd]);
+                v.extend_from_slice(&vc.u16s()[at..at + n * kvd]);
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                let (aq, as_) = (l * self.cap * kvd, l * self.cap * kv_heads);
+                unpack_i8_to_f16(&kc_q.i8s()[aq..], &kc_s.f32s()[as_..], k, n, kv_heads, hd);
+                unpack_i8_to_f16(&vc_q.i8s()[aq..], &vc_s.f32s()[as_..], v, n, kv_heads, hd);
+            }
+        }
     }
 
     fn kv_restore_layer(&mut self, l: usize, n: usize, k: &[u16], v: &[u16]) {
-        let kvd = self.m.kv_heads * self.m.hd;
+        let (kv_heads, hd) = (self.m.kv_heads, self.m.hd);
+        let kvd = kv_heads * hd;
         if l == 0 {
             self.settle();
             // Room to go on as well (see `kv_restore`); nothing held is kept.
@@ -2496,24 +2744,45 @@ impl Accel for MetalSeq {
                 self.reserve((2 * n).clamp(n, self.ctx), 0);
             }
         }
-        let at = l * self.cap * kvd;
-        self.kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[..n * kvd]);
-        self.vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[..n * kvd]);
+        match &mut self.kv {
+            KvCache::F16 { kc, vc } => {
+                let at = l * self.cap * kvd;
+                kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[..n * kvd]);
+                vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[..n * kvd]);
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                let (aq, as_) = (l * self.cap * kvd, l * self.cap * kv_heads);
+                pack_f16_to_i8(&k[..n * kvd], &mut kc_q.i8s_mut()[aq..], &mut kc_s.f32s_mut()[as_..], n, kv_heads, hd);
+                pack_f16_to_i8(&v[..n * kvd], &mut vc_q.i8s_mut()[aq..], &mut vc_s.f32s_mut()[as_..], n, kv_heads, hd);
+            }
+        }
     }
 
     fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
         self.settle();
-        let kvd = self.m.kv_heads * self.m.hd;
+        let (kv_heads, hd) = (self.m.kv_heads, self.m.hd);
+        let kvd = kv_heads * hd;
         // Room to go on as well: sized for `n` alone, the next token would grow the
         // cache again and copy all `n` positions over a second time.
         if n >= self.cap {
             self.reserve((2 * n).clamp(n, self.ctx), 0);
         }
         let cap = self.cap;
-        for l in 0..self.m.layers.len() {
-            let (at, from) = (l * cap * kvd, l * saved_n * kvd);
-            self.kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[from..from + n * kvd]);
-            self.vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[from..from + n * kvd]);
+        match &mut self.kv {
+            KvCache::F16 { kc, vc } => {
+                for l in 0..self.m.layers.len() {
+                    let (at, from) = (l * cap * kvd, l * saved_n * kvd);
+                    kc.u16s_mut()[at..at + n * kvd].copy_from_slice(&k[from..from + n * kvd]);
+                    vc.u16s_mut()[at..at + n * kvd].copy_from_slice(&v[from..from + n * kvd]);
+                }
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                for l in 0..self.m.layers.len() {
+                    let (aq, as_, from) = (l * cap * kvd, l * cap * kv_heads, l * saved_n * kvd);
+                    pack_f16_to_i8(&k[from..from + n * kvd], &mut kc_q.i8s_mut()[aq..], &mut kc_s.f32s_mut()[as_..], n, kv_heads, hd);
+                    pack_f16_to_i8(&v[from..from + n * kvd], &mut vc_q.i8s_mut()[aq..], &mut vc_s.f32s_mut()[as_..], n, kv_heads, hd);
+                }
+            }
         }
     }
 }
