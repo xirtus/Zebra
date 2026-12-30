@@ -482,6 +482,11 @@ pub fn softmax(x: &mut [f32]) {
         // SAFETY: AVX2+FMA checked.
         return unsafe { crate::cpu::avx2::softmax(x) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::features().neon {
+        // SAFETY: NEON checked (baseline on AArch64, respects `force_scalar`).
+        return unsafe { crate::cpu::neon::softmax(x) };
+    }
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0;
     for v in x.iter_mut() {
@@ -592,6 +597,11 @@ pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     if crate::cpu::features().avx2_fma {
         // SAFETY: AVX2+FMA checked.
         return unsafe { crate::cpu::avx2::silu_mul(a, b) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::features().neon {
+        // SAFETY: NEON checked (baseline on AArch64, respects `force_scalar`).
+        return unsafe { crate::cpu::neon::silu_mul(a, b) };
     }
     for (a, b) in a.iter_mut().zip(b) {
         *a = silu(*a) * b;

@@ -994,6 +994,193 @@ pub mod neon {
         }
     }
 
+    /// Four `ops::exp` at once (same Cephes constants and underflow/overflow clamps).
+    #[inline(always)]
+    unsafe fn exp4(x: float32x4_t) -> float32x4_t {
+        let lo = vdupq_n_f32(-87.3);
+        let hi = vdupq_n_f32(88.7);
+        let under = vcltq_f32(x, lo);
+        let over = vcgtq_f32(x, hi);
+        let xc = vminq_f32(vmaxq_f32(x, lo), hi);
+        let n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5), xc, vdupq_n_f32(core::f32::consts::LOG2_E)));
+        let r = vfmsq_f32(xc, n, vdupq_n_f32(0.693_359_4));
+        let r = vfmsq_f32(r, n, vdupq_n_f32(-2.121_944_4e-4));
+        let z = vmulq_f32(r, r);
+        let mut p = vdupq_n_f32(1.987_569_1e-4);
+        for c in [1.398_199_9e-3f32, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+            p = vfmaq_f32(vdupq_n_f32(c), p, r);
+        }
+        let p = vaddq_f32(vfmaq_f32(r, p, z), vdupq_n_f32(1.0));
+        let e = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)));
+        let res = vmulq_f32(p, vreinterpretq_f32_s32(e));
+        let res = vbslq_f32(under, vdupq_n_f32(0.0), res);
+        vbslq_f32(over, vdupq_n_f32(f32::INFINITY), res)
+    }
+
+    /// `a[i] = silu(a[i]) * b[i]` with 2x unrolled NEON `exp4`.
+    pub unsafe fn silu_mul(a: &mut [f32], b: &[f32]) {
+        let n = a.len().min(b.len());
+        let one = vdupq_n_f32(1.0);
+        let ap = a.as_mut_ptr();
+        let bp = b.as_ptr();
+        let mut i = 0;
+        while i + 8 <= n {
+            let x0 = vld1q_f32(ap.add(i));
+            let x1 = vld1q_f32(ap.add(i + 4));
+            let s0 = vdivq_f32(x0, vaddq_f32(one, exp4(vnegq_f32(x0))));
+            let s1 = vdivq_f32(x1, vaddq_f32(one, exp4(vnegq_f32(x1))));
+            vst1q_f32(ap.add(i), vmulq_f32(s0, vld1q_f32(bp.add(i))));
+            vst1q_f32(ap.add(i + 4), vmulq_f32(s1, vld1q_f32(bp.add(i + 4))));
+            i += 8;
+        }
+        while i + 4 <= n {
+            let x = vld1q_f32(ap.add(i));
+            let s = vdivq_f32(x, vaddq_f32(one, exp4(vnegq_f32(x))));
+            vst1q_f32(ap.add(i), vmulq_f32(s, vld1q_f32(bp.add(i))));
+            i += 4;
+        }
+        while i < n {
+            *ap.add(i) = crate::ops::silu(*ap.add(i)) * *bp.add(i);
+            i += 1;
+        }
+    }
+
+    /// In-place softmax with NEON max reduction, 2x unrolled `exp4`, and scaled store.
+    pub unsafe fn softmax(x: &mut [f32]) {
+        let n = x.len();
+        if n == 0 {
+            return;
+        }
+        let xp = x.as_mut_ptr();
+        let mut m0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut m1 = m0;
+        let mut i = 0;
+        while i + 8 <= n {
+            m0 = vmaxq_f32(m0, vld1q_f32(xp.add(i)));
+            m1 = vmaxq_f32(m1, vld1q_f32(xp.add(i + 4)));
+            i += 8;
+        }
+        let mut max = vmaxvq_f32(vmaxq_f32(m0, m1));
+        while i < n {
+            max = max.max(*xp.add(i));
+            i += 1;
+        }
+        let mv = vdupq_n_f32(max);
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = acc0;
+        i = 0;
+        while i + 8 <= n {
+            let e0 = exp4(vsubq_f32(vld1q_f32(xp.add(i)), mv));
+            let e1 = exp4(vsubq_f32(vld1q_f32(xp.add(i + 4)), mv));
+            vst1q_f32(xp.add(i), e0);
+            vst1q_f32(xp.add(i + 4), e1);
+            acc0 = vaddq_f32(acc0, e0);
+            acc1 = vaddq_f32(acc1, e1);
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            let e = crate::ops::exp(*xp.add(i) - max);
+            *xp.add(i) = e;
+            sum += e;
+            i += 1;
+        }
+        let inv_s = 1.0 / sum;
+        let inv = vdupq_n_f32(inv_s);
+        i = 0;
+        while i + 8 <= n {
+            vst1q_f32(xp.add(i), vmulq_f32(vld1q_f32(xp.add(i)), inv));
+            vst1q_f32(xp.add(i + 4), vmulq_f32(vld1q_f32(xp.add(i + 4)), inv));
+            i += 8;
+        }
+        while i < n {
+            *xp.add(i) *= inv_s;
+            i += 1;
+        }
+    }
+
+    /// Rounds four floats with half away from zero, matching `quant::round`.
+    #[inline(always)]
+    unsafe fn round_away4(v: float32x4_t) -> int32x4_t {
+        let half = vreinterpretq_u32_f32(vdupq_n_f32(0.5));
+        let sign = vdupq_n_u32(0x8000_0000);
+        let h = vreinterpretq_f32_u32(vorrq_u32(half, vandq_u32(vreinterpretq_u32_f32(v), sign)));
+        vcvtq_s32_f32(vaddq_f32(v, h))
+    }
+
+    /// Bit-exact NEON Q8_K quantiser for one 256-element block (matches scalar and AVX-512).
+    ///
+    /// # Safety
+    /// `x` has 256 elements, `qs` 256, `sums` 16.
+    pub unsafe fn quantize_q8_k_block(x: &[f32], qs: &mut [i8], sums: &mut [i32]) -> f32 {
+        let p = x.as_ptr();
+        let mut am0 = vdupq_n_f32(0.0);
+        let mut am1 = am0;
+        let mut i = 0;
+        while i < QK_K {
+            am0 = vmaxq_f32(am0, vabsq_f32(vld1q_f32(p.add(i))));
+            am1 = vmaxq_f32(am1, vabsq_f32(vld1q_f32(p.add(i + 4))));
+            i += 8;
+        }
+        let amax = vmaxvq_f32(vmaxq_f32(am0, am1));
+        if amax == 0.0 {
+            qs[..QK_K].fill(0);
+            sums[..16].fill(0);
+            return 0.0;
+        }
+        let max = *x.iter().find(|v| v.abs() == amax).unwrap_or(&amax);
+        let iscale = -127.0 / max;
+        let is = vdupq_n_f32(iscale);
+        let cap = vdupq_n_s32(127);
+        let qp = qs.as_mut_ptr();
+        for g in 0..16 {
+            let base = g * 16;
+            let q0 = vminq_s32(round_away4(vmulq_f32(is, vld1q_f32(p.add(base)))), cap);
+            let q1 = vminq_s32(round_away4(vmulq_f32(is, vld1q_f32(p.add(base + 4)))), cap);
+            let q2 = vminq_s32(round_away4(vmulq_f32(is, vld1q_f32(p.add(base + 8)))), cap);
+            let q3 = vminq_s32(round_away4(vmulq_f32(is, vld1q_f32(p.add(base + 12)))), cap);
+            let s01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            let s23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            vst1q_s8(qp.add(base), vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+            sums[g] = vaddvq_s32(vaddq_s32(vaddq_s32(q0, q1), vaddq_s32(q2, q3)));
+        }
+        1.0 / iscale
+    }
+
+    /// Bit-exact NEON Q8_0 quantiser for one 32-element block (matches scalar `quantize_q8_0`).
+    ///
+    /// # Safety
+    /// `x` has 32 elements, `qs` 32.
+    pub unsafe fn quantize_q8_0_block(x: &[f32], qs: &mut [i8]) -> (f32, i32) {
+        let p = x.as_ptr();
+        let mut am0 = vdupq_n_f32(0.0);
+        let mut am1 = am0;
+        let mut i = 0;
+        while i < QK {
+            am0 = vmaxq_f32(am0, vabsq_f32(vld1q_f32(p.add(i))));
+            am1 = vmaxq_f32(am1, vabsq_f32(vld1q_f32(p.add(i + 4))));
+            i += 8;
+        }
+        let amax = vmaxvq_f32(vmaxq_f32(am0, am1));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let idv = vdupq_n_f32(id);
+        let qp = qs.as_mut_ptr();
+        let mut s_acc = vdupq_n_s32(0);
+        for half in 0..2 {
+            let base = half * 16;
+            let q0 = round_away4(vmulq_f32(vld1q_f32(p.add(base)), idv));
+            let q1 = round_away4(vmulq_f32(vld1q_f32(p.add(base + 4)), idv));
+            let q2 = round_away4(vmulq_f32(vld1q_f32(p.add(base + 8)), idv));
+            let q3 = round_away4(vmulq_f32(vld1q_f32(p.add(base + 12)), idv));
+            let s01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            let s23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            vst1q_s8(qp.add(base), vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+            s_acc = vaddq_s32(s_acc, vaddq_s32(vaddq_s32(q0, q1), vaddq_s32(q2, q3)));
+        }
+        (crate::f16::f16_to_f32(crate::f16::f32_to_f16(d)), vaddvq_s32(s_acc))
+    }
+
     unsafe fn f32_dot(row: &[u8], x: &[f32]) -> f32 {
         let n = x.len().min(row.len() / 4);
         let p = row.as_ptr() as *const f32;
