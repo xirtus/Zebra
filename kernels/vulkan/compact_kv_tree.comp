@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// In-place ascending KV cache compaction for accepted draft-tree rows (F16 pairs
+// copied as uint words; requires no 16-bit storage extension).
+// One workgroup per layer copies base_pos + path[t] -> base_pos + t ascending with
+// a workgroup barrier between steps; safe with zero scratch because topological
+// ordering guarantees path[t] is strictly increasing and path[t] >= t.
+// Grid: layers x 1 x 1.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer KC { uint kc[]; };
+layout(set = 0, binding = 1, std430) buffer VC { uint vc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Path { uint path[]; };
+layout(push_constant) uniform P {
+    uint ctx;
+    uint kv_words;  // kv_dim / 2 (f16 pairs per position)
+    uint base_pos;
+    uint path_len;
+    uint off_words; // base uint offset before layer 0
+} p;
+
+void main() {
+    uint layer = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint layer_base = p.off_words + layer * p.ctx * p.kv_words;
+
+    for (uint t = 0u; t < p.path_len; ++t) {
+        uint idx = path[t];
+        if (idx != t) {
+            uint src = layer_base + (p.base_pos + idx) * p.kv_words;
+            uint dst = layer_base + (p.base_pos + t) * p.kv_words;
+            for (uint w = tid; w < p.kv_words; w += 256u) {
+                kc[dst + w] = kc[src + w];
+                vc[dst + w] = vc[src + w];
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+    }
+}

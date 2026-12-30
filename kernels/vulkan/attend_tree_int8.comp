@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Causal draft-tree attention over symmetric per-head int8 KV cache (prefix
+// 0..base_pos plus candidate slots base_pos + j where (nodes[t].ancestors >> j) & 1 != 0).
+// Requires no 16-bit storage extension. Grid: heads x k_nodes x 1.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KCQ { uint kc_q[]; };
+layout(set = 0, binding = 2, std430) readonly buffer KCS { float kc_s[]; };
+layout(set = 0, binding = 3, std430) readonly buffer VCQ { uint vc_q[]; };
+layout(set = 0, binding = 4, std430) readonly buffer VCS { float vc_s[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Nodes { uvec4 nodes[]; };
+layout(set = 0, binding = 6, std430) buffer S { float sc[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P {
+    uint head_dim;  // multiple of 4
+    uint group;
+    uint kv_heads;
+    uint base_pos;
+    uint k_nodes;
+    uint stride;    // >= base_pos + k_nodes
+    float scale;
+    uint q_off;     // uint offset to this layer's KCQ/VCQ start
+    uint s_off;     // float offset to this layer's KCS/VCS start
+} p;
+shared float red[256];
+
+bool is_visible(uint j, uint base_pos, uint mask) {
+    return j < base_pos || ((mask >> (j - base_pos)) & 1u) != 0u;
+}
+
+float unpack_i8(uint word, uint byte_idx) {
+    uint shift = (3u - byte_idx) * 8u;
+    return float(int(word << shift) >> 24);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint node_idx = gl_WorkGroupID.y;
+    if (p.head_dim == 0u || node_idx >= p.k_nodes) return;
+    uint heads = gl_NumWorkGroups.x;
+    uint kvh = h / p.group;
+    uint head_words = p.head_dim >> 2u;
+    uint qo = (node_idx * heads + h) * p.head_dim;
+    uint so = (node_idx * heads + h) * p.stride;
+    uint mask = nodes[node_idx].w;
+    uint n_tot = p.base_pos + p.k_nodes;
+
+    float m = -3.402823e38;
+    for (uint j = t; j < n_tot; j += 256u) {
+        if (!is_visible(j, p.base_pos, mask)) continue;
+        uint slot_h = j * p.kv_heads + kvh;
+        uint kj = p.q_off + slot_h * head_words;
+        float ks = kc_s[p.s_off + slot_h];
+        float s = 0.0;
+        for (uint wi = 0u; wi < head_words; ++wi) {
+            uint w = kc_q[kj + wi];
+            uint d0 = qo + wi * 4u;
+            s += q[d0]      * unpack_i8(w, 0u);
+            s += q[d0 + 1u] * unpack_i8(w, 1u);
+            s += q[d0 + 2u] * unpack_i8(w, 2u);
+            s += q[d0 + 3u] * unpack_i8(w, 3u);
+        }
+        s *= ks * p.scale;
+        sc[so + j] = s;
+        m = max(m, s);
+    }
+    red[t] = m;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    m = red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint j = t; j < n_tot; j += 256u) {
+        if (!is_visible(j, p.base_pos, mask)) continue;
+        float e = exp(sc[so + j] - m);
+        sc[so + j] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) red[t] += red[t + k];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    barrier();
+
+    for (uint d = t; d < p.head_dim; d += 256u) {
+        uint wi = d >> 2u;
+        uint bi = d & 3u;
+        float acc = 0.0;
+        for (uint j = 0u; j < n_tot; ++j) {
+            if (!is_visible(j, p.base_pos, mask)) continue;
+            uint slot_h = j * p.kv_heads + kvh;
+            float vs = vc_s[p.s_off + slot_h];
+            uint w = vc_q[p.q_off + slot_h * head_words + wi];
+            acc += sc[so + j] * (unpack_i8(w, bi) * vs);
+        }
+        o[qo + d] = acc * inv;
+    }
+}

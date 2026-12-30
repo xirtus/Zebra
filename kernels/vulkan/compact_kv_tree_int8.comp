@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// In-place ascending KV cache compaction for accepted draft-tree rows in symmetric
+// per-head int8 KV layout. One workgroup per layer copies base_pos + path[t] ->
+// base_pos + t ascending with a barrier between steps (safe because path[t] >= t
+// and strictly increasing under topological ordering). Grid: layers x 1 x 1.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer KCQ { uint kc_q[]; };
+layout(set = 0, binding = 1, std430) buffer KCS { float kc_s[]; };
+layout(set = 0, binding = 2, std430) buffer VCQ { uint vc_q[]; };
+layout(set = 0, binding = 3, std430) buffer VCS { float vc_s[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Path { uint path[]; };
+layout(push_constant) uniform P {
+    uint ctx;
+    uint kv_heads;
+    uint head_dim;  // multiple of 4
+    uint base_pos;
+    uint path_len;
+    uint q_off;     // base uint offset before layer 0 in KCQ/VCQ
+    uint s_off;     // base float offset before layer 0 in KCS/VCS
+} p;
+
+void main() {
+    uint layer = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint kv_words = p.kv_heads * (p.head_dim >> 2u);
+    uint layer_q = p.q_off + layer * p.ctx * kv_words;
+    uint layer_s = p.s_off + layer * p.ctx * p.kv_heads;
+
+    for (uint t = 0u; t < p.path_len; ++t) {
+        uint idx = path[t];
+        if (idx != t) {
+            uint src_q = layer_q + (p.base_pos + idx) * kv_words;
+            uint dst_q = layer_q + (p.base_pos + t) * kv_words;
+            for (uint w = tid; w < kv_words; w += 256u) {
+                kc_q[dst_q + w] = kc_q[src_q + w];
+                vc_q[dst_q + w] = vc_q[src_q + w];
+            }
+            uint src_s = layer_s + (p.base_pos + idx) * p.kv_heads;
+            uint dst_s = layer_s + (p.base_pos + t) * p.kv_heads;
+            for (uint h = tid; h < p.kv_heads; h += 256u) {
+                kc_s[dst_s + h] = kc_s[src_s + h];
+                vc_s[dst_s + h] = vc_s[src_s + h];
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+    }
+}

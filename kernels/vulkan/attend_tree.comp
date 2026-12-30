@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Causal draft-tree attention over f16 KV cache (prefix 0..base_pos plus candidate
+// slots base_pos + j where (nodes[t].ancestors >> j) & 1 != 0). One workgroup of 256
+// per (query head, tree node). Grid: heads x k_nodes x 1.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KC { float16_t kc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VC { float16_t vc[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Nodes { uvec4 nodes[]; };
+layout(set = 0, binding = 4, std430) buffer S { float sc[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P {
+    uint head_dim;
+    uint group;
+    uint kv_dim;
+    uint base_pos;
+    uint k_nodes;
+    uint stride;    // >= base_pos + k_nodes
+    float scale;
+    uint off;       // halves offset to this layer's cache start
+} p;
+shared float red[256];
+
+bool is_visible(uint j, uint base_pos, uint mask) {
+    return j < base_pos || ((mask >> (j - base_pos)) & 1u) != 0u;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint node_idx = gl_WorkGroupID.y;
+    if (node_idx >= p.k_nodes) return;
+    uint heads = gl_NumWorkGroups.x;
+    uint qo = (node_idx * heads + h) * p.head_dim;
+    uint ko = p.off + (h / p.group) * p.head_dim;
+    uint so = (node_idx * heads + h) * p.stride;
+    uint mask = nodes[node_idx].w;
+    uint n_tot = p.base_pos + p.k_nodes;
+
+    float m = -3.402823e38;
+    for (uint j = t; j < n_tot; j += 256u) {
+        if (!is_visible(j, p.base_pos, mask)) continue;
+        float s = 0.0;
+        uint kj = ko + j * p.kv_dim;
+        for (uint d = 0u; d < p.head_dim; ++d) s += q[qo + d] * float(kc[kj + d]);
+        s *= p.scale;
+        sc[so + j] = s;
+        m = max(m, s);
+    }
+    red[t] = m;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    m = red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint j = t; j < n_tot; j += 256u) {
+        if (!is_visible(j, p.base_pos, mask)) continue;
+        float e = exp(sc[so + j] - m);
+        sc[so + j] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (t < k) red[t] += red[t + k];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    barrier();
+
+    for (uint d = t; d < p.head_dim; d += 256u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < n_tot; ++j) {
+            if (!is_visible(j, p.base_pos, mask)) continue;
+            acc += sc[so + j] * float(vc[ko + j * p.kv_dim + d]);
+        }
+        o[qo + d] = acc * inv;
+    }
+}

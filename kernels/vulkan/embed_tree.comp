@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Batched embedding lookup for a flat topological draft tree (VerifyNode[]):
+// node t (gl_WorkGroupID.y) embeds row `nodes[t].token` into x[t * cols .. +cols],
+// scaled by `scale` (Model::cfg.embed_scale). Matches embed_row.comp formats
+// (Q4_K, Q6_K, A4_64, Affine, F16, F32). Grid: ceil(cols / 256) x k_nodes x 1.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Emb { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Nodes { uvec4 nodes[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer X { float x[]; };
+// kind: 0 Q4_K, 1 Q6_K, 2 A4_64, 3 Affine, 4 F16, 5 F32.
+// head (Affine only): 0 f16, 1 bf16, 2 f32 (zebra::quant::Head).
+layout(push_constant) uniform P {
+    uint cols;
+    uint kind;
+    uint bits;
+    uint group;
+    uint head;
+    float scale;
+    uint k_nodes;
+} p;
+
+uint byte_at(uint b) {
+    return (w[b >> 2] >> ((b & 3u) * 8u)) & 0xffu;
+}
+
+uint byte_in(uint base_word, uint b) {
+    return (w[base_word + (b >> 2)] >> ((b & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (e >= p.cols || t >= p.k_nodes) return;
+    uint row = nodes[t].x;
+    float val = 0.0;
+    if (p.kind == 0u) {
+        uint nb = p.cols >> 8;
+        uint blk = e >> 8, within = e & 255u;
+        uint j = within >> 6, hi = (within >> 5) & 1u, l = within & 31u;
+        uint base = (row * nb + blk) * 36u;
+        vec2 dm = unpackHalf2x16(w[base]);
+        uint is = 2u * j + hi;
+        uint sc, mn;
+        if (is < 4u) {
+            sc = byte_in(base, 4u + is) & 63u;
+            mn = byte_in(base, 8u + is) & 63u;
+        } else {
+            sc = (byte_in(base, 8u + is) & 0xfu) | ((byte_in(base, is) >> 6) << 4);
+            mn = (byte_in(base, 8u + is) >> 4) | ((byte_in(base, 4u + is) >> 6) << 4);
+        }
+        uint qb = byte_in(base, 16u + 32u * j + l);
+        uint q = hi == 1u ? (qb >> 4) : (qb & 0xfu);
+        val = dm.x * float(sc) * float(q) - dm.y * float(mn);
+    } else if (p.kind == 1u) {
+        uint nb = p.cols >> 8;
+        uint blk = e >> 8, within = e & 255u;
+        uint n = within >> 7, r = within & 127u;
+        uint qidx = r >> 5, l = r & 31u, is = l >> 4;
+        uint base = (row * nb + blk) * 210u;
+        float d = unpackHalf2x16(byte_at(base + 208u) | (byte_at(base + 209u) << 8)).x;
+        uint ql = base + 64u * n + l + (qidx & 1u) * 32u;
+        uint qh = base + 128u + 32u * n + l;
+        uint sc = base + 192u + 8u * n + is + 2u * qidx;
+        uint qb = byte_at(ql), hb = byte_at(qh);
+        uint lo = qidx >= 2u ? (qb >> 4) : (qb & 0xfu);
+        uint hi = (hb >> (2u * qidx)) & 3u;
+        float q = float(int(lo | (hi << 4)) - 32);
+        float s = float(int(byte_at(sc) << 24) >> 24);
+        val = d * s * q;
+    } else if (p.kind == 2u) {
+        uint nb = p.cols >> 6;
+        uint blk = e >> 6, within = e & 63u;
+        uint base = (row * nb + blk) * 9u;
+        vec2 sb = unpackHalf2x16(w[base]);
+        uint qb = byte_in(base + 1u, within >> 1);
+        uint q = (qb >> (4u * (within & 1u))) & 0xfu;
+        val = sb.x * float(q) + sb.y;
+    } else if (p.kind == 3u) {
+        uint nb = p.cols / p.group;
+        uint blk = e / p.group, within = e - blk * p.group;
+        uint hw = p.head == 2u ? 2u : 1u;
+        uint bw = hw + ((p.group * p.bits) >> 5);
+        uint base = (row * nb + blk) * bw;
+        float scale, bias;
+        if (p.head == 2u) {
+            scale = uintBitsToFloat(w[base]);
+            bias = uintBitsToFloat(w[base + 1u]);
+        } else if (p.head == 1u) {
+            scale = uintBitsToFloat(w[base] << 16);
+            bias = uintBitsToFloat(w[base] & 0xffff0000u);
+        } else {
+            vec2 sb = unpackHalf2x16(w[base]);
+            scale = sb.x;
+            bias = sb.y;
+        }
+        uint at = within * p.bits, i = at >> 5, sh = at & 31u;
+        uint q = w[base + hw + i] >> sh;
+        if (sh + p.bits > 32u) q |= w[base + hw + i + 1u] << (32u - sh);
+        q &= (1u << p.bits) - 1u;
+        val = scale * float(q) + bias;
+    } else if (p.kind == 4u) {
+        uint b = (row * p.cols + e) * 2u;
+        val = unpackHalf2x16(byte_at(b) | (byte_at(b + 1u) << 8)).x;
+    } else if (p.kind == 5u) {
+        val = uintBitsToFloat(w[row * p.cols + e]);
+    }
+    x[t * p.cols + e] = val * p.scale;
+}
