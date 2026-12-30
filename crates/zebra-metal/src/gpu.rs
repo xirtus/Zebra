@@ -15,6 +15,7 @@ use std::sync::Arc;
 use zebra::lora::{Adapter, Mount, Target};
 use zebra::model::{Accel, Ffn, GreedyBatchOutcome, Model, StepTiming, GREEDY_BATCH};
 use zebra::ops::{Mat, RopeKind};
+use zebra::tree::{validate_tree, TreeNode, MAX_TREE_NODES};
 
 /// A shared-storage Metal buffer and its CPU address.
 struct Buf {
@@ -216,8 +217,12 @@ struct Pipes {
     argmax: Obj,
     gather_q6k: Obj,
     gather_a4: Obj,
+    gather_q6k_tree: Obj,
+    gather_a4_tree: Obj,
     attend: Obj,
     attend_i8: Obj,
+    attend_tree: Obj,
+    attend_tree_i8: Obj,
     /// A prompt pass's attention on the Metal 4 matrix units: heads 64, 128 wide.
     attend_tile: Option<[Obj; 2]>,
     attend_tile_i8: Option<[Obj; 2]>,
@@ -403,8 +408,10 @@ pub struct MetalModel {
     parallel: std::sync::atomic::AtomicUsize,
     steps: Steps,
     /// The output matrix is the embedding table (Q6_K or A4), so the GPU can look
-    /// up the next token's embedding itself (greedy chain).
+    /// up the next token's embedding itself (greedy chain, greedy batch, verify_tree).
     tied: bool,
+    /// Same condition as `tied`, ignoring `ZEBRA_METAL_CHAIN=0` (for `verify_tree`).
+    has_tied_embed: bool,
     /// The adapters uploaded so far, by the adapter they came from; one whose
     /// adapter is gone is dropped at the next upload.
     adapters: std::sync::Mutex<Vec<(std::sync::Weak<Adapter>, Arc<GpuAdapter>)>>,
@@ -632,8 +639,13 @@ impl MetalModel {
                     let at = 2 * m.layers.len() * d;
                     n[at..at + d].copy_from_slice(&m.out_norm);
                 }
+                let has_tied_embed = core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr())
+                    && m.output.ty == m.embed.ty
+                    && c.embed_scale == 1.0
+                    && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4);
                 Ok(Arc::new(MetalModel {
-                    tied: core::ptr::eq(m.output.data.as_ptr(), m.embed.data.as_ptr()) && m.output.ty == m.embed.ty && c.embed_scale == 1.0 && matches!(Kind::of(m.output.ty), Kind::Q6k | Kind::A4) && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
+                    tied: has_tied_embed && std::env::var("ZEBRA_METAL_CHAIN").as_deref() != Ok("0"),
+                    has_tied_embed,
                     parallel: std::sync::atomic::AtomicUsize::new(1),
                     steps: Steps::default(),
                     adapters: std::sync::Mutex::new(Vec::new()),
@@ -863,8 +875,12 @@ impl Pipes {
             argmax: pipe("argmax")?,
             gather_q6k: pipe("gather_q6k")?,
             gather_a4: pipe("gather_a4")?,
+            gather_q6k_tree: pipe("gather_q6k_tree")?,
+            gather_a4_tree: pipe("gather_a4_tree")?,
             attend: pipe("attend")?,
             attend_i8: pipe("attend_i8")?,
+            attend_tree: pipe("attend_tree")?,
+            attend_tree_i8: pipe("attend_tree_i8")?,
             attend_part: pipe("attend_part")?,
             attend_part_i8: pipe("attend_part_i8")?,
             attend_part_i8_g3: pipe("attend_part_i8_g3")?,
@@ -1048,6 +1064,8 @@ pub struct MetalSeq {
     logits2: Buf,
     tok: Buf,
     batch_toks: Buf,
+    tree_buf: Buf,
+    tree_now: bool,
     greedy_batch_on: bool,
     timing_on: bool,
     timing: StepTiming,
@@ -1469,6 +1487,8 @@ impl MetalSeq {
             logits2: f(m.vocab)?,
             tok: Buf::new(dev, 16)?,
             batch_toks: Buf::new(dev, (GREEDY_BATCH + 1) * 4)?,
+            tree_buf: Buf::new(dev, MAX_TREE_NODES * std::mem::size_of::<TreeNode>())?,
+            tree_now: false,
             greedy_batch_on: std::env::var("ZEBRA_METAL_GREEDY_BATCH").as_deref() != Ok("0"),
             timing_on: false,
             timing: StepTiming::default(),
@@ -1916,6 +1936,33 @@ impl MetalSeq {
         }
     }
 
+    /// Fills the active rope table for draft-tree node `t` using `pos + nodes[t].depth`.
+    fn fill_tab_tree(&mut self, pos: usize, nodes: &[TreeNode]) {
+        let (rot, hd, freqs) = (self.m.rot, self.m.hd, &self.m.freqs);
+        let tab = if self.set == 0 { self.tab.f32s_mut() } else { self.tab2.f32s_mut() };
+        let pairs = rot / 2;
+        for (t, node) in nodes.iter().enumerate() {
+            let p_f = (pos + node.depth as usize) as f32;
+            let row = &mut tab[t * hd..t * hd + pairs * 2];
+            for (p, &freq) in freqs[..pairs].iter().enumerate() {
+                let (s, c) = ((p_f * freq) as f64).sin_cos();
+                row[p * 2] = c as f32;
+                row[p * 2 + 1] = s as f32;
+            }
+        }
+    }
+
+    /// Gathers all `n` draft-tree node embeddings from the tied output/embed matrix on GPU.
+    fn encode_gather_tree(&self, e: &Enc<'_>, n: usize) {
+        let out = &self.m.output;
+        e.pipeline(if out.kind == Kind::A4 { &self.m.pipes.gather_a4_tree } else { &self.m.pipes.gather_q6k_tree });
+        e.buf(0, &out.buf, 0);
+        e.buf(1, &self.tree_buf, 0);
+        e.buf(2, &self.x, 0);
+        e.args(3, &GatherArgs { cols: out.cols as u32, row_words: out.kind.row_words(out.cols) as u32 });
+        e.dispatch((n, 1, 1), (256, 1, 1));
+    }
+
     /// The first largest logit of `self.logits` into `tok_buf` at `tok_off`.
     fn encode_argmax_at(&self, e: &Enc<'_>, tok_buf: &Buf, tok_off: usize) {
         e.pipeline(&self.m.pipes.argmax);
@@ -1946,7 +1993,7 @@ impl MetalSeq {
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let base: usize = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.emb[0], &self.emb[1]]
+        let base: usize = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.tree_buf, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
@@ -2291,6 +2338,11 @@ impl MetalSeq {
                     e.buf(6, kc_s, li * s_layer_bytes);
                     e.buf(7, vc_s, li * s_layer_bytes);
                     match &m.pipes.attend_tile_i8 {
+                        _ if self.tree_now => {
+                            e.pipeline(&m.pipes.attend_tree_i8);
+                            e.buf(8, &self.tree_buf, 0);
+                            e.dispatch((m.heads, n, 1), (256, 1, 1));
+                        }
                         _ if self.exact_now && n > 1 => {
                             for t in 0..n {
                                 let p = pos + t;
@@ -2391,6 +2443,11 @@ impl MetalSeq {
             let att = AttArgs { heads: m.heads as u32, group: (m.heads / m.kv_heads) as u32, hd: hd as u32, kvd: kvd as u32, pos0: pos as u32, ctx: self.cap as u32, scale: m.attn_scale, ntok: n as u32 };
             e.args(5, &att);
             match &m.pipes.attend_tile {
+                _ if self.tree_now => {
+                    e.pipeline(&m.pipes.attend_tree);
+                    e.buf(8, &self.tree_buf, 0);
+                    e.dispatch((m.heads, n, 1), (256, 1, 1));
+                }
                 // Exact drafting's check pass: each token exactly as a one-token pass at
                 // its position would do it.
                 // Several sequences, every one past one chunk: one dispatch for all.
@@ -2672,6 +2729,105 @@ impl Accel for MetalSeq {
 
     fn take_timing(&mut self) -> StepTiming {
         std::mem::take(&mut self.timing)
+    }
+
+    fn verify_tree(&mut self, pos: usize, nodes: &[TreeNode], all: &mut [f32]) -> bool {
+        let n = nodes.len();
+        if !self.m.has_tied_embed
+            || self.m.hd % 4 != 0
+            || self.m.hd > 128
+            || n == 0
+            || n > MAX_TREE_NODES
+            || n > self.batch
+            || pos + n > self.ctx
+            || self.profile.is_some()
+            || !self.members.is_empty()
+            || self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) > 1
+            || validate_tree(nodes).is_err()
+        {
+            return false;
+        }
+        let vocab = self.m.vocab;
+        assert_eq!(all.len(), n * vocab, "verify_tree output buffer length mismatch");
+        self.settle();
+        self.reserve(pos + n, pos);
+        if self.logits.len < n * vocab * 4 {
+            self.logits = Buf::new(self.m.dev.0, self.batch.max(n) * vocab * 4).expect("Metal: logits buffer");
+        }
+        // Upload flat topological TreeNode array (<= 512 B).
+        let bytes_len = n * std::mem::size_of::<TreeNode>();
+        // SAFETY: `TreeNode` is `#[repr(C)]` plain integers and fits in `tree_buf`.
+        let src = unsafe { std::slice::from_raw_parts(nodes.as_ptr() as *const u8, bytes_len) };
+        self.tree_buf.bytes_mut()[..bytes_len].copy_from_slice(src);
+        self.exact_now = self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
+        self.set = 0;
+        self.tab_off = 0;
+        self.fill_tab_tree(pos, nodes);
+        self.tree_now = true;
+        objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            self.encode_gather_tree(&e, n);
+            self.encode(&e, pos, n, true, false);
+            let cb = e.commit();
+            wait(&cb, &m.sels);
+        });
+        self.tree_now = false;
+        self.exact_now = false;
+        all.copy_from_slice(&self.logits.f32s()[..n * vocab]);
+        true
+    }
+
+    fn kv_compact_tree(&mut self, pos: usize, path: &[usize]) {
+        self.settle();
+        let mut prev: Option<usize> = None;
+        for (t, &idx) in path.iter().enumerate() {
+            assert!(idx >= t, "kv_compact_tree: path[{t}]={idx} violates path[t] >= t");
+            if let Some(p) = prev {
+                assert!(idx > p, "kv_compact_tree: path must be strictly increasing");
+            }
+            assert!(pos + idx < self.cap, "kv_compact_tree: slot out of bounds");
+            prev = Some(idx);
+        }
+        let layers = self.m.layers.len();
+        let kv_heads = self.m.kv_heads;
+        let kvd = kv_heads * self.m.hd;
+        let cap = self.cap;
+        match &mut self.kv {
+            KvCache::F16 { kc, vc } => {
+                for l in 0..layers {
+                    let base = l * cap * kvd;
+                    for (t, &idx) in path.iter().enumerate() {
+                        if idx == t {
+                            continue;
+                        }
+                        let src = base + (pos + idx) * kvd;
+                        let dst = base + (pos + t) * kvd;
+                        kc.u16s_mut().copy_within(src..src + kvd, dst);
+                        vc.u16s_mut().copy_within(src..src + kvd, dst);
+                    }
+                }
+            }
+            KvCache::I8 { kc_q, vc_q, kc_s, vc_s } => {
+                for l in 0..layers {
+                    let bq = l * cap * kvd;
+                    let bs = l * cap * kv_heads;
+                    for (t, &idx) in path.iter().enumerate() {
+                        if idx == t {
+                            continue;
+                        }
+                        let sq = bq + (pos + idx) * kvd;
+                        let dq = bq + (pos + t) * kvd;
+                        kc_q.i8s_mut().copy_within(sq..sq + kvd, dq);
+                        vc_q.i8s_mut().copy_within(sq..sq + kvd, dq);
+                        let ss = bs + (pos + idx) * kv_heads;
+                        let ds = bs + (pos + t) * kv_heads;
+                        kc_s.f32s_mut().copy_within(ss..ss + kv_heads, ds);
+                        vc_s.f32s_mut().copy_within(ss..ss + kv_heads, ds);
+                    }
+                }
+            }
+        }
     }
 
     /// Passes committed ahead ran with the set before: they are finished and
