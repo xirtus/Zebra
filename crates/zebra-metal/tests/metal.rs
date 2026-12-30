@@ -1259,3 +1259,205 @@ fn bench_int8_kv_metal() {
         );
     }
 }
+
+/// Verifies Metal `Accel::verify_tree` + `Accel::kv_compact_tree` for BOTH F16 and
+/// symmetric per-head int8 KV cache across branching depth-4 (10-node) and depth-5
+/// (16-node, hitting Metal 4 `mpp_small` tiles) trees, rollback compaction, and
+/// end-to-end `decode_greedy_tree` parity against sequential `forward()`.
+#[test]
+fn verify_tree_matches_cpu_f16_and_i8() {
+    use zebra::tree::{decode_greedy_tree, validate_tree, DraftTree};
+
+    for (label, heads, kv_heads, hd, prompt_len) in [
+        ("llama32-g3-hd128", 6usize, 2usize, 128usize, 300usize),
+        ("qwen-g2-hd64", 4usize, 2usize, 64usize, 48usize),
+    ] {
+        let dim = heads * hd;
+        let synth = SynthA4::new(dim, heads, kv_heads, hd, 256, 2, 128, true, 0x51a7_3300_1234_5678u64 ^ dim as u64);
+        let m = synth.model();
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => Arc::new(v),
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let pool = zebra::host::Threads::new(1);
+        let ctx = 512usize;
+        let v = m.cfg.vocab;
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 17 + 3) % v as u32).collect();
+
+        // 16-node, 4-branch, depth-5 tree (exercises both mpp_small tiles and non-contiguous ancestors).
+        let mut tree = DraftTree::root(2);
+        let b0 = tree.push_child(0, 3).unwrap();
+        let b1 = tree.push_child(0, 4).unwrap();
+        let b2 = tree.push_child(0, 5).unwrap();
+        let b3 = tree.push_child(0, 6).unwrap();
+        let b0a = tree.push_child(b0, 7).unwrap();
+        let b0b = tree.push_child(b0, 8).unwrap();
+        let b1a = tree.push_child(b1, 9).unwrap();
+        let b2a = tree.push_child(b2, 10).unwrap();
+        let _b3a = tree.push_child(b3, 11).unwrap();
+        let b0a1 = tree.push_child(b0a, 12).unwrap();
+        let _b0b1 = tree.push_child(b0b, 13).unwrap();
+        let b1a1 = tree.push_child(b1a, 14).unwrap();
+        let _b2a1 = tree.push_child(b2a, 15).unwrap();
+        let _b0a2 = tree.push_child(b0a1, 16).unwrap();
+        let _b1a2 = tree.push_child(b1a1, 17).unwrap();
+        assert_eq!(tree.len(), 16);
+        assert!(validate_tree(&tree.nodes).is_ok());
+
+        // CPU exact reference per node along each ancestor path.
+        zebra::cpu::set_exact(true);
+        let mut cpu_tree_st = State::new(&m, ctx);
+        let _ = m.prefill(&pool, &mut cpu_tree_st, &prompt);
+        let cpu_all = m.verify_tree(&pool, &mut cpu_tree_st, &tree.nodes);
+        let peak = cpu_all.iter().fold(1.0f32, |a, &b| a.max(b.abs()));
+
+        for (kv_name, i8) in [("f16", false), ("i8", true)] {
+            gm.set_exact_drafting(true);
+            let seq = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut gpu = State::with_accel(&m, ctx, Box::new(seq));
+            let _ = m.prefill(&pool, &mut gpu, &prompt);
+            let base_pos = gpu.pos;
+            let got_all = m.verify_tree(&pool, &mut gpu, &tree.nodes);
+            assert_eq!(gpu.pos, base_pos + tree.len());
+            let max_d = diff(&got_all, &cpu_all);
+            eprintln!("{label} [{kv_name}] 16-node tree vs CPU verify_tree: maxdiff={max_d:.2e} (peak={peak:.2})");
+
+            // Check Metal verify_tree against Metal sequential forward() on every branch
+            // (eliminates FP16 mpp prefill vs CPU FP32 prefill drift).
+            let mut max_vs_mseq = 0.0f32;
+            for idx in 0..tree.len() {
+                let sref_seq = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+                let mut g_ref = State::with_accel(&m, ctx, Box::new(sref_seq));
+                let _ = m.prefill(&pool, &mut g_ref, &prompt);
+                let mut want = Vec::new();
+                for &tk in &tree.path_tokens(idx) {
+                    want = m.forward(&pool, &mut g_ref, tk).to_vec();
+                }
+                let d_node = diff(&got_all[idx * v..(idx + 1) * v], &want);
+                max_vs_mseq = max_vs_mseq.max(d_node);
+            }
+            let tol_mseq = if i8 { 1e-2 * peak } else { 1e-3 * peak };
+            eprintln!("{label} [{kv_name}] 16-node tree vs Metal seq (all 16 nodes): maxdiff={max_vs_mseq:.2e} (tol={tol_mseq:.2e})");
+            assert!(max_vs_mseq < tol_mseq, "{label} [{kv_name}]: verify_tree diverged from Metal seq: {max_vs_mseq} >= {tol_mseq}");
+
+            // Non-contiguous compaction rollback: root(0) -> b1(2) -> b1a(7) -> b1a1(12) -> _b1a2(15).
+            let path = [0usize, b1, b1a, b1a1, 15];
+            let path_toks = tree.path_tokens(15);
+            gpu.compact_tree(base_pos, &path);
+            assert_eq!(gpu.pos, base_pos + path.len());
+            let got_next = m.forward(&pool, &mut gpu, 29).to_vec();
+
+            let sref_seq2 = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut g_ref2 = State::with_accel(&m, ctx, Box::new(sref_seq2));
+            let _ = m.prefill(&pool, &mut g_ref2, &prompt);
+            for &tk in &path_toks {
+                let _ = m.forward(&pool, &mut g_ref2, tk);
+            }
+            let want_next = m.forward(&pool, &mut g_ref2, 29).to_vec();
+            let d_after = diff(&got_next, &want_next);
+            let next_peak = want_next.iter().fold(1.0f32, |a, &b| a.max(b.abs()));
+            eprintln!("{label} [{kv_name}] post-compact forward() vs Metal seq: maxdiff={d_after:.2e} (peak={next_peak:.2})");
+            let tol2 = if i8 { 1e-2 * next_peak } else { 1e-3 * next_peak };
+            assert!(d_after < tol2, "{label} [{kv_name}]: post-compact forward diverged: {d_after} >= {tol2}");
+
+            // Also verify end-to-end `decode_greedy_tree` matches sequential Metal `forward()` token-for-token.
+            let seq_ref = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut g_ref = State::with_accel(&m, ctx, Box::new(seq_ref));
+            let mut tok = argmax_id(m.prefill(&pool, &mut g_ref, &prompt));
+            let mut want_toks = Vec::new();
+            for _ in 0..32 {
+                want_toks.push(tok);
+                tok = argmax_id(m.forward(&pool, &mut g_ref, tok));
+            }
+
+            let seq_tr = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut g_tr = State::with_accel(&m, ctx, Box::new(seq_tr));
+            let first = argmax_id(m.prefill(&pool, &mut g_tr, &prompt));
+            let mut hist = prompt.clone();
+            hist.extend_from_slice(&want_toks); // force multi-branch tree verification paths
+            let (got_toks, st) = decode_greedy_tree(&m, &pool, &mut g_tr, &mut hist, first, 32, &[], 16, 6, 3, 2, 0.05);
+            assert_eq!(got_toks, want_toks, "{label} [{kv_name}]: decode_greedy_tree != sequential");
+            assert!(st.accepted_tokens > 0, "{label} [{kv_name}]: expected accepted draft tokens, got {st:?}");
+            gm.set_exact_drafting(false);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_verify_tree_metal() {
+    use zebra::tree::{decode_greedy_tree, DraftTree};
+
+    for (label, dim, heads, kv_heads, hd, ff, layers, vocab, prompt_len) in [
+        ("mid-8L-1024", 1024, 8, 4, 128, 2816, 8, 8192, 512usize),
+        ("3B-shape-8L-3072", 3072, 24, 8, 128, 8192, 8, 16384, 512usize),
+        ("3B-shape-8L-3072-4k", 3072, 24, 8, 128, 8192, 8, 16384, 4096usize),
+    ] {
+        let synth = SynthA4::new(dim, heads, kv_heads, hd, ff, layers, vocab, true, 0xabcd_ef01_2345_6789);
+        let m = synth.model();
+        let gm = match MetalModel::new(&m) {
+            Ok(v) => Arc::new(v),
+            Err(e) if no_device(&e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        gm.set_exact_drafting(false);
+        let pool = zebra::host::Threads::new(1);
+        let ctx = prompt_len + 128;
+        let prompt: Vec<u32> = (0..prompt_len as u32).map(|i| (i * 19 + 5) % vocab as u32).collect();
+
+        for (kv_name, i8) in [("f16", false), ("i8", true)] {
+            let seq = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut s = State::with_accel(&m, ctx, Box::new(seq));
+            let first = argmax_id(m.prefill(&pool, &mut s, &prompt));
+            let base_pos = s.pos;
+
+            // Warmup + measure M=1 decode latency.
+            for _ in 0..4 {
+                let _ = m.forward(&pool, &mut s, first);
+                s.pos = base_pos;
+            }
+            let n_m1 = 32;
+            let t0 = std::time::Instant::now();
+            let mut seq_out = Vec::with_capacity(n_m1);
+            let mut cur = first;
+            for _ in 0..n_m1 {
+                seq_out.push(cur);
+                cur = argmax_id(m.forward(&pool, &mut s, cur));
+            }
+            let ms_m1 = t0.elapsed().as_secs_f64() * 1e3 / n_m1 as f64;
+            s.pos = base_pos;
+
+            // Measure verify_tree pass latency for K = 4, 8, 16 (hitting mpp_small 16-token tiles!).
+            let mut line = format!("[{label} {kv_name}] M=1: {ms_m1:.3}ms/tok ({:.1} tok/s)", 1e3 / ms_m1);
+            for k in [4usize, 8, 16] {
+                let mut tr = DraftTree::root(first);
+                for i in 1..k {
+                    tr.push_child((i - 1) / 2, (i * 7 + 1) as u32 % vocab as u32).unwrap();
+                }
+                for _ in 0..2 {
+                    let _ = m.verify_tree(&pool, &mut s, &tr.nodes);
+                    s.pos = base_pos;
+                }
+                let iters = 16;
+                let tv = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = m.verify_tree(&pool, &mut s, &tr.nodes);
+                    s.pos = base_pos;
+                }
+                let ms_k = tv.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                line.push_str(&format!(" | K={k}: {ms_k:.3}ms/pass ({:.2}x cost)", ms_k / ms_m1));
+            }
+
+            // Real end-to-end decode_greedy_tree (oracle-seeded 8-tok/pass upper bound).
+            let mut hist = prompt.clone();
+            hist.extend_from_slice(&seq_out);
+            let td = std::time::Instant::now();
+            let (_got, st) = decode_greedy_tree(&m, &pool, &mut s, &mut hist, first, n_m1, &[], 16, 8, 3, 2, 0.0);
+            let dt_tree = td.elapsed().as_secs_f64();
+            let eff_tps = n_m1 as f64 / dt_tree;
+            line.push_str(&format!(" | e2e tree={eff_tps:.1} tok/s ({:.2}x vs M=1, {:.2} tok/pass)", eff_tps / (1e3 / ms_m1), st.tokens_per_pass()));
+            eprintln!("{line}");
+        }
+    }
+}

@@ -932,6 +932,51 @@ kernel void gather_a4(const device uint* w [[buffer(0)]], const device uint* tok
     }
 }
 
+// Flat topological draft-tree node matching `zebra::tree::TreeNode` (16 B std430 ABI).
+struct TreeNode {
+    uint token;
+    int parent;
+    uint depth;
+    uint ancestors;
+};
+
+// Batched embedding gather for `TreeNode[tg.x].token` on tied Q6_K output/embed matrix.
+kernel void gather_q6k_tree(const device uint* w [[buffer(0)]], const device TreeNode* nodes [[buffer(1)]],
+                            device float* x [[buffer(2)]], constant GatherArgs& a [[buffer(3)]],
+                            uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    uint t = tg.x;
+    const device uint* row = w + nodes[t].token * a.row_words;
+    device float* dst = x + t * a.cols;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 256) * 53;
+        uint i = c % 256;
+        float d = as_type<float>(blk[0]);
+        int sc = int((blk[1 + i / 64] >> ((i / 16 % 4) * 8)) & 0xffu);
+        sc = sc > 127 ? sc - 256 : sc;
+        uint q = ((blk[5 + i / 8] >> (4 * (i % 8))) & 15u) | (((blk[37 + i / 16] >> (2 * (i % 16))) & 3u) << 4);
+        dst[c] = d * float(sc) * float(int(q) - 32);
+    }
+}
+
+// Batched embedding gather for `TreeNode[tg.x].token` on tied A4_64 output/embed matrix.
+kernel void gather_a4_tree(const device uint* w [[buffer(0)]], const device TreeNode* nodes [[buffer(1)]],
+                           device float* x [[buffer(2)]], constant GatherArgs& a [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    uint t = tg.x;
+    const device uint* row = w + nodes[t].token * a.row_words;
+    device float* dst = x + t * a.cols;
+    for (uint c = tix; c < a.cols; c += 256) {
+        const device uint* blk = row + (c / 64) * 9;
+        uint i = c % 64;
+        uint h = blk[0];
+        float sc = float(as_type<half>(ushort(h & 0xffffu)));
+        float bi = float(as_type<half>(ushort(h >> 16)));
+        dst[c] = sc * float((blk[1 + i / 8] >> (4 * (i % 8))) & 15u) + bi;
+    }
+}
+
 struct NormArgs {
     uint n;    // width
     float eps;
@@ -1743,6 +1788,126 @@ kernel void attend_join_m(device float* out [[buffer(4)]], constant AttArgs& a [
     b.pos0 = mb.pos0[t];
     b.ctx = mb.ctx[t];
     attend_join_impl<DCH>(PICK(t, sc0, sc1, sc2, sc3), out + t * a.heads * a.hd, b, tg, tix, sgi, lid, red, ws);
+}
+
+// Draft-tree masked attention (F16 or symmetric per-head int8 KV): one thread group
+// (256 threads = 8 SIMD groups) per (head, node). Attends unconditionally to prefix
+// `0..a.pos0` plus scratch slots `a.pos0 + c` where `(nodes[t].ancestors >> c) & 1 != 0`.
+// Online softmax in registers (exp2, zero sc[] buffer, no context-length limit).
+// Handles hd % 4 == 0 && hd <= 128.
+template <bool I8>
+static inline void attend_tree_impl(const device float* q, const device char* kc, const device char* vc,
+                                    const device float* kc_s, const device float* vc_s,
+                                    const device TreeNode* nodes, device float* out, constant AttArgs& a,
+                                    uint3 tg, uint sgi, uint lid,
+                                    threadgroup float* rm, threadgroup float* rl, threadgroup float4* ro) {
+    uint h = tg.x, t = tg.y;
+    uint kv_heads = a.heads / a.group;
+    uint kvh = h / a.group;
+    uint ko = kvh * a.hd;
+    uint qd = a.heads * a.hd;
+    bool active = (lid * 4) < a.hd;
+    float sc2 = a.scale * ATT_LOG2E;
+    float4 qr = active ? (*(const device float4*)(q + t * qd + h * a.hd + lid * 4)) * sc2 : float4(0.0f);
+    float4 acc = float4(0.0f);
+    float mm = -3.0e38f;
+    float ll = 0.0f;
+    uint mask = nodes[t].ancestors;
+
+    for (uint j = sgi; j < a.pos0; j += 8) {
+        float4 kv, vv;
+        float ks = 1.0f, vs = 1.0f;
+        if (I8) {
+            uint off = j * a.kvd + ko + lid * 4;
+            uint si = j * kv_heads + kvh;
+            kv = active ? float4(*(const device char4*)(kc + off)) : float4(0.0f);
+            vv = active ? float4(*(const device char4*)(vc + off)) : float4(0.0f);
+            ks = kc_s[si];
+            vs = vc_s[si];
+        } else {
+            uint off = j * a.kvd + ko + lid * 4;
+            kv = active ? float4(*(const device half4*)(((const device half*)kc) + off)) : float4(0.0f);
+            vv = active ? float4(*(const device half4*)(((const device half*)vc) + off)) : float4(0.0f);
+        }
+        float s = simd_sum(dot(qr, kv)) * (I8 ? ks : 1.0f);
+        float mn = max(mm, s), p = exp2(s - mn), al = exp2(mm - mn);
+        ll = ll * al + p;
+        acc = acc * al + vv * (I8 ? vs * p : p);
+        mm = mn;
+    }
+    for (uint c = sgi; c < a.ntok; c += 8) {
+        if (((mask >> c) & 1u) != 0u) {
+            uint j = a.pos0 + c;
+            float4 kv, vv;
+            float ks = 1.0f, vs = 1.0f;
+            if (I8) {
+                uint off = j * a.kvd + ko + lid * 4;
+                uint si = j * kv_heads + kvh;
+                kv = active ? float4(*(const device char4*)(kc + off)) : float4(0.0f);
+                vv = active ? float4(*(const device char4*)(vc + off)) : float4(0.0f);
+                ks = kc_s[si];
+                vs = vc_s[si];
+            } else {
+                uint off = j * a.kvd + ko + lid * 4;
+                kv = active ? float4(*(const device half4*)(((const device half*)kc) + off)) : float4(0.0f);
+                vv = active ? float4(*(const device half4*)(((const device half*)vc) + off)) : float4(0.0f);
+            }
+            float s = simd_sum(dot(qr, kv)) * (I8 ? ks : 1.0f);
+            float mn = max(mm, s), p = exp2(s - mn), al = exp2(mm - mn);
+            ll = ll * al + p;
+            acc = acc * al + vv * (I8 ? vs * p : p);
+            mm = mn;
+        }
+    }
+    if (lid == 0) {
+        rm[sgi] = mm;
+        rl[sgi] = ll;
+    }
+    ro[sgi * 32 + lid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0) {
+        float mx = -3.0e38f;
+        for (uint s = 0; s < 8; s++) {
+            if (rl[s] > 0.0f) {
+                mx = max(mx, rm[s]);
+            }
+        }
+        float sum = 0.0f;
+        float4 o = float4(0.0f);
+        for (uint s = 0; s < 8; s++) {
+            if (rl[s] > 0.0f) {
+                float w = exp2(rm[s] - mx);
+                sum += w * rl[s];
+                o += w * ro[s * 32 + lid];
+            }
+        }
+        if (active) {
+            *(device float4*)(out + t * qd + h * a.hd + lid * 4) = o * (1.0f / sum);
+        }
+    }
+}
+
+kernel void attend_tree(const device float* q [[buffer(0)]], const device half* kc [[buffer(1)]],
+                        const device half* vc [[buffer(2)]], device float* out [[buffer(4)]],
+                        constant AttArgs& a [[buffer(5)]], const device TreeNode* nodes [[buffer(8)]],
+                        uint3 tg [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]],
+                        uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float rm[8];
+    threadgroup float rl[8];
+    threadgroup float4 ro[256];
+    attend_tree_impl<false>(q, (const device char*)kc, (const device char*)vc, nullptr, nullptr, nodes, out, a, tg, sgi, lid, rm, rl, ro);
+}
+
+kernel void attend_tree_i8(const device float* q [[buffer(0)]], const device char* kc_q [[buffer(1)]],
+                           const device char* vc_q [[buffer(2)]], device float* out [[buffer(4)]],
+                           constant AttArgs& a [[buffer(5)]], const device float* kc_s [[buffer(6)]],
+                           const device float* vc_s [[buffer(7)]], const device TreeNode* nodes [[buffer(8)]],
+                           uint3 tg [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]],
+                           uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float rm[8];
+    threadgroup float rl[8];
+    threadgroup float4 ro[256];
+    attend_tree_impl<true>(q, kc_q, vc_q, kc_s, vc_s, nodes, out, a, tg, sgi, lid, rm, rl, ro);
 }
 
 // ---------------------------------------------------------------------------------
