@@ -456,6 +456,19 @@ pub fn quantize_q8_0(x: &[f32], out: &mut Q8) {
     out.d.clear();
     out.qs.clear();
     out.sums.clear();
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::features().neon && !crate::cpu::exact() {
+        out.qs.resize(nb * QK, 0);
+        out.d.reserve(nb);
+        out.sums.reserve(nb);
+        for (i, blk) in x.chunks_exact(QK).take(nb).enumerate() {
+            // SAFETY: NEON checked; each slice is one whole 32-element block.
+            let (d, s) = unsafe { crate::cpu::neon::quantize_q8_0_block(blk, &mut out.qs[i * QK..(i + 1) * QK]) };
+            out.d.push(d);
+            out.sums.push(s);
+        }
+        return;
+    }
     for blk in x.chunks_exact(QK).take(nb) {
         let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = amax / 127.0;
@@ -484,6 +497,19 @@ pub fn quantize_q8_k(x: &[f32], out: &mut Q8) {
         for (i, blk) in x.chunks_exact(QK_K).enumerate() {
             // SAFETY: AVX-512 checked; each slice is one whole block.
             let d = unsafe { crate::cpu::avx512::quantize_q8_k_block(blk, &mut out.qs[i * QK_K..(i + 1) * QK_K], &mut out.sums[i * 16..(i + 1) * 16]) };
+            out.d.push(d);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::cpu::features().neon && !crate::cpu::exact() {
+        let nb = x.len() / QK_K;
+        out.qs.resize(nb * QK_K, 0);
+        out.sums.resize(nb * 16, 0);
+        out.d.reserve(nb);
+        for (i, blk) in x.chunks_exact(QK_K).enumerate() {
+            // SAFETY: NEON checked; each slice is one whole 256-element block.
+            let d = unsafe { crate::cpu::neon::quantize_q8_k_block(blk, &mut out.qs[i * QK_K..(i + 1) * QK_K], &mut out.sums[i * 16..(i + 1) * 16]) };
             out.d.push(d);
         }
         return;
