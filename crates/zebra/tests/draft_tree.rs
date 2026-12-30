@@ -742,3 +742,60 @@ fn bench_suffix_tree_drafter() {
         st.tokens_per_pass(),
     );
 }
+
+#[test]
+fn ext31_deep_trunk_and_weak_root_cap() {
+    // 1. An unambiguous long verbatim match (20+ tokens) must extend up to full depth 31
+    //    without being preempted by stale bigram/trigram distractors in history.
+    let mut d = SuffixTreeDrafter::new(DraftTreeConfig {
+        max_nodes: MAX_TREE_NODES,
+        max_depth: MAX_TREE_NODES - 1,
+        ..DraftTreeConfig::default()
+    });
+    // Plant noisy bigram distractors matching the end of the repeated span.
+    for x in 500..506u32 {
+        d.extend(&[118, 119, x, x + 100]);
+    }
+    let verbatim: Vec<u32> = (100..160u32).collect();
+    d.extend(&verbatim);
+    // Repeat the first 20 tokens (100..120), probing 119 -> should lock onto 120..150 (depth 31!).
+    d.extend(&[999]);
+    d.extend(&verbatim[..19]);
+    let tree = d.build(verbatim[19], MAX_TREE_NODES, MAX_TREE_NODES - 1);
+    assert!(validate_tree(&tree.nodes).is_ok());
+    assert_eq!(tree.len(), MAX_TREE_NODES);
+    let max_depth = tree.nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+    assert!(
+        max_depth >= 24,
+        "expected EXT_CAP=31 trunk depth >= 24, got {max_depth}"
+    );
+    let deepest = tree
+        .nodes
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, n)| n.depth)
+        .unwrap()
+        .0;
+    let path = tree.path_tokens(deepest);
+    assert_eq!(
+        &path[..],
+        &verbatim[19..19 + path.len()],
+        "deep trunk diverged onto distractor"
+    );
+
+    // 2. Weak lone bigram match must stay capped to <= 8 nodes (fast n<=8 band) even when
+    //    max_nodes=32, while a >=4-gram match unlocks the full 32-node budget.
+    let mut w = SuffixTreeDrafter::new(DraftTreeConfig {
+        max_nodes: MAX_TREE_NODES,
+        max_depth: MAX_TREE_NODES - 1,
+        initial_budget: MAX_TREE_NODES,
+        ..DraftTreeConfig::default()
+    });
+    w.extend(&(200..240u32).collect::<Vec<_>>());
+    w.extend(&[888, 200]); // only a 2-gram [200, 201]
+    let t_bi = w.build_adaptive(201, MAX_TREE_NODES, MAX_TREE_NODES - 1);
+    assert!(t_bi.len() <= 8, "expected weak bigram cap <= 8, got {}", t_bi.len());
+    w.extend(&[201, 202, 203]); // now a 4-gram [200, 201, 202, 203]
+    let t_q = w.build_adaptive(204, MAX_TREE_NODES, MAX_TREE_NODES - 1);
+    assert_eq!(t_q.len(), MAX_TREE_NODES, "expected >=4-gram full 32-node budget, got {}", t_q.len());
+}
