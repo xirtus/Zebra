@@ -9,11 +9,14 @@
 //! attends strictly to `0..base_pos` plus its ancestor bitmask, and accepted
 //! slots compact in place ascending (`path[t] >= t` guarantees no unread overwrite).
 
+use crate::draft_tree::SuffixTreeDrafter;
 use crate::f16::f16_to_f32;
 use crate::model::{Model, State};
 use crate::ops::{self, Pool};
 use alloc::vec;
 use alloc::vec::Vec;
+
+pub use crate::draft_tree::DraftTreeConfig;
 
 /// Maximum nodes supported by the 32-bit `TreeNode::ancestors` mask.
 pub const MAX_TREE_NODES: usize = 32;
@@ -463,6 +466,81 @@ pub fn decode_greedy_tree(
         if let Some(recheck_t) = acc.recheck_at {
             if recheck_t == acc.path.len() - 1 && out.len() < max_tokens {
                 let last_node = tree.nodes[acc.path[recheck_t]];
+                state.pos -= 1;
+                let logits = model.forward(pool, state, last_node.token);
+                stats.rechecks += 1;
+                cur = argmax_and_margin(logits).0;
+                continue;
+            }
+        }
+        if acc.stopped || take < acc.tokens.len() {
+            break;
+        }
+        match acc.bonus {
+            Some(tok) => cur = tok,
+            None => break,
+        }
+    }
+    (out, stats)
+}
+
+/// Greedy multi-branch draft-tree decode driven by an indexed [`SuffixTreeDrafter`].
+///
+/// Reuses a single `Vec<TreeNode>` buffer across steps (zero per-step tree heap churn),
+/// feeds accepted tokens and miss feedback into `drafter`, and produces output
+/// token-for-token identical to sequential greedy decoding.
+pub fn decode_greedy_tree_with_drafter(
+    model: &Model<'_>,
+    pool: &dyn Pool,
+    state: &mut State,
+    drafter: &mut SuffixTreeDrafter,
+    first: u32,
+    max_tokens: usize,
+    stop_ids: &[u32],
+    max_nodes: usize,
+    max_depth: usize,
+    near_tie: f32,
+) -> (Vec<u32>, TreeStats) {
+    let mut out = Vec::new();
+    let mut stats = TreeStats::default();
+    let mut nodes_buf = Vec::with_capacity(max_nodes.min(MAX_TREE_NODES));
+    let mut cur = first;
+    let vocab = model.cfg.vocab;
+    while out.len() < max_tokens && state.pos < state.ctx {
+        if stop_ids.contains(&cur) {
+            break;
+        }
+        out.push(cur);
+        if out.len() >= max_tokens || state.pos >= state.ctx {
+            break;
+        }
+        let room_nodes = max_nodes.min(state.ctx - state.pos).min(MAX_TREE_NODES);
+        let room_depth = max_depth.min(max_tokens - out.len()).min(state.ctx - state.pos - 1);
+        drafter.build_adaptive_into(cur, room_nodes, room_depth, &mut nodes_buf);
+        if nodes_buf.len() == 1 {
+            let logits = model.forward(pool, state, cur);
+            stats.passes += 1;
+            drafter.observe(0, 0);
+            drafter.push(cur);
+            cur = argmax_and_margin(logits).0;
+            continue;
+        }
+        let base_pos = state.pos;
+        let offered = nodes_buf.len() - 1;
+        let all = model.verify_tree(pool, state, &nodes_buf);
+        stats.passes += 1;
+        stats.drafted_nodes += offered;
+        let acc = accept_greedy_tree(&nodes_buf, &all, vocab, stop_ids, near_tie);
+        state.compact_tree(base_pos, &acc.path);
+        drafter.push(cur);
+        let take = acc.tokens.len().min(max_tokens - out.len());
+        drafter.extend(&acc.tokens[..take]);
+        out.extend_from_slice(&acc.tokens[..take]);
+        stats.accepted_tokens += take;
+        drafter.observe(offered, take);
+        if let Some(recheck_t) = acc.recheck_at {
+            if recheck_t == acc.path.len() - 1 && out.len() < max_tokens {
+                let last_node = nodes_buf[acc.path[recheck_t]];
                 state.pos -= 1;
                 let logits = model.forward(pool, state, last_node.token);
                 stats.rechecks += 1;
