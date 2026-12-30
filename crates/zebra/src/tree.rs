@@ -225,21 +225,20 @@ fn argmax_and_margin(logits: &[f32]) -> (u32, f32) {
     (best as u32, a - b)
 }
 
-/// Walks `nodes` greedily from root `0` using `all_logits` (`nodes.len() * vocab`).
-pub fn accept_greedy_tree(
+/// Like [`accept_greedy_tree`], consuming precomputed `(argmax_tok, top1_minus_top2_margin)`
+/// pairs (e.g. from GPU `argmax_top2_rows`, avoiding multi-megabyte logit readbacks).
+pub fn accept_greedy_tree_pairs(
     nodes: &[TreeNode],
-    all_logits: &[f32],
-    vocab: usize,
+    pairs: &[(u32, f32)],
     stop_ids: &[u32],
     near_tie: f32,
 ) -> TreeAccept {
-    debug_assert_eq!(all_logits.len(), nodes.len() * vocab);
+    debug_assert_eq!(pairs.len(), nodes.len());
     let mut path = vec![0usize];
     let mut tokens = Vec::new();
     let mut cur = 0usize;
     loop {
-        let row = &all_logits[cur * vocab..(cur + 1) * vocab];
-        let (best, margin) = argmax_and_margin(row);
+        let (best, margin) = pairs[cur];
         if near_tie > 0.0 && margin < near_tie {
             let recheck_at = Some(path.len() - 1);
             return TreeAccept {
@@ -282,6 +281,21 @@ pub fn accept_greedy_tree(
             }
         }
     }
+}
+
+/// Walks `nodes` greedily from root `0` using `all_logits` (`nodes.len() * vocab`).
+pub fn accept_greedy_tree(
+    nodes: &[TreeNode],
+    all_logits: &[f32],
+    vocab: usize,
+    stop_ids: &[u32],
+    near_tie: f32,
+) -> TreeAccept {
+    debug_assert_eq!(all_logits.len(), nodes.len() * vocab);
+    let pairs: Vec<(u32, f32)> = (0..nodes.len())
+        .map(|i| argmax_and_margin(&all_logits[i * vocab..(i + 1) * vocab]))
+        .collect();
+    accept_greedy_tree_pairs(nodes, &pairs, stop_ids, near_tie)
 }
 
 /// Compacts accepted KV scratch rows `base_pos + path[t] -> base_pos + t` in place.

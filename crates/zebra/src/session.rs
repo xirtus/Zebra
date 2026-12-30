@@ -13,7 +13,7 @@ use crate::model::{Model, Saved, State, StepTiming};
 use crate::ops::Pool;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
-use crate::tree::{accept_greedy_tree, TreeNode, MAX_TREE_NODES};
+use crate::tree::{accept_greedy_tree, accept_greedy_tree_pairs, TreeNode, MAX_TREE_NODES};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -111,6 +111,7 @@ pub struct Session<'m, 'a> {
     drafter: Option<SuffixTreeDrafter>,
     tree_nodes: Vec<TreeNode>,
     tree_logits: Vec<f32>,
+    tree_pairs: Vec<(u32, f32)>,
 }
 
 /// Prompt starts kept outside a [`Session`]: read once, put back whenever a prompt
@@ -133,7 +134,7 @@ pub trait PrefixStore {
 
 impl<'m, 'a> Session<'m, 'a> {
     pub fn new(model: &'m Model<'a>, tok: &'m Tokenizer<'a>, ctx: usize) -> Session<'m, 'a> {
-        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0, timing: false, last_timing: StepTiming::default(), drafter: None, tree_nodes: Vec::new(), tree_logits: Vec::new() }
+        Session { model, tok, state: State::new(model, ctx), history: Vec::new(), last_spec: SpecStats::default(), kept: None, last_prompt: Vec::new(), keep_min: 64, store: None, store_min: 1024, to_offer: Vec::new(), lps: Vec::new(), echoed: 0, timing: false, last_timing: StepTiming::default(), drafter: None, tree_nodes: Vec::new(), tree_logits: Vec::new(), tree_pairs: Vec::new() }
     }
 
     /// Enables or disables opt-in per-step device timing collection for subsequent calls.
@@ -355,8 +356,16 @@ impl<'m, 'a> Session<'m, 'a> {
             0
         };
         if tree_cap > 0 {
-            let d = self.drafter.get_or_insert_with(SuffixTreeDrafter::with_defaults);
-            d.clear();
+            let mut cfg = crate::draft_tree::DraftTreeConfig::default();
+            cfg.max_nodes = p.draft.clamp(1, MAX_TREE_NODES);
+            cfg.initial_budget = cfg.initial_budget.min(cfg.max_nodes);
+            cfg.max_depth = (MAX_TREE_NODES - 1).min(cfg.max_nodes.max(15));
+            let d = self.drafter.get_or_insert_with(|| SuffixTreeDrafter::new(cfg));
+            if d.config().max_nodes != cfg.max_nodes {
+                *d = SuffixTreeDrafter::new(cfg);
+            } else {
+                d.clear();
+            }
             d.extend(&self.history);
         }
         // When a device supports batched greedy decode, hand it up to `greedy_batch()`
@@ -475,7 +484,7 @@ impl<'m, 'a> Session<'m, 'a> {
             }
             if tree_cap > 0 {
                 let drafter = self.drafter.as_mut().expect("drafter initialized");
-                let room_nodes = p.draft.clamp(1, 16).min(tree_cap).min(ctx - self.state.pos).min(MAX_TREE_NODES);
+                let room_nodes = p.draft.clamp(1, MAX_TREE_NODES).min(tree_cap).min(ctx - self.state.pos);
                 let room_depth = (p.max_tokens - made).min(ctx - self.state.pos - 1).min(MAX_TREE_NODES - 1);
                 drafter.build_adaptive_into(next, room_nodes, room_depth, &mut self.tree_nodes);
                 if self.tree_nodes.len() == 1 {
@@ -489,9 +498,13 @@ impl<'m, 'a> Session<'m, 'a> {
                 let base_pos = self.state.pos;
                 let base_hist = self.history.len();
                 let offered = self.tree_nodes.len() - 1;
-                self.model.verify_tree_into(pool, &mut self.state, &self.tree_nodes, &mut self.tree_logits);
                 let near_tie = if guard { NEAR_TIE } else { 0.0 };
-                let acc = accept_greedy_tree(&self.tree_nodes, &self.tree_logits, vocab, self.tok.stop_ids(), near_tie);
+                let acc = if self.model.verify_tree_greedy_into(pool, &mut self.state, &self.tree_nodes, &mut self.tree_pairs) {
+                    accept_greedy_tree_pairs(&self.tree_nodes, &self.tree_pairs, self.tok.stop_ids(), near_tie)
+                } else {
+                    self.model.verify_tree_into(pool, &mut self.state, &self.tree_nodes, &mut self.tree_logits);
+                    accept_greedy_tree(&self.tree_nodes, &self.tree_logits, vocab, self.tok.stop_ids(), near_tie)
+                };
                 self.state.compact_tree(base_pos, &acc.path);
                 self.history.push(next);
                 drafter.push(next);

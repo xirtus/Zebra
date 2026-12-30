@@ -890,6 +890,70 @@ kernel void argmax(const device float* l [[buffer(0)]], device uint* tok [[buffe
     }
 }
 
+// Per-row top-1 token index and (top1 - top2) logit margin for `n` rows of width
+// `vocab` (matching `tree::argmax_and_margin`: strictly first index on ties).
+// Outputs `n` pairs `(uint idx, float margin)` (8 B/row vs `4 * vocab` B/row!).
+struct Top2Pair {
+    uint idx;
+    float margin;
+};
+
+kernel void argmax_top2_rows(const device float* l [[buffer(0)]], device Top2Pair* out [[buffer(1)]],
+                             constant uint& n [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                             uint tix [[thread_index_in_threadgroup]],
+                             uint sgi [[simdgroup_index_in_threadgroup]],
+                             uint lid [[thread_index_in_simdgroup]]) {
+    threadgroup float bv1[ARGMAX_THREADS / 32];
+    threadgroup uint bi1[ARGMAX_THREADS / 32];
+    threadgroup float bv2[ARGMAX_THREADS / 32];
+    const device float* lr = l + size_t(row) * size_t(n);
+    float v1 = -INFINITY, v2 = -INFINITY;
+    uint i1 = 0xffffffffu;
+    for (uint i = tix; i < n; i += ARGMAX_THREADS) {
+        float x = lr[i];
+        if (x > v1) {
+            v2 = v1;
+            v1 = x;
+            i1 = i;
+        } else if (x > v2) {
+            v2 = x;
+        }
+    }
+    for (uint o = 16; o > 0; o >>= 1) {
+        float ov1 = simd_shuffle_down(v1, o);
+        uint oi1 = simd_shuffle_down(i1, o);
+        float ov2 = simd_shuffle_down(v2, o);
+        if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+            v2 = max(v1, ov2);
+            v1 = ov1;
+            i1 = oi1;
+        } else {
+            v2 = max(v2, ov1);
+        }
+    }
+    if (lid == 0) {
+        bv1[sgi] = v1;
+        bi1[sgi] = i1;
+        bv2[sgi] = v2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tix == 0) {
+        for (uint s = 1; s < ARGMAX_THREADS / 32; s++) {
+            float ov1 = bv1[s];
+            uint oi1 = bi1[s];
+            float ov2 = bv2[s];
+            if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+                v2 = max(v1, ov2);
+                v1 = ov1;
+                i1 = oi1;
+            } else {
+                v2 = max(v2, ov1);
+            }
+        }
+        out[row] = Top2Pair{i1 == 0xffffffffu ? 0u : i1, v1 - v2};
+    }
+}
+
 struct GatherArgs {
     uint cols;
     uint row_words;
@@ -2182,6 +2246,204 @@ MPP_KERNEL(mpp_a4_s, gemm_load_a4, 16)
 MOE_MPP_KERNEL(moe_mpp_q4k, gemm_load_q4k, 16)
 MOE_MPP_KERNEL(moe_mpp_q6k, gemm_load_q6k, 16)
 MOE_MPP_KERNEL(moe_mpp_a4, gemm_load_a4, 16)
+
+// Direct zero-barrier A4_64 kernel for 2..=8 tokens (reads `half` activations from
+// `to_half`, unpacks nibbles via IEEE fp16 `0x6400 - 1024.0h`, accumulates in float).
+// Measured 97.0 GB/s on Apple M5 (1.53x faster than `mpp_a4_s`).
+kernel void a4_hb_8(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],
+                    device float* y [[buffer(3)]], constant MatArgs& a [[buffer(4)]],
+                    uint3 tg [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lid [[thread_index_in_simdgroup]]) {
+    uint row0 = tg.x * 8 + sg * 2;
+    if (row0 >= a.rows) {
+        return;
+    }
+    uint nblk = a.cols / 64;
+    uint l = lid & 7;
+    float acc[16];
+    for (uint i = 0; i < 16; i++) {
+        acc[i] = 0.0f;
+    }
+    for (uint g = lid >> 3; g < nblk; g += 4) {
+        uint c0 = g * 64 + l * 8;
+        half4 xl[8], xh[8];
+        for (uint k = 0; k < 8; k++) {
+            uint t = min(k, a.n_tok - 1);
+            xl[k] = *(const device half4*)(x + t * a.cols + c0);
+            xh[k] = *(const device half4*)(x + t * a.cols + c0 + 4);
+        }
+        for (uint r = 0; r < 2; r++) {
+            uint row = min(row0 + r, a.rows - 1);
+            const device uint* blk = w + row * a.row_words + g * 9;
+            uint h = blk[0];
+            half2 sb = as_type<half2>(h);
+            uint q = blk[1 + l];
+            half4 q0 = as_type<half4>(ushort4((q & 0xfu) | 0x6400u, ((q >> 4) & 0xfu) | 0x6400u,
+                                              ((q >> 8) & 0xfu) | 0x6400u, ((q >> 12) & 0xfu) | 0x6400u)) - 1024.0h;
+            half4 q1 = as_type<half4>(ushort4(((q >> 16) & 0xfu) | 0x6400u, ((q >> 20) & 0xfu) | 0x6400u,
+                                              ((q >> 24) & 0xfu) | 0x6400u, ((q >> 28) & 0xfu) | 0x6400u)) - 1024.0h;
+            half4 w0 = fma(q0, half4(sb.x), half4(sb.y));
+            half4 w1 = fma(q1, half4(sb.x), half4(sb.y));
+            for (uint k = 0; k < 8; k++) {
+                acc[r * 8 + k] += float(dot(xl[k], w0) + dot(xh[k], w1));
+            }
+        }
+    }
+    for (uint r = 0; r < 2; r++) {
+        uint row = row0 + r;
+        for (uint k = 0; k < 8; k++) {
+            float v = simd_sum(acc[r * 8 + k]);
+            if (lid == 0 && row < a.rows && k < a.n_tok) {
+                uint o = k * a.rows + row;
+                y[o] = a.acc != 0 ? y[o] + v : v;
+            }
+        }
+    }
+}
+
+// Two-block contiguous (72 B/row) double-buffered A4_64 Metal 4 kernels (`MN=16`,
+// `execution_simdgroups<2>`, requires `a.cols % 128 == 0`): halves barrier count and
+// eliminates the MM=128 over-dispatch at `n = 17..32` (1.42x faster than `mppw_a4`).
+#define MPP_A4_P2_KERNEL(NAME, MM, USE_H4)                                                                           \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
+                     device float* y [[buffer(3)]], constant MatArgs& a [[buffer(4)]],                               \
+                     uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {          \
+        threadgroup half B[2][64 * 16];                                                                              \
+        uint row0 = tg.x * 16, tok0 = tg.y * MM, steps = a.cols / 64;                                                \
+        uint qq = tix & 3, n = tix >> 2;                                                                             \
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
+            MM, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);        \
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroups<2>> op;                                                 \
+        using BT = tensor<threadgroup half, extents<int32_t, 64, 16>, tensor_inline>;                                \
+        using AT = tensor<device half, extents<int32_t, 64, MM>, tensor_inline>;                                     \
+        BT tb0(B[0], extents<int32_t, 64, 16>()), tb1(B[1], extents<int32_t, 64, 16>());                             \
+        const device half* xt = x + tok0 * a.cols;                                                                   \
+        auto c = op.get_destination_cooperative_tensor<AT, BT, float>();                                             \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            c[i] = 0.0f;                                                                                             \
+        }                                                                                                            \
+        const device uint* base = w + min(row0 + n, a.rows - 1) * a.row_words;                                       \
+        for (uint s = 0; s < steps; s += 2) {                                                                        \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
+            const device uint* b0 = base + s * 9;                                                                    \
+            uint h0 = b0[0], q00 = b0[1 + 2 * qq], q01 = b0[2 + 2 * qq];                                             \
+            uint h1 = b0[9], q10 = b0[10 + 2 * qq], q11 = b0[11 + 2 * qq];                                           \
+            if (USE_H4) {                                                                                            \
+                half2 s0 = as_type<half2>(h0), s1 = as_type<half2>(h1);                                              \
+                threadgroup half* p0 = B[0] + n * 64 + 16 * qq;                                                      \
+                threadgroup half* p1 = B[1] + n * 64 + 16 * qq;                                                      \
+                *(threadgroup half4*)(p0)      = fma(as_type<half4>(ushort4((q00 & 0xfu) | 0x6400u, ((q00 >> 4) & 0xfu) | 0x6400u, ((q00 >> 8) & 0xfu) | 0x6400u, ((q00 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(s0.x), half4(s0.y)); \
+                *(threadgroup half4*)(p0 + 4)  = fma(as_type<half4>(ushort4(((q00 >> 16) & 0xfu) | 0x6400u, ((q00 >> 20) & 0xfu) | 0x6400u, ((q00 >> 24) & 0xfu) | 0x6400u, ((q00 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(s0.x), half4(s0.y)); \
+                *(threadgroup half4*)(p0 + 8)  = fma(as_type<half4>(ushort4((q01 & 0xfu) | 0x6400u, ((q01 >> 4) & 0xfu) | 0x6400u, ((q01 >> 8) & 0xfu) | 0x6400u, ((q01 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(s0.x), half4(s0.y)); \
+                *(threadgroup half4*)(p0 + 12) = fma(as_type<half4>(ushort4(((q01 >> 16) & 0xfu) | 0x6400u, ((q01 >> 20) & 0xfu) | 0x6400u, ((q01 >> 24) & 0xfu) | 0x6400u, ((q01 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(s0.x), half4(s0.y)); \
+                *(threadgroup half4*)(p1)      = fma(as_type<half4>(ushort4((q10 & 0xfu) | 0x6400u, ((q10 >> 4) & 0xfu) | 0x6400u, ((q10 >> 8) & 0xfu) | 0x6400u, ((q10 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(s1.x), half4(s1.y)); \
+                *(threadgroup half4*)(p1 + 4)  = fma(as_type<half4>(ushort4(((q10 >> 16) & 0xfu) | 0x6400u, ((q10 >> 20) & 0xfu) | 0x6400u, ((q10 >> 24) & 0xfu) | 0x6400u, ((q10 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(s1.x), half4(s1.y)); \
+                *(threadgroup half4*)(p1 + 8)  = fma(as_type<half4>(ushort4((q11 & 0xfu) | 0x6400u, ((q11 >> 4) & 0xfu) | 0x6400u, ((q11 >> 8) & 0xfu) | 0x6400u, ((q11 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(s1.x), half4(s1.y)); \
+                *(threadgroup half4*)(p1 + 12) = fma(as_type<half4>(ushort4(((q11 >> 16) & 0xfu) | 0x6400u, ((q11 >> 20) & 0xfu) | 0x6400u, ((q11 >> 24) & 0xfu) | 0x6400u, ((q11 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(s1.x), half4(s1.y)); \
+            } else {                                                                                                 \
+                float sc0 = float(as_type<half>(ushort(h0 & 0xffffu))), bi0 = float(as_type<half>(ushort(h0 >> 16)));\
+                float sc1 = float(as_type<half>(ushort(h1 & 0xffffu))), bi1 = float(as_type<half>(ushort(h1 >> 16)));\
+                for (uint i = 0; i < 8; i++) {                                                                       \
+                    B[0][n * 64 + 16 * qq + i]     = half(sc0 * float((q00 >> (4 * i)) & 15u) + bi0);                \
+                    B[0][n * 64 + 16 * qq + 8 + i] = half(sc0 * float((q01 >> (4 * i)) & 15u) + bi0);                \
+                    B[1][n * 64 + 16 * qq + i]     = half(sc1 * float((q10 >> (4 * i)) & 15u) + bi1);                \
+                    B[1][n * 64 + 16 * qq + 8 + i] = half(sc1 * float((q11 >> (4 * i)) & 15u) + bi1);                \
+                }                                                                                                    \
+            }                                                                                                        \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
+            AT ta0((device half*)(xt + s * 64), extents<int32_t, 64, MM>(), array<int32_t, 2>{1, int32_t(a.cols)});  \
+            op.run(ta0, tb0, c);                                                                                     \
+            AT ta1((device half*)(xt + (s + 1) * 64), extents<int32_t, 64, MM>(), array<int32_t, 2>{1, int32_t(a.cols)}); \
+            op.run(ta1, tb1, c);                                                                                     \
+        }                                                                                                            \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            if (c.is_valid_element(i)) {                                                                             \
+                auto ix = c.get_multidimensional_index(i);                                                           \
+                uint row = row0 + uint(ix[0]), t = tok0 + uint(ix[1]);                                               \
+                if (row < a.rows && t < a.n_tok) {                                                                   \
+                    uint o = t * a.rows + row;                                                                       \
+                    y[o] = a.acc != 0 ? y[o] + c[i] : c[i];                                                          \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+    }
+
+MPP_A4_P2_KERNEL(mpp_a4_p2_16, 16, 0)
+MPP_A4_P2_KERNEL(mpp_a4_p2_32, 32, 1)
+
+// Deterministic Split-K=4 variants of `mpp_a4_p2_{16,32}` for small/wide A4_64 matrices
+// (Q/K/V/O/down, where MN=16 alone under-occupies M5 cores): cuts Q/O/K/V/down by
+// 1.37x-1.71x. Requires `a.cols % 512 == 0` so each split owns an even number of blocks.
+#define MPP_A4_P2_SK4_KERNEL(NAME, MM)                                                                               \
+    kernel void NAME(const device uint* w [[buffer(0)]], const device half* x [[buffer(1)]],                         \
+                     device float* part [[buffer(3)]], constant MatArgs& a [[buffer(4)]],                            \
+                     uint3 tg [[threadgroup_position_in_grid]], uint tix [[thread_index_in_threadgroup]]) {          \
+        threadgroup half B[2][64 * 16];                                                                              \
+        uint row0 = tg.x * 16, tok0 = tg.y * MM;                                                                     \
+        uint steps = a.cols / 64;                                                                                    \
+        uint chunk = steps / 4;                                                                                      \
+        uint s0 = tg.z * chunk, s1 = s0 + chunk;                                                                     \
+        uint qq = tix & 3, n = tix >> 2;                                                                             \
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(                                                  \
+            MM, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);        \
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroups<2>> op;                                                 \
+        using BT = tensor<threadgroup half, extents<int32_t, 64, 16>, tensor_inline>;                                \
+        using AT = tensor<device half, extents<int32_t, 64, MM>, tensor_inline>;                                     \
+        BT tb0(B[0], extents<int32_t, 64, 16>()), tb1(B[1], extents<int32_t, 64, 16>());                             \
+        const device half* xt = x + tok0 * a.cols;                                                                   \
+        auto c = op.get_destination_cooperative_tensor<AT, BT, float>();                                             \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            c[i] = 0.0f;                                                                                             \
+        }                                                                                                            \
+        const device uint* base = w + min(row0 + n, a.rows - 1) * a.row_words;                                       \
+        for (uint s = s0; s < s1; s += 2) {                                                                          \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
+            const device uint* b0 = base + s * 9;                                                                    \
+            uint h0 = b0[0], q00 = b0[1 + 2 * qq], q01 = b0[2 + 2 * qq];                                             \
+            uint h1 = b0[9], q10 = b0[10 + 2 * qq], q11 = b0[11 + 2 * qq];                                           \
+            half2 p0 = as_type<half2>(h0), p1 = as_type<half2>(h1);                                                  \
+            threadgroup half* d0 = B[0] + n * 64 + 16 * qq;                                                          \
+            threadgroup half* d1 = B[1] + n * 64 + 16 * qq;                                                          \
+            *(threadgroup half4*)(d0)      = fma(as_type<half4>(ushort4((q00 & 0xfu) | 0x6400u, ((q00 >> 4) & 0xfu) | 0x6400u, ((q00 >> 8) & 0xfu) | 0x6400u, ((q00 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(p0.x), half4(p0.y)); \
+            *(threadgroup half4*)(d0 + 4)  = fma(as_type<half4>(ushort4(((q00 >> 16) & 0xfu) | 0x6400u, ((q00 >> 20) & 0xfu) | 0x6400u, ((q00 >> 24) & 0xfu) | 0x6400u, ((q00 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(p0.x), half4(p0.y)); \
+            *(threadgroup half4*)(d0 + 8)  = fma(as_type<half4>(ushort4((q01 & 0xfu) | 0x6400u, ((q01 >> 4) & 0xfu) | 0x6400u, ((q01 >> 8) & 0xfu) | 0x6400u, ((q01 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(p0.x), half4(p0.y)); \
+            *(threadgroup half4*)(d0 + 12) = fma(as_type<half4>(ushort4(((q01 >> 16) & 0xfu) | 0x6400u, ((q01 >> 20) & 0xfu) | 0x6400u, ((q01 >> 24) & 0xfu) | 0x6400u, ((q01 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(p0.x), half4(p0.y)); \
+            *(threadgroup half4*)(d1)      = fma(as_type<half4>(ushort4((q10 & 0xfu) | 0x6400u, ((q10 >> 4) & 0xfu) | 0x6400u, ((q10 >> 8) & 0xfu) | 0x6400u, ((q10 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(p1.x), half4(p1.y)); \
+            *(threadgroup half4*)(d1 + 4)  = fma(as_type<half4>(ushort4(((q10 >> 16) & 0xfu) | 0x6400u, ((q10 >> 20) & 0xfu) | 0x6400u, ((q10 >> 24) & 0xfu) | 0x6400u, ((q10 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(p1.x), half4(p1.y)); \
+            *(threadgroup half4*)(d1 + 8)  = fma(as_type<half4>(ushort4((q11 & 0xfu) | 0x6400u, ((q11 >> 4) & 0xfu) | 0x6400u, ((q11 >> 8) & 0xfu) | 0x6400u, ((q11 >> 12) & 0xfu) | 0x6400u)) - 1024.0h, half4(p1.x), half4(p1.y)); \
+            *(threadgroup half4*)(d1 + 12) = fma(as_type<half4>(ushort4(((q11 >> 16) & 0xfu) | 0x6400u, ((q11 >> 20) & 0xfu) | 0x6400u, ((q11 >> 24) & 0xfu) | 0x6400u, ((q11 >> 28) & 0xfu) | 0x6400u)) - 1024.0h, half4(p1.x), half4(p1.y)); \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                         \
+            AT ta0((device half*)(xt + s * 64), extents<int32_t, 64, MM>(), array<int32_t, 2>{1, int32_t(a.cols)});  \
+            op.run(ta0, tb0, c);                                                                                     \
+            AT ta1((device half*)(xt + (s + 1) * 64), extents<int32_t, 64, MM>(), array<int32_t, 2>{1, int32_t(a.cols)}); \
+            op.run(ta1, tb1, c);                                                                                     \
+        }                                                                                                            \
+        device float* yp = part + size_t(tg.z) * size_t(a.n_tok) * size_t(a.rows);                                   \
+        for (uint16_t i = 0; i < c.get_capacity(); i++) {                                                            \
+            if (c.is_valid_element(i)) {                                                                             \
+                auto ix = c.get_multidimensional_index(i);                                                           \
+                uint row = row0 + uint(ix[0]), t = tok0 + uint(ix[1]);                                               \
+                if (row < a.rows && t < a.n_tok) {                                                                   \
+                    yp[t * a.rows + row] = c[i];                                                                     \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+    }
+
+MPP_A4_P2_SK4_KERNEL(mpp_a4_p2_16_sk4, 16)
+MPP_A4_P2_SK4_KERNEL(mpp_a4_p2_32_sk4, 32)
+
+// Deterministic float4 reduction across 4 Split-K partial planes (`p = (len4, acc, 0, 0)`).
+kernel void reduce_sk4(const device float4* part [[buffer(0)]], device float4* y [[buffer(1)]],
+                       constant uint4& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.x) {
+        return;
+    }
+    size_t stride = size_t(p.x);
+    float4 s = (part[i] + part[stride + i]) + (part[2 * stride + i] + part[3 * stride + i]);
+    y[i] = p.y != 0 ? y[i] + s : s;
+}
 
 // Long passes: the same product with the unpacking overlapped (eight SIMD groups).
 #define MPPW_WM 4 // SIMD groups along the tokens of a tile

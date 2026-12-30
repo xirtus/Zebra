@@ -183,6 +183,14 @@ struct Pipes {
     mpp_small: Option<[Obj; 3]>,
     /// The long-pass Metal 4 kernels with the unpacking overlapped: eight SIMD groups.
     mppw: Option<[Obj; 3]>,
+    /// Fast A4_64 kernels tuned on Apple M5: direct zero-barrier `n <= 8`, two-block
+    /// contiguous `MN=16` double-buffered `MM=16` (`n = 9..=16`) and `MM=32` (`n = 17..=32`).
+    a4_hb_8: Option<Obj>,
+    mpp_a4_p2_16: Option<Obj>,
+    mpp_a4_p2_32: Option<Obj>,
+    mpp_a4_p2_16_sk4: Option<Obj>,
+    mpp_a4_p2_32_sk4: Option<Obj>,
+    reduce_sk4: Option<Obj>,
     rmsnorm: Obj,
     rope_store: Obj,
     rope_store_i8: Obj,
@@ -215,6 +223,7 @@ struct Pipes {
     exact: [Obj; 3],
     /// Greedy chain: first largest logit, and the tied embedding row of a token.
     argmax: Obj,
+    argmax_top2_rows: Obj,
     gather_q6k: Obj,
     gather_a4: Obj,
     gather_q6k_tree: Obj,
@@ -849,6 +858,12 @@ impl Pipes {
                 (true, Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
                 _ => None,
             },
+            a4_hb_8: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("a4_hb_8").ok() } else { None },
+            mpp_a4_p2_16: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("mpp_a4_p2_16").ok() } else { None },
+            mpp_a4_p2_32: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("mpp_a4_p2_32").ok() } else { None },
+            mpp_a4_p2_16_sk4: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("mpp_a4_p2_16_sk4").ok() } else { None },
+            mpp_a4_p2_32_sk4: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("mpp_a4_p2_32_sk4").ok() } else { None },
+            reduce_sk4: if std::env::var("ZEBRA_METAL_MPP").as_deref() != Ok("0") { pipe("reduce_sk4").ok() } else { None },
             rmsnorm: pipe("rmsnorm")?,
             rope_store: pipe("rope_store")?,
             rope_store_i8: pipe("rope_store_i8")?,
@@ -873,6 +888,7 @@ impl Pipes {
             triple: [pipe("triple_q4k_1")?, pipe("triple_q6k_1")?, pipe("triple_a4_1")?],
             exact: [pipe("mat_q4k_x2")?, pipe("mat_q6k_x2")?, pipe("mat_a4_x2")?],
             argmax: pipe("argmax")?,
+            argmax_top2_rows: pipe("argmax_top2_rows")?,
             gather_q6k: pipe("gather_q6k")?,
             gather_a4: pipe("gather_a4")?,
             gather_q6k_tree: pipe("gather_q6k_tree")?,
@@ -1065,6 +1081,9 @@ pub struct MetalSeq {
     tok: Buf,
     batch_toks: Buf,
     tree_buf: Buf,
+    top2_buf: Buf,
+    /// Scratch planes for deterministic Split-K=4 A4_64 (`4 * 32 * 8192 * 4 B = 4 MiB`).
+    sk_buf: Buf,
     tree_now: bool,
     greedy_batch_on: bool,
     timing_on: bool,
@@ -1488,6 +1507,8 @@ impl MetalSeq {
             tok: Buf::new(dev, 16)?,
             batch_toks: Buf::new(dev, (GREEDY_BATCH + 1) * 4)?,
             tree_buf: Buf::new(dev, MAX_TREE_NODES * std::mem::size_of::<TreeNode>())?,
+            top2_buf: Buf::new(dev, MAX_TREE_NODES * 8)?,
+            sk_buf: Buf::new(dev, 4 * 32 * 8192 * 4)?,
             tree_now: false,
             greedy_batch_on: std::env::var("ZEBRA_METAL_GREEDY_BATCH").as_deref() != Ok("0"),
             timing_on: false,
@@ -1514,6 +1535,10 @@ impl MetalSeq {
     }
 
     fn mat(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool) {
+        self.mat_inner(e, w, x, x_off, gate, y, n, acc, false);
+    }
+
+    fn mat_inner(&self, e: &Enc<'_>, w: &Wt, x: &Buf, x_off: usize, gate: Option<&Buf>, y: &Buf, n: usize, acc: bool, reuse_xh: bool) {
         let m = &self.m;
         let many = n > 1;
         // Exact drafting's check passes: two tokens a dispatch, one-token arithmetic.
@@ -1542,15 +1567,53 @@ impl MetalSeq {
             }
             return;
         }
-        // The Metal 4 ones read the activations as halves, converted here once.
+        // The Metal 4 ones read the activations as halves, converted here once (reused across Q/K/V and gate/up).
         let halves = tiled && m.pipes.mpp.is_some();
-        if halves {
+        if halves && !reuse_xh {
             to_half(e, &m.pipes, x, x_off, gate, &self.xh, n * w.cols);
         }
+        // Deterministic Split-K=4 for small/wide A4_64 matrices (`Q/K/V/O/down`, where MN=16
+        // under-occupies M5 cores): writes 4 planes into `self.sk_buf`, then reduces via `reduce_sk4`.
+        let use_sk4 = tiled
+            && w.kind == Kind::A4
+            && (9..=32).contains(&n)
+            && w.cols % 512 == 0
+            && w.rows % 4 == 0
+            && (w.rows <= 4096 || (w.rows <= 8192 && std::env::var("ZEBRA_METAL_SK_GU").as_deref() != Ok("0")))
+            && n * w.rows * 4 <= self.sk_buf.len / 4
+            && m.pipes.reduce_sk4.is_some()
+            && if n <= 16 { m.pipes.mpp_a4_p2_16_sk4.is_some() } else { m.pipes.mpp_a4_p2_32_sk4.is_some() };
+        if use_sk4 {
+            let p = if n <= 16 { m.pipes.mpp_a4_p2_16_sk4.as_ref().unwrap() } else { m.pipes.mpp_a4_p2_32_sk4.as_ref().unwrap() };
+            e.pipeline(p);
+            e.buf(0, &w.buf, 0);
+            e.buf(1, &self.xh, 0);
+            e.buf(3, &self.sk_buf, 0);
+            e.args(4, &MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: n as u32, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] });
+            e.dispatch((w.rows.div_ceil(16), 1, 4), (32, 2, 1));
+            let len4 = (n * w.rows) / 4;
+            e.pipeline(m.pipes.reduce_sk4.as_ref().unwrap());
+            e.buf(0, &self.sk_buf, 0);
+            e.buf(1, y, 0);
+            e.args(2, &[len4 as u32, acc as u32, 0, 0]);
+            e.dispatch((len4.div_ceil(256), 1, 1), (256, 1, 1));
+            return;
+        }
         let tile_rows = if tiled {
-            let (tile, shape) = m.pipes.tiled(w.kind, n);
-            e.pipeline(tile);
-            shape
+            if w.kind == Kind::A4 && n <= 8 && w.cols % 64 == 0 && m.pipes.a4_hb_8.is_some() {
+                e.pipeline(m.pipes.a4_hb_8.as_ref().unwrap());
+                (8, n, 4)
+            } else if w.kind == Kind::A4 && (9..=16).contains(&n) && w.cols % 128 == 0 && m.pipes.mpp_a4_p2_16.is_some() {
+                e.pipeline(m.pipes.mpp_a4_p2_16.as_ref().unwrap());
+                (16, 16, 2)
+            } else if w.kind == Kind::A4 && (17..=32).contains(&n) && w.cols % 128 == 0 && m.pipes.mpp_a4_p2_32.is_some() {
+                e.pipeline(m.pipes.mpp_a4_p2_32.as_ref().unwrap());
+                (16, 32, 2)
+            } else {
+                let (tile, shape) = m.pipes.tiled(w.kind, n);
+                e.pipeline(tile);
+                shape
+            }
         } else if exact {
             e.pipeline(&m.pipes.exact[kind_index(w.kind)]);
             (0, 0, 0)
@@ -1875,8 +1938,9 @@ impl MetalSeq {
     fn mat_pair(&self, e: &Enc<'_>, w0: &Wt, w1: &Wt, x: &Buf, y0: &Buf, y1: &Buf, n: usize) {
         let same = w0.kind == w1.kind && w0.cols == w1.cols && matches!(w0.kind, Kind::Q4k | Kind::Q6k | Kind::A4);
         if n != 1 || !same {
-            self.mat(e, w0, x, 0, None, y0, n, false);
-            self.mat(e, w1, x, 0, None, y1, n, false);
+            let share = self.m.pipes.mpp.is_some() && self.tiled(w0, n) && self.tiled(w1, n) && w0.cols == w1.cols;
+            self.mat_inner(e, w0, x, 0, None, y0, n, false, false);
+            self.mat_inner(e, w1, x, 0, None, y1, n, false, share);
             return;
         }
         let args = |w: &Wt| MatArgs { cols: w.cols as u32, rows: w.rows as u32, n_tok: 1, acc: 0, row_words: w.kind.row_words(w.cols) as u32, silu: 0, pad: [0; 2] };
@@ -1990,10 +2054,19 @@ impl MetalSeq {
         e.dispatch((1, 1, 1), (256, 1, 1));
     }
 
+    /// Top-1 token index and (top1 - top2) logit margin per row into `self.top2_buf`.
+    fn encode_argmax_top2(&self, e: &Enc<'_>, n: usize) {
+        e.pipeline(&self.m.pipes.argmax_top2_rows);
+        e.buf(0, self.logits_now(), 0);
+        e.buf(1, &self.top2_buf, 0);
+        e.args(2, &(self.m.vocab as u32));
+        e.dispatch((n, 1, 1), (1024, 1, 1));
+    }
+
     /// Bytes this sequence holds on the GPU now (scratch, logits, key/value cache),
     /// and what its key/value cache takes at its full context.
     pub fn bytes(&self) -> (usize, usize) {
-        let base: usize = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.tree_buf, &self.emb[0], &self.emb[1]]
+        let base: usize = [&self.x, &self.xb, &self.q, &self.kt, &self.vt, &self.att, &self.hb, &self.hb2, &self.rl, &self.sel, &self.wt, &self.mh, &self.mh2, &self.mo, &self.perm, &self.spos, &self.tile_e, &self.xs, &self.xsh, &self.xh, &self.scores, &self.tab, &self.logits, &self.tab2, &self.logits2, &self.tok, &self.batch_toks, &self.tree_buf, &self.top2_buf, &self.sk_buf, &self.emb[0], &self.emb[1]]
             .iter()
             .map(|b| b.len)
             .sum();
@@ -2293,7 +2366,8 @@ impl MetalSeq {
                 self.mat_triple(e, [&l.q, &l.k, &l.v], &self.xb, [&self.q, &self.kt, &self.vt]);
             } else {
                 self.mat_pair(e, &l.q, &l.k, &self.xb, &self.q, &self.kt, n);
-                self.mat(e, &l.v, &self.xb, 0, None, &self.vt, n, false);
+                let share_v = m.pipes.mpp.is_some() && self.tiled(&l.q, n) && self.tiled(&l.v, n) && l.v.cols == l.q.cols;
+                self.mat_inner(e, &l.v, &self.xb, 0, None, &self.vt, n, false, share_v);
             }
             self.lora(e, li, Target::Q, &self.xb, None, &self.q, n);
             self.lora(e, li, Target::K, &self.xb, None, &self.kt, n);
@@ -2789,6 +2863,59 @@ impl Accel for MetalSeq {
         self.tree_now = false;
         self.exact_now = false;
         all.copy_from_slice(&self.logits.f32s()[..n * vocab]);
+        true
+    }
+
+    fn verify_tree_greedy(&mut self, pos: usize, nodes: &[TreeNode], out: &mut [(u32, f32)]) -> bool {
+        let n = nodes.len();
+        if !self.m.has_tied_embed
+            || self.m.hd % 4 != 0
+            || self.m.hd > 128
+            || n == 0
+            || n > MAX_TREE_NODES
+            || n > self.batch
+            || pos + n > self.ctx
+            || self.profile.is_some()
+            || !self.members.is_empty()
+            || self.m.parallel.load(std::sync::atomic::Ordering::Relaxed) > 1
+            || validate_tree(nodes).is_err()
+        {
+            return false;
+        }
+        let vocab = self.m.vocab;
+        assert_eq!(out.len(), n, "verify_tree_greedy output buffer length mismatch");
+        self.settle();
+        self.reserve(pos + n, pos);
+        if self.logits.len < n * vocab * 4 {
+            self.logits = Buf::new(self.m.dev.0, self.batch.max(n) * vocab * 4).expect("Metal: logits buffer");
+        }
+        let bytes_len = n * std::mem::size_of::<TreeNode>();
+        // SAFETY: `TreeNode` is `#[repr(C)]` plain integers and fits in `tree_buf`.
+        let src = unsafe { std::slice::from_raw_parts(nodes.as_ptr() as *const u8, bytes_len) };
+        self.tree_buf.bytes_mut()[..bytes_len].copy_from_slice(src);
+        self.exact_now = self.m.exact.load(std::sync::atomic::Ordering::Relaxed);
+        self.set = 0;
+        self.tab_off = 0;
+        self.fill_tab_tree(pos, nodes);
+        self.tree_now = true;
+        objc::pool(|| {
+            let m = self.m.clone();
+            let e = Enc::begin(m.queue.0, &m.sels, false);
+            self.encode_gather_tree(&e, n);
+            self.encode(&e, pos, n, true, false);
+            self.encode_argmax_top2(&e, n);
+            let cb = e.commit();
+            wait(&cb, &m.sels);
+        });
+        self.tree_now = false;
+        self.exact_now = false;
+        let raw = self.top2_buf.bytes_mut();
+        for (i, dst) in out.iter_mut().enumerate() {
+            let base = i * 8;
+            let idx = u32::from_ne_bytes(raw[base..base + 4].try_into().unwrap());
+            let margin = f32::from_ne_bytes(raw[base + 4..base + 8].try_into().unwrap());
+            *dst = (idx, margin);
+        }
         true
     }
 

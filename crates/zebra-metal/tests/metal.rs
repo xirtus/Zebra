@@ -1463,3 +1463,74 @@ fn bench_verify_tree_metal() {
         }
     }
 }
+
+/// Verifies `verify_tree_greedy` (`argmax_top2_rows`, 8 B/node readback) matches
+/// full `verify_tree` logits + CPU `argmax_and_margin` identically across the new
+/// M5 fast paths (`K=8` `a4_hb_8`, `K=16` `mpp_a4_p2_16_sk4`, `K=32` `mpp_a4_p2_32_sk4`)
+/// for both F16 and I8 KV caches, including `accept_greedy_tree_pairs` equality.
+#[test]
+fn verify_tree_greedy_matches_verify_tree_k8_k16_k32() {
+    use zebra::tree::{accept_greedy_tree, accept_greedy_tree_pairs, DraftTree};
+
+    let synth = SynthA4::new(512, 8, 4, 64, 1024, 2, 2048, true, 0x51a7_c0de_f00d_beef);
+    let m = synth.model();
+    let gm = match MetalModel::new(&m) {
+        Ok(v) => Arc::new(v),
+        Err(e) if no_device(&e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let pool = zebra::host::Threads::new(1);
+    let ctx = 256;
+    let prompt: Vec<u32> = (0..24u32).map(|i| (i * 23 + 7) % 2048).collect();
+    let vocab = m.cfg.vocab;
+
+    for (kv_name, i8) in [("f16", false), ("i8", true)] {
+        gm.set_exact_drafting(false);
+        for k in [8usize, 16, 32] {
+            let mut tr = DraftTree::root(42);
+            for i in 1..k {
+                let parent = (i - 1) / 2;
+                tr.push_child(parent, (i * 31 + 11) as u32 % 2048).unwrap();
+            }
+            let seq_a = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut sa = State::with_accel(&m, ctx, Box::new(seq_a));
+            let _ = m.prefill(&pool, &mut sa, &prompt);
+            let mut full = Vec::new();
+            m.verify_tree_into(&pool, &mut sa, &tr.nodes, &mut full);
+
+            let seq_b = if i8 { gm.seq_kv_i8(ctx).unwrap() } else { gm.seq(ctx).unwrap() };
+            let mut sb = State::with_accel(&m, ctx, Box::new(seq_b));
+            let _ = m.prefill(&pool, &mut sb, &prompt);
+            let mut pairs = Vec::new();
+            assert!(
+                m.verify_tree_greedy_into(&pool, &mut sb, &tr.nodes, &mut pairs),
+                "{kv_name} K={k}: verify_tree_greedy_into returned false"
+            );
+            assert_eq!(pairs.len(), k);
+            for (r, &(got_tok, got_margin)) in pairs.iter().enumerate() {
+                let row = &full[r * vocab..(r + 1) * vocab];
+                let (mut best, mut a, mut b) = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for (i, &v) in row.iter().enumerate() {
+                    if v > a {
+                        b = a;
+                        a = v;
+                        best = i as u32;
+                    } else if v > b {
+                        b = v;
+                    }
+                }
+                let want_margin = a - b;
+                assert_eq!(got_tok, best, "{kv_name} K={k} row={r}: token mismatch");
+                assert!(
+                    (got_margin - want_margin).abs() <= 1e-5,
+                    "{kv_name} K={k} row={r}: margin mismatch got={got_margin} want={want_margin}"
+                );
+            }
+            assert_eq!(
+                accept_greedy_tree_pairs(&tr.nodes, &pairs, &[], 0.01),
+                accept_greedy_tree(&tr.nodes, &full, vocab, &[], 0.01),
+                "{kv_name} K={k}: accept_greedy_tree_pairs != accept_greedy_tree"
+            );
+        }
+    }
+}

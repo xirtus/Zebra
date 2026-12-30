@@ -454,6 +454,12 @@ pub trait Accel: Send {
     fn verify_tree(&mut self, _pos: usize, _nodes: &[crate::tree::TreeNode], _all: &mut [f32]) -> bool {
         false
     }
+    /// Like [`Accel::verify_tree`], reducing logits on-device to `(top1_token,
+    /// top1_minus_top2_margin)` per node (`8 * nodes.len()` bytes instead of
+    /// `4 * vocab * nodes.len()` bytes). Returns `false` when unsupported.
+    fn verify_tree_greedy(&mut self, _pos: usize, _nodes: &[crate::tree::TreeNode], _out: &mut [(u32, f32)]) -> bool {
+        false
+    }
     /// Compacts accepted draft-tree KV scratch rows `pos + path[t] -> pos + t`.
     fn kv_compact_tree(&mut self, _pos: usize, _path: &[usize]) {}
     /// Runs the passes that follow with `set` of adapters (empty: the bare model):
@@ -990,6 +996,24 @@ impl Model<'_> {
         all.resize(need, 0.0);
         let tokens: Vec<u32> = nodes.iter().map(|node| node.token).collect();
         self.chunk_inner(pool, s, &tokens, Some(nodes), Some(all), true, None);
+    }
+
+    /// Runs [`Accel::verify_tree_greedy`] when supported, filling `out` with
+    /// `(argmax_token, top1_minus_top2_margin)` per node and advancing `s.pos` without
+    /// copying full logits back to the host. Returns `false` when unsupported.
+    pub fn verify_tree_greedy_into(&self, _pool: &dyn Pool, s: &mut State, nodes: &[crate::tree::TreeNode], out: &mut Vec<(u32, f32)>) -> bool {
+        crate::tree::validate_tree(nodes).expect("invalid draft tree");
+        let n = nodes.len();
+        assert!(s.pos + n <= s.ctx, "context full");
+        out.clear();
+        out.resize(n, (0, 0.0));
+        if let Some(a) = s.accel.as_mut() {
+            if a.verify_tree_greedy(s.pos, nodes, out) {
+                s.pos += n;
+                return true;
+            }
+        }
+        false
     }
 
     /// Runs `tokens` like `prefill` and returns what the last layer leaves for every
