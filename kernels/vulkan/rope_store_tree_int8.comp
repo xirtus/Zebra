@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Fused tree-position RoPE (Q/K in place at pos = base_pos + nodes[t].depth) and
+// symmetric per-head int8 KV cache store (slot = base_pos + t) for one layer.
+// Matches kv_store_int8.comp quantization exactly and requires no 16-bit storage.
+// Grid: max(heads, kv_heads) x k_nodes x 1.
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Q { float q[]; };
+layout(set = 0, binding = 1, std430) buffer K { float k_buf[]; };
+layout(set = 0, binding = 2, std430) readonly buffer V { float v_buf[]; };
+layout(set = 0, binding = 3, std430) readonly buffer F { float freq[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Nodes { uvec4 nodes[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer KCQ { uint kc_q[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer KCS { float kc_s[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer VCQ { uint vc_q[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer VCS { float vc_s[]; };
+layout(push_constant) uniform P {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;  // multiple of 4
+    uint rot;
+    uint base_pos;
+    uint k_nodes;
+    uint mode;
+    uint q_off;     // uint offset to this layer's KCQ/VCQ start
+    uint s_off;     // float offset to this layer's KCS/VCS start
+} p;
+
+shared float red[128];
+shared int sq[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t_idx = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (p.head_dim == 0u || t_idx >= p.k_nodes) return;
+    uint half_rot = p.rot >> 1u;
+    float pos = float(p.base_pos + nodes[t_idx].z);
+
+    if (h < p.heads) {
+        uint q_base = (t_idx * p.heads + h) * p.head_dim;
+        for (uint i = tid; i < half_rot; i += 128u) {
+            uint a = p.mode == 0u ? 2u * i : i;
+            uint b = p.mode == 0u ? 2u * i + 1u : i + half_rot;
+            float ang = pos * freq[i];
+            float c = cos(ang), s = sin(ang);
+            float x0 = q[q_base + a], x1 = q[q_base + b];
+            q[q_base + a] = x0 * c - x1 * s;
+            q[q_base + b] = x0 * s + x1 * c;
+        }
+    }
+
+    if (h < p.kv_heads) {
+        uint kv_base = (t_idx * p.kv_heads + h) * p.head_dim;
+        for (uint i = tid; i < half_rot; i += 128u) {
+            uint a = p.mode == 0u ? 2u * i : i;
+            uint b = p.mode == 0u ? 2u * i + 1u : i + half_rot;
+            float ang = pos * freq[i];
+            float c = cos(ang), s = sin(ang);
+            float k0 = k_buf[kv_base + a], k1 = k_buf[kv_base + b];
+            k_buf[kv_base + a] = k0 * c - k1 * s;
+            k_buf[kv_base + b] = k0 * s + k1 * c;
+        }
+        memoryBarrierBuffer();
+        barrier();
+
+        uint head_words = p.head_dim >> 2u;
+        uint slot = p.base_pos + t_idx;
+        uint q_dst = p.q_off + (slot * p.kv_heads + h) * head_words;
+        uint s_dst = p.s_off + slot * p.kv_heads + h;
+
+        // Quantize K
+        float amax = 0.0;
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            amax = max(amax, abs(k_buf[kv_base + d]));
+        }
+        red[tid] = amax;
+        barrier();
+        for (uint k = 64u; k > 0u; k >>= 1u) {
+            if (tid < k) red[tid] = max(red[tid], red[tid + k]);
+            barrier();
+        }
+        amax = red[0];
+        float scale = amax / 127.0;
+        float inv = amax == 0.0 ? 0.0 : (127.0 / amax);
+        for (uint base = 0u; base < p.head_dim; base += 128u) {
+            uint chunk = min(128u, p.head_dim - base);
+            if (tid < chunk) {
+                float prod = k_buf[kv_base + base + tid] * inv;
+                sq[tid] = amax == 0.0
+                    ? 0
+                    : clamp(prod >= 0.0 ? int(prod + 0.5) : int(prod - 0.5), -127, 127);
+            }
+            barrier();
+            uint words = chunk >> 2u;
+            if (tid < words) {
+                uint e = tid * 4u;
+                kc_q[q_dst + (base >> 2u) + tid] = (uint(sq[e]) & 0xffu)
+                    | ((uint(sq[e + 1u]) & 0xffu) << 8u)
+                    | ((uint(sq[e + 2u]) & 0xffu) << 16u)
+                    | ((uint(sq[e + 3u]) & 0xffu) << 24u);
+            }
+            barrier();
+        }
+        if (tid == 0u) kc_s[s_dst] = scale;
+
+        // Quantize V
+        amax = 0.0;
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            amax = max(amax, abs(v_buf[kv_base + d]));
+        }
+        red[tid] = amax;
+        barrier();
+        for (uint k = 64u; k > 0u; k >>= 1u) {
+            if (tid < k) red[tid] = max(red[tid], red[tid + k]);
+            barrier();
+        }
+        amax = red[0];
+        scale = amax / 127.0;
+        inv = amax == 0.0 ? 0.0 : (127.0 / amax);
+        for (uint base = 0u; base < p.head_dim; base += 128u) {
+            uint chunk = min(128u, p.head_dim - base);
+            if (tid < chunk) {
+                float prod = v_buf[kv_base + base + tid] * inv;
+                sq[tid] = amax == 0.0
+                    ? 0
+                    : clamp(prod >= 0.0 ? int(prod + 0.5) : int(prod - 0.5), -127, 127);
+            }
+            barrier();
+            uint words = chunk >> 2u;
+            if (tid < words) {
+                uint e = tid * 4u;
+                vc_q[q_dst + (base >> 2u) + tid] = (uint(sq[e]) & 0xffu)
+                    | ((uint(sq[e + 1u]) & 0xffu) << 8u)
+                    | ((uint(sq[e + 2u]) & 0xffu) << 16u)
+                    | ((uint(sq[e + 3u]) & 0xffu) << 24u);
+            }
+            barrier();
+        }
+        if (tid == 0u) vc_s[s_dst] = scale;
+    }
+}

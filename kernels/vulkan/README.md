@@ -38,6 +38,13 @@ Every kernel uses only set 0 storage buffers and one push-constant block.
 | `qkv_q4k_dp4a.comp` | `ceil((q+k+v)/4)`, 4 rows/WG | fused `Q/K/V` projection sharing one `Q8_K` load (`Wq/Wk` `Q4_K`, `Wv` `Q4_K` via `v_ty=0` or `Q6_K` via `v_ty=1`) |
 | `kv_store_int8.comp` | `kv_heads x 2`, 128 threads/WG | symmetric per-head packed `int8` + `f32` scale KV quantizer (`1.94x` smaller vs f16 at `head_dim=128`, `1.88x` at `64`, no f16 overflow/subnormal loss) |
 | `kv_dequant_int8.comp` | `ceil(kv_dim/256) x n_pos`, 64 threads/WG | unpacks `n_pos` positions of packed `int8` + `f32` scale K/V back to `f32` |
+| `embed_tree.comp` | `ceil(cols/256) x k_nodes`, 256 threads/WG | batched tree embedding lookup reading `VerifyNode[t].token` (`Q4_K`, `Q6_K`, `A4_64`, `Affine`, `F16`, `F32`) |
+| `rope_store_tree.comp` | `max(heads, kv_heads) x k_nodes`, 128 threads/WG | fused tree-position RoPE (`base_pos + nodes[t].depth`) + f16 KV slot store (`base_pos + t`), partial RoPE safe |
+| `rope_store_tree_int8.comp` | `max(heads, kv_heads) x k_nodes`, 128 threads/WG | fused tree-position RoPE + symmetric per-head `int8` KV store (no 16-bit storage required) |
+| `attend_tree.comp` | `heads x k_nodes`, 256 threads/WG | causal draft-tree attention over f16 KV (`0..base_pos` + `nodes[t].ancestors` `u32` bitmask) |
+| `attend_tree_int8.comp` | `heads x k_nodes`, 256 threads/WG | causal draft-tree attention over symmetric per-head `int8` KV (no 16-bit storage required) |
+| `compact_kv_tree.comp` | `layers x 1`, 256 threads/WG | in-place ascending row compaction (`base_pos + path[t] -> base_pos + t`, `uint` pairs, barrier per step) |
+| `compact_kv_tree_int8.comp` | `layers x 1`, 256 threads/WG | in-place ascending `int8` KV compaction (`kc_q`/`vc_q` words + `kc_s`/`vc_s` scales, barrier per step) |
 
 Formats match `crates/zebra/src/quant.rs` (ggml's block layouts). Q4_K blocks are 144
 bytes, read here as 36 little-endian `uint`s; Q8_K blocks are 292 bytes (73 `uint`s:
@@ -66,6 +73,13 @@ and runs `spirv-val --target-env vulkan1.3` when installed; CI runs both in `sex
 | `qkv_q4k_dp4a` | `0: Wq`, `1: Wk`, `2: Wv`, `3: Q8`, `4: Q`, `5: K`, `6: V` | `{ uint cols; uint q_rows; uint k_rows; uint v_rows; uint v_ty; }` (20 B) |
 | `kv_store_int8` | `0: K`, `1: V`, `2: KC_Q`, `3: KC_S`, `4: VC_Q`, `5: VC_S` | `{ uint head_dim; uint kv_heads; uint q_off; uint s_off; }` (16 B) |
 | `kv_dequant_int8` | `0: KC_Q`, `1: KC_S`, `2: VC_Q`, `3: VC_S`, `4: K_OUT`, `5: V_OUT` | `{ uint head_dim; uint kv_heads; uint n_pos; uint q_off; uint s_off; }` (20 B) |
+| `embed_tree` | `0: Emb`, `1: VerifyNode[]`, `2: X` | `{ uint cols; uint kind; uint bits; uint group; uint head; float scale; uint k_nodes; }` (28 B) |
+| `rope_store_tree` | `0: Q`, `1: K`, `2: V`, `3: F`, `4: VerifyNode[]`, `5: KC`, `6: VC` | `{ uint heads; uint kv_heads; uint head_dim; uint rot; uint base_pos; uint k_nodes; uint mode; uint kv_off; }` (32 B) |
+| `rope_store_tree_int8` | `0: Q`, `1: K`, `2: V`, `3: F`, `4: VerifyNode[]`, `5: KC_Q`, `6: KC_S`, `7: VC_Q`, `8: VC_S` | `{ uint heads; uint kv_heads; uint head_dim; uint rot; uint base_pos; uint k_nodes; uint mode; uint q_off; uint s_off; }` (36 B) |
+| `attend_tree` | `0: Q`, `1: KC`, `2: VC`, `3: VerifyNode[]`, `4: S`, `5: O` | `{ uint head_dim; uint group; uint kv_dim; uint base_pos; uint k_nodes; uint stride; float scale; uint off; }` (32 B) |
+| `attend_tree_int8` | `0: Q`, `1: KC_Q`, `2: KC_S`, `3: VC_Q`, `4: VC_S`, `5: VerifyNode[]`, `6: S`, `7: O` | `{ uint head_dim; uint group; uint kv_heads; uint base_pos; uint k_nodes; uint stride; float scale; uint q_off; uint s_off; }` (36 B) |
+| `compact_kv_tree` | `0: KC (uint)`, `1: VC (uint)`, `2: Path` | `{ uint ctx; uint kv_words; uint base_pos; uint path_len; uint off_words; }` (20 B) |
+| `compact_kv_tree_int8` | `0: KC_Q`, `1: KC_S`, `2: VC_Q`, `3: VC_S`, `4: Path` | `{ uint ctx; uint kv_heads; uint head_dim; uint base_pos; uint path_len; uint q_off; uint s_off; }` (28 B) |
 
 Speculative draft-tree verify (3–4 tok/pass) ABI and bandwidth roadmap:
 [../../docs/SPECULATIVE_TREE_VERIFY.md](../../docs/SPECULATIVE_TREE_VERIFY.md).
