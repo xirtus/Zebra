@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Zero-weight, `#![no_std]` + `alloc` multi-branch speculative draft-tree generator
 //! (`SuffixTreeDrafter`) combining prompt lookup and rolling output multi-order
-//! n-gram/suffix indexing (`g = 1..=4` hashed, extended backwards up to `g = 12`).
+//! n-gram/suffix indexing (`g = 1..=4` hashed, extended backwards up to `g = 31`).
 //!
 //! Unlike linear lookup (`session.rs::lookup`) or O(|history| * K) scans
 //! (`tree::build_ngram_tree`), each order keeps a compact power-of-two open-addressed
@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 const NUM_ORDERS: usize = 4;
-const EXT_CAP: usize = 12;
+const EXT_CAP: usize = MAX_TREE_NODES - 1;
 const MAX_CANDS: usize = 24;
 const MAX_FRONTIER: usize = 96;
 const EMPTY: u32 = u32::MAX;
@@ -33,7 +33,7 @@ pub struct DraftTreeConfig {
     pub hash_buckets: usize,
     /// Shortest n-gram order (`1..=4`) allowed to propose draft roots when hot.
     pub min_gram: usize,
-    /// Longest hashed n-gram order (`1..=4`). Matches of order 4 extend up to 12.
+    /// Longest hashed n-gram order (`1..=4`). Matches of order 4 extend up to 31.
     pub max_gram: usize,
     /// Maximum distinct candidate children expanded from root node `0`.
     pub max_branch_root: usize,
@@ -134,7 +134,7 @@ fn order_base_and_step(order: usize) -> (u32, u32) {
         3 => (256, 48),
         4 => (1024, 128),
         extra => {
-            let bonus = (extra.saturating_sub(4) as u32).min(8) * 1024;
+            let bonus = (extra.saturating_sub(4) as u32).min(EXT_CAP.saturating_sub(4) as u32) * 1024;
             (1024 + bonus, 128)
         }
     }
@@ -159,8 +159,9 @@ fn order_decay_q(order: usize) -> u32 {
         0 | 1 => 420,
         2 => 740,
         3 => 880,
-        4..=5 => 940,
-        _ => 975,
+        4..=5 => 950,
+        6..=11 => 984,
+        _ => 996,
     }
 }
 
@@ -170,7 +171,8 @@ fn order_unmatched_div(order: usize) -> u32 {
         0 | 1 => 1, // heavy prior toward unmatched on lone unigrams
         2 => 3,
         3 => 8,
-        _ => 32,
+        4..=5 => 32,
+        _ => 64,
     }
 }
 
@@ -395,13 +397,13 @@ impl SuffixTreeDrafter {
         let mut best_order = 0u8;
         let mut best_score = 0u32;
 
-        // Probe longest order down to `floor_g` (skip `g == 1` if higher orders already
-        // produced >= 2 strong matches so common unigrams don't pollute good contexts).
+        // Probe longest order down to `floor_g` (skip low-order noise once a strong
+        // higher-order match exists so unrelated bigrams/trigrams don't steal trunk budget).
         for g in (floor_g..=max_g).rev() {
-            if g == 1 && n_cands >= 2 {
+            if g == 1 && (n_cands >= 2 || best_order >= 3) {
                 break;
             }
-            if g == 1 && best_order >= 3 {
+            if g < 4 && best_order >= 5 && n_cands >= 1 {
                 break;
             }
             let h = (hash_mix(hash_tail(tail, g)) as usize) & self.bucket_mask;
@@ -630,9 +632,16 @@ impl SuffixTreeDrafter {
         if root_score < self.cfg.min_root_score && !(root_order >= 2 && self.hot_streak >= 2) {
             return;
         }
+        // Cap weak-order trees so accidental bigram hits stay inside the fast n<=8 band
+        // while exact >=4-gram hits unlock the full 16..=32 node depth budget.
+        let eff_cap = match root_order {
+            0..=2 => cap.min(8),
+            3 if self.hot_streak < 2 => cap.min(16),
+            _ => cap,
+        };
         // Best-first expected-acceptance expansion: drives deep on high-confidence
         // verbatim chains while automatically splitting on ambiguous multi-branch hits.
-        while out.len() < cap && f_len > 0 {
+        while out.len() < eff_cap && f_len > 0 {
             let mut best_i = 0usize;
             for i in 1..f_len {
                 if frontier[i].path_q > frontier[best_i].path_q
@@ -655,7 +664,7 @@ impl SuffixTreeDrafter {
                 ancestors: p.ancestors | (1u32 << idx),
             });
             let depth = p.depth as usize + 1;
-            if out.len() < cap && depth < d_cap {
+            if out.len() < eff_cap && depth < d_cap {
                 self.push_children(
                     out,
                     idx,
