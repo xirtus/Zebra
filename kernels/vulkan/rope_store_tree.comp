@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Fused tree-position RoPE (Q/K in place at pos = base_pos + nodes[t].depth) and
+// f16 KV cache store (slot = base_pos + t) for one layer. mode 0 = adjacent pairs
+// (Llama, Mistral), 1 = halves (Qwen, NeoX). Handles partial RoPE (rot < head_dim).
+// Grid: max(heads, kv_heads) x k_nodes x 1.
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Q { float q[]; };              // k_nodes * heads * head_dim
+layout(set = 0, binding = 1, std430) buffer K { float k_buf[]; };          // k_nodes * kv_heads * head_dim
+layout(set = 0, binding = 2, std430) readonly buffer V { float v_buf[]; }; // k_nodes * kv_heads * head_dim
+layout(set = 0, binding = 3, std430) readonly buffer F { float freq[]; };  // rot/2 inverse frequencies
+layout(set = 0, binding = 4, std430) readonly buffer Nodes { uvec4 nodes[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer KC { float16_t kc[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer VC { float16_t vc[]; };
+layout(push_constant) uniform P {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint rot;
+    uint base_pos;
+    uint k_nodes;
+    uint mode;
+    uint kv_off;    // halves offset to this layer's KV cache start
+} p;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t_idx = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (t_idx >= p.k_nodes) return;
+    uint half_rot = p.rot >> 1u;
+    float pos = float(p.base_pos + nodes[t_idx].z);
+
+    if (h < p.heads) {
+        uint q_base = (t_idx * p.heads + h) * p.head_dim;
+        for (uint i = tid; i < half_rot; i += 128u) {
+            uint a = p.mode == 0u ? 2u * i : i;
+            uint b = p.mode == 0u ? 2u * i + 1u : i + half_rot;
+            float ang = pos * freq[i];
+            float c = cos(ang), s = sin(ang);
+            float x0 = q[q_base + a], x1 = q[q_base + b];
+            q[q_base + a] = x0 * c - x1 * s;
+            q[q_base + b] = x0 * s + x1 * c;
+        }
+    }
+
+    if (h < p.kv_heads) {
+        uint kv_dim = p.kv_heads * p.head_dim;
+        uint k_base = (t_idx * p.kv_heads + h) * p.head_dim;
+        uint kv_dst = p.kv_off + (p.base_pos + t_idx) * kv_dim + h * p.head_dim;
+        for (uint i = tid; i < half_rot; i += 128u) {
+            uint a = p.mode == 0u ? 2u * i : i;
+            uint b = p.mode == 0u ? 2u * i + 1u : i + half_rot;
+            float ang = pos * freq[i];
+            float c = cos(ang), s = sin(ang);
+            float k0 = k_buf[k_base + a], k1 = k_buf[k_base + b];
+            float rk0 = k0 * c - k1 * s;
+            float rk1 = k0 * s + k1 * c;
+            k_buf[k_base + a] = rk0;
+            k_buf[k_base + b] = rk1;
+            kc[kv_dst + a] = float16_t(rk0);
+            kc[kv_dst + b] = float16_t(rk1);
+        }
+        for (uint d = p.rot + tid; d < p.head_dim; d += 128u) {
+            kc[kv_dst + d] = float16_t(k_buf[k_base + d]);
+        }
+        for (uint d = tid; d < p.head_dim; d += 128u) {
+            vc[kv_dst + d] = float16_t(v_buf[k_base + d]);
+        }
+    }
+}
